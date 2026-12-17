@@ -1106,6 +1106,50 @@ static void dpu_crtc_program_pa(struct dpu_hw_dspp *dspp, struct dpu_hw_ctl *ctl
 	}
 }
 
+static u32 dpu_crtc_scale_gc_entry(u32 packed, u16 gain)
+{
+	u32 even = packed & GENMASK(9, 0);
+	u32 odd = (packed >> 16) & GENMASK(9, 0);
+
+	even = min_t(u32, (even * gain + (MSM_DPU_PCC_IDENTITY >> 1)) >> 15,
+		     GENMASK(9, 0));
+	odd = min_t(u32, (odd * gain + (MSM_DPU_PCC_IDENTITY >> 1)) >> 15,
+		    GENMASK(9, 0));
+
+	return even | (odd << 16);
+}
+
+static void dpu_crtc_scale_gc_lut(struct dpu_hw_gc_lut *dst,
+				  const struct dpu_hw_gc_lut *src,
+				  struct msm_dpu_dc_dimming dc)
+{
+	unsigned int i;
+
+	/*
+	 * DSPP GC channel order matches hardware ports: c0=green, c1=blue,
+	 * c2=red. Clear 8-bit rounding so PingPong dither keeps 10-bit input.
+	 */
+	dst->flags = src->flags & ~(u64)PGC_8B_ROUND;
+	for (i = 0; i < PGC_TBL_LEN; i++) {
+		dst->c0[i] = dpu_crtc_scale_gc_entry(src->c0[i], dc.g_pcc);
+		dst->c1[i] = dpu_crtc_scale_gc_entry(src->c1[i], dc.b_pcc);
+		dst->c2[i] = dpu_crtc_scale_gc_entry(src->c2[i], dc.r_pcc);
+	}
+}
+
+static bool dpu_crtc_dc_uses_gc(const struct drm_crtc_state *state)
+{
+	const struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+
+	if (!state->gamma_lut && !cstate->legacy_color[DPU_SDE_GC])
+		return false;
+	if (!cstate->num_mixers || !cstate->mixers[0].hw_dspp ||
+	    !cstate->mixers[0].hw_dspp->ops.setup_gc)
+		return false;
+
+	return true;
+}
+
 static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc,
 				      struct drm_crtc_state *old_state)
 {
@@ -1115,36 +1159,58 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc,
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct dpu_crtc_mixer *mixer = cstate->mixers;
+	const struct dpu_hw_gc_lut *sde_gc;
 	struct dpu_hw_gc_lut *gc_lut = NULL;
 	struct dpu_hw_ctl *ctl;
 	struct dpu_hw_dspp *dspp;
 	bool modeset = drm_atomic_crtc_needs_modeset(state);
 	bool cp_changed = state->color_mgmt_changed || modeset;
-	bool set_igc, set_gamut, set_gc;
+	bool dc_on_gc = cstate->dc_dimming.enable && dpu_crtc_dc_uses_gc(state);
+	struct msm_dpu_dc_dimming pcc_dc = dc_on_gc ?
+		(struct msm_dpu_dc_dimming){} : cstate->dc_dimming;
+	struct msm_dpu_dc_dimming gc_dc = dc_on_gc ?
+		cstate->dc_dimming : (struct msm_dpu_dc_dimming){};
 	bool pcc_changed = cp_changed ||
 			   !msm_dpu_dc_dimming_equal(dpu_crtc->applied_dc_pcc,
-						     cstate->dc_dimming);
+						     pcc_dc);
+	bool gc_dc_changed = !msm_dpu_dc_dimming_equal(dpu_crtc->applied_dc_gc,
+						       gc_dc);
+	bool set_igc, set_gamut, set_gc;
 	int i;
 
 	if (pcc_changed)
-		dpu_crtc_program_pcc(crtc, cstate->dc_dimming);
+		dpu_crtc_program_pcc(crtc, pcc_dc);
 
-	if (!cp_changed)
+	if (!cp_changed && !gc_dc_changed)
 		return;
 
 	/* Avoid reloading thousands of LUT entries on a matrix update. */
-	set_igc = modeset || old->legacy_color[DPU_SDE_IGC] != cstate->legacy_color[DPU_SDE_IGC];
-	set_gamut = modeset ||
-		    old->legacy_color[DPU_SDE_GAMUT] != cstate->legacy_color[DPU_SDE_GAMUT];
-	set_gc = !kms->legacy_color[DPU_SDE_GC] || modeset ||
+	set_igc = cp_changed &&
+		  (modeset || old->legacy_color[DPU_SDE_IGC] != cstate->legacy_color[DPU_SDE_IGC]);
+	set_gamut = cp_changed &&
+		    (modeset ||
+		     old->legacy_color[DPU_SDE_GAMUT] != cstate->legacy_color[DPU_SDE_GAMUT]);
+	set_gc = (!kms->legacy_color[DPU_SDE_GC] && cp_changed) || modeset ||
 		 old_state->gamma_lut != state->gamma_lut ||
-		 old->legacy_color[DPU_SDE_GC] != cstate->legacy_color[DPU_SDE_GC];
+		 old->legacy_color[DPU_SDE_GC] != cstate->legacy_color[DPU_SDE_GC] ||
+		 gc_dc_changed;
 
-	gc_lut = dpu_crtc_sde_data(cstate, DPU_SDE_GC);
-	if (set_gc && state->gamma_lut) {
-		gc_lut = &dpu_crtc->gc_lut;
-		memset(gc_lut, 0, sizeof(*gc_lut));
-		_dpu_crtc_get_gc_lut(state, gc_lut);
+	sde_gc = dpu_crtc_sde_data(cstate, DPU_SDE_GC);
+	if (set_gc) {
+		if (state->gamma_lut) {
+			gc_lut = &dpu_crtc->gc_lut;
+			memset(gc_lut, 0, sizeof(*gc_lut));
+			_dpu_crtc_get_gc_lut(state, gc_lut);
+			if (gc_dc.enable)
+				dpu_crtc_scale_gc_lut(gc_lut, gc_lut, gc_dc);
+		} else if (sde_gc) {
+			if (gc_dc.enable) {
+				gc_lut = &dpu_crtc->gc_lut;
+				dpu_crtc_scale_gc_lut(gc_lut, sde_gc, gc_dc);
+			} else {
+				gc_lut = (struct dpu_hw_gc_lut *)sde_gc;
+			}
+		}
 	}
 
 	for (i = 0; i < cstate->num_mixers; i++) {
@@ -1161,7 +1227,7 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc,
 		if (kms->legacy_color[DPU_SDE_GAMUT] && set_gamut)
 			dpu_sm8150_setup_gamut(dspp, dpu_crtc_sde_data(cstate, DPU_SDE_GAMUT));
 
-		if (kms->legacy_color[DPU_SDE_PA_BASE])
+		if (cp_changed && kms->legacy_color[DPU_SDE_PA_BASE])
 			dpu_crtc_program_pa(dspp, ctl, old, cstate, modeset);
 
 		if (dspp->ops.setup_gc && set_gc) {
@@ -1172,6 +1238,9 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc,
 				mixer[i].hw_dspp->idx, DPU_DSPP_GC);
 		}
 	}
+
+	if (set_gc)
+		dpu_crtc->applied_dc_gc = gc_dc;
 }
 
 static void dpu_crtc_sync_fingerprint_active(struct dpu_kms *kms,
@@ -1855,6 +1924,7 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	trace_dpu_crtc_disable(DRMID(crtc), false, dpu_crtc);
 	dpu_crtc->enabled = false;
 	dpu_crtc->applied_dc_pcc = (struct msm_dpu_dc_dimming){};
+	dpu_crtc->applied_dc_gc = (struct msm_dpu_dc_dimming){};
 	dpu_crtc->applied_dc_dither = false;
 
 	pending = atomic_xchg(&dpu_crtc->frame_pending, 0);
@@ -1906,6 +1976,7 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 	trace_dpu_crtc_enable(DRMID(crtc), true, dpu_crtc);
 	dpu_crtc->enabled = true;
 	dpu_crtc->applied_dc_pcc = (struct msm_dpu_dc_dimming){};
+	dpu_crtc->applied_dc_gc = (struct msm_dpu_dc_dimming){};
 	dpu_crtc->applied_dc_dither = false;
 
 	if (!old_crtc_state->self_refresh_active) {

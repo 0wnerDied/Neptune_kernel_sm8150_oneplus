@@ -200,6 +200,7 @@ struct dpu_crtc {
 
 	struct dpu_crtc_smmu_state_data smmu_state;
 	struct msm_dpu_dc_dimming applied_dc_pcc;
+	struct msm_dpu_dc_dimming applied_dc_gc;
 	struct dpu_hw_gc_lut gc_lut;
 	bool applied_dc_dither;
 };
