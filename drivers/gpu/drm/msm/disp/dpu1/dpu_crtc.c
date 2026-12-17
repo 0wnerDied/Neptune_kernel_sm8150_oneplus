@@ -1462,6 +1462,21 @@ static int _dpu_crtc_wait_for_frame_done(struct drm_crtc *crtc)
 	return rc;
 }
 
+static enum msm_dpu_panel_power_state
+dpu_crtc_legacy_lp_to_panel_power(enum drm_connector_legacy_lp_mode lp_mode)
+{
+	switch (lp_mode) {
+	case DRM_CONNECTOR_LEGACY_LP_DOZE:
+		return MSM_DPU_PANEL_DOZE_LP1;
+	case DRM_CONNECTOR_LEGACY_LP_DOZE_SUSPEND:
+		return MSM_DPU_PANEL_DOZE_LP2;
+	case DRM_CONNECTOR_LEGACY_LP_OFF:
+		return MSM_DPU_PANEL_OFF;
+	default:
+		return MSM_DPU_PANEL_ON;
+	}
+}
+
 static int dpu_crtc_prepare_dc_dimming(struct drm_crtc *crtc)
 {
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
@@ -1759,7 +1774,6 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 			struct drm_connector *panel_conn;
 			const struct msm_dpu_panel_ops *panel_ops;
 			void *panel_data;
-			enum drm_connector_legacy_lp_mode lp_mode;
 			enum msm_dpu_panel_power_state pwr;
 
 			scoped_guard(mutex, &dpu_kms->fingerprint_lock) {
@@ -1770,15 +1784,10 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 			if (panel_conn && panel_conn->state &&
 			    panel_conn->state->crtc == crtc &&
 			    panel_ops && panel_ops->lp_mode_changed) {
+				enum drm_connector_legacy_lp_mode lp_mode;
+
 				lp_mode = panel_conn->state->legacy_lp_mode;
-				if (lp_mode == DRM_CONNECTOR_LEGACY_LP_DOZE)
-					pwr = MSM_DPU_PANEL_DOZE_LP1;
-				else if (lp_mode == DRM_CONNECTOR_LEGACY_LP_DOZE_SUSPEND)
-					pwr = MSM_DPU_PANEL_DOZE_LP2;
-				else if (lp_mode == DRM_CONNECTOR_LEGACY_LP_OFF)
-					pwr = MSM_DPU_PANEL_OFF;
-				else
-					pwr = MSM_DPU_PANEL_ON;
+				pwr = dpu_crtc_legacy_lp_to_panel_power(lp_mode);
 				panel_ops->lp_mode_changed(panel_data, pwr);
 			}
 		}
@@ -1788,7 +1797,7 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 
 		drm_for_each_encoder_mask(encoder, crtc->dev,
 				crtc->state->encoder_mask) {
-			if (dc_transition > 0) {
+			if (dc_transition > 0 && !optical_dim) {
 				dpu_crtc_kickoff_dc_dimming(crtc, encoder);
 				goto end;
 			}
@@ -2414,12 +2423,13 @@ static void dpu_crtc_check_dc_dimming(struct dpu_crtc_state *cstate)
 	if (hweight32(state->encoder_mask) != 1 || !has_visible_plane ||
 	    cstate->fingerprint_dim_stage != DPU_STAGE_BASE ||
 	    kms->fingerprint_owner == state->crtc || state->self_refresh_active ||
-	    conn_state->legacy_lp_mode != DRM_CONNECTOR_LEGACY_LP_ON)
+	    !conn_state || conn_state->legacy_lp_mode == DRM_CONNECTOR_LEGACY_LP_OFF)
 		return;
 
 	cstate->dc_dimming =
 		kms->dc_ops->read(kms->dc_data,
-				  drm_mode_vrefresh(&state->adjusted_mode));
+				  drm_mode_vrefresh(&state->adjusted_mode),
+				  dpu_crtc_legacy_lp_to_panel_power(conn_state->legacy_lp_mode));
 }
 
 static bool dpu_crtc_has_only_internal_output(struct drm_crtc_state *crtc_state)

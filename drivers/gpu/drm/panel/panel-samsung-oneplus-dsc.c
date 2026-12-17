@@ -1188,8 +1188,18 @@ static u16 samsung_oneplus_dc_channel_pcc(const struct samsung_oneplus_dsc *ctx,
 	return clamp_t(s64, scaled, 1, MSM_DPU_PCC_IDENTITY);
 }
 
-static bool samsung_oneplus_dc_should_engage(const struct samsung_oneplus_dsc *ctx,
-					     u16 brightness)
+static bool
+samsung_oneplus_dc_power_active(enum msm_dpu_panel_power_state power_state)
+{
+	return power_state == MSM_DPU_PANEL_ON ||
+	       power_state == MSM_DPU_PANEL_DOZE_LP1 ||
+	       power_state == MSM_DPU_PANEL_DOZE_LP2;
+}
+
+static bool
+samsung_oneplus_dc_should_engage_state(const struct samsung_oneplus_dsc *ctx,
+				       u16 brightness,
+				       enum msm_dpu_panel_power_state power_state)
 {
 	u16 floor = samsung_oneplus_dc_effective_floor(ctx);
 
@@ -1199,18 +1209,26 @@ static bool samsung_oneplus_dc_should_engage(const struct samsung_oneplus_dsc *c
 	       ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_OFF &&
 	       !ctx->optical_hbm &&
 	       READ_ONCE(ctx->aod_requested_mode) == 0 &&
-	       READ_ONCE(ctx->power_state) == MSM_DPU_PANEL_ON;
+	       samsung_oneplus_dc_power_active(power_state);
 }
 
-static struct msm_dpu_dc_dimming samsung_oneplus_dc_target(struct samsung_oneplus_dsc *ctx,
-							   unsigned int vrefresh)
+static bool samsung_oneplus_dc_should_engage(const struct samsung_oneplus_dsc *ctx,
+					     u16 brightness)
+{
+	return samsung_oneplus_dc_should_engage_state(ctx, brightness,
+						      READ_ONCE(ctx->power_state));
+}
+
+static struct msm_dpu_dc_dimming
+samsung_oneplus_dc_target(struct samsung_oneplus_dsc *ctx, unsigned int vrefresh,
+			  enum msm_dpu_panel_power_state power_state)
 {
 	u16 floor;
 	bool hz90;
 
 	lockdep_assert_held(&ctx->io_lock);
 
-	if (!samsung_oneplus_dc_should_engage(ctx, ctx->brightness))
+	if (!samsung_oneplus_dc_should_engage_state(ctx, ctx->brightness, power_state))
 		return (struct msm_dpu_dc_dimming){};
 
 	floor = samsung_oneplus_dc_effective_floor(ctx);
@@ -1237,13 +1255,14 @@ static void samsung_oneplus_dc_restore_if_pending(struct samsung_oneplus_dsc *ct
 	}
 }
 
-static struct msm_dpu_dc_dimming samsung_oneplus_read_dc(void *data,
-							 unsigned int vrefresh)
+static struct msm_dpu_dc_dimming
+samsung_oneplus_read_dc(void *data, unsigned int vrefresh,
+			enum msm_dpu_panel_power_state power_state)
 {
 	struct samsung_oneplus_dsc *ctx = data;
 
 	guard(mutex)(&ctx->io_lock);
-	return samsung_oneplus_dc_target(ctx, vrefresh);
+	return samsung_oneplus_dc_target(ctx, vrefresh, power_state);
 }
 
 static int samsung_oneplus_prepare_dc(void *data, struct msm_dpu_dc_dimming dimming)
@@ -1299,7 +1318,7 @@ static int samsung_oneplus_finish_dc(void *data, struct msm_dpu_dc_dimming dimmi
 
 	guard(mutex)(&ctx->io_lock);
 	floor = samsung_oneplus_dc_effective_floor(ctx);
-	target = samsung_oneplus_dc_target(ctx, 0);
+	target = samsung_oneplus_dc_target(ctx, 0, READ_ONCE(ctx->power_state));
 	if (!target.enable || !floor) {
 		schedule_work(&ctx->dc_update_work);
 		return 0;
@@ -3091,16 +3110,11 @@ static void samsung_oneplus_lp_mode_changed(void *data,
 					    enum msm_dpu_panel_power_state state)
 {
 	struct samsung_oneplus_dsc *ctx = data;
-	enum msm_dpu_panel_power_state prev = READ_ONCE(ctx->power_state);
 
 	samsung_oneplus_publish_power_state(ctx, state);
 	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_FOD) &&
 	    samsung_oneplus_fp_restore_ready(ctx))
 		schedule_work(&ctx->fp_restore_work);
-	if (prev != state &&
-	    IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DC_DIMMING) &&
-	    READ_ONCE(ctx->dc_mode) && READ_ONCE(ctx->prepared))
-		schedule_work(&ctx->dc_update_work);
 }
 
 static const struct msm_dpu_panel_ops samsung_oneplus_panel_ops = {

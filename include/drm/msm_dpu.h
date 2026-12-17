@@ -78,7 +78,8 @@ static inline bool msm_dpu_dc_dimming_equal(struct msm_dpu_dc_dimming a,
  * no backlight change is pending, or a negative error from panel I/O.
  */
 struct msm_dpu_dc_dimming_ops {
-	struct msm_dpu_dc_dimming (*read)(void *data, unsigned int vrefresh);
+	struct msm_dpu_dc_dimming (*read)(void *data, unsigned int vrefresh,
+					  enum msm_dpu_panel_power_state power_state);
 	int (*prepare)(void *data, struct msm_dpu_dc_dimming dimming);
 	int (*finish)(void *data, struct msm_dpu_dc_dimming dimming);
 };
