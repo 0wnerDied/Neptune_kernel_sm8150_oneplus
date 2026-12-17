@@ -3407,14 +3407,14 @@ static void ufshcd_dev_man_unlock(struct ufs_hba *hba)
 static struct scsi_cmnd *ufshcd_get_dev_mgmt_cmd(struct ufs_hba *hba)
 {
 	/*
-	 * The caller must hold this lock to guarantee that the NOWAIT
-	 * allocation will succeed.
+	 * Serialize reserved tag allocation across callers; wait if a block
+	 * layer tag iterator temporarily holds a reference on the tag.
 	 */
 	lockdep_assert_held(&hba->dev_cmd.lock);
 
 	return scsi_get_internal_cmd(
 		hba->host->pseudo_sdev, DMA_TO_DEVICE,
-		BLK_MQ_REQ_RESERVED | BLK_MQ_REQ_NOWAIT);
+		BLK_MQ_REQ_RESERVED);
 }
 
 static void ufshcd_put_dev_mgmt_cmd(struct scsi_cmnd *cmd)
@@ -9737,6 +9737,38 @@ static enum scsi_timeout_action ufshcd_eh_timed_out(struct scsi_cmnd *scmd)
 	if (!hba->pm_op_in_progress) {
 		/* Activate the error handler in the SCSI core. */
 		return SCSI_EH_NOT_HANDLED;
+	}
+
+	if (!ufshcd_is_scsi_cmd(scmd)) {
+		struct request *rq = scsi_cmd_to_rq(scmd);
+		int err;
+
+		/*
+		 * Do not call ufshcd_link_recovery() while the block timeout
+		 * iterator still holds a reference on the single reserved tag,
+		 * or ufshcd_verify_dev_init() will starve with -ENOMEM.
+		 */
+		err = ufshcd_clear_cmd(hba, rq->tag);
+		if (err) {
+			unsigned long flags;
+
+			spin_lock_irqsave(hba->host->host_lock, flags);
+			hba->force_reset = true;
+			ufshcd_schedule_eh_work(hba);
+			spin_unlock_irqrestore(hba->host->host_lock, flags);
+		}
+
+		if (!test_bit(SCMD_STATE_COMPLETE, &scmd->state)) {
+			if (!hba->mcq_enabled &&
+			    !ufshcd_clear_outstanding_reqs(hba, BIT(rq->tag)))
+				return SCSI_EH_DONE;
+
+			set_host_byte(scmd, DID_TIME_OUT);
+			scsi_done(scmd);
+		}
+
+		trace_android_vh_ufs_eh_timed_out(hba, scmd);
+		return SCSI_EH_DONE;
 	}
 
 	/*
