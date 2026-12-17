@@ -4,6 +4,7 @@
  */
 
 #include <linux/acpi.h>
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
@@ -1719,6 +1720,10 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 
 	if (drvdata && drvdata->no_phy_retention)
 		hba->spm_lvl = UFS_PM_LVL_5;
+
+	/* Enter hardware Auto-Hibern8 after 5 ms idle instead of 150 ms. */
+	hba->ahit = FIELD_PREP(UFSHCI_AHIBERN8_TIMER_MASK, 5) |
+		    FIELD_PREP(UFSHCI_AHIBERN8_SCALE_MASK, 3);
 
 	return 0;
 
