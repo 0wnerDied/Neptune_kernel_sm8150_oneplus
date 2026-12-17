@@ -535,6 +535,7 @@ static void return_buf_error(struct venus_inst *inst,
 {
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
 
+	to_venus_buffer(vbuf)->in_fw = false;
 	if (vbuf->vb2_buf.type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
 		v4l2_m2m_src_buf_remove_by_buf(m2m_ctx, vbuf);
 	else
@@ -601,6 +602,7 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	struct vb2_buffer *vb = &vbuf->vb2_buf;
 	unsigned int type = vb->type;
 	struct hfi_frame_data fdata;
+	int ret;
 
 	memset(&fdata, 0, sizeof(fdata));
 	fdata.alloc_len = buf->size;
@@ -639,7 +641,11 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		fdata.offset = 0;
 	}
 
-	return hfi_session_process_buf(inst, &fdata);
+	ret = hfi_session_process_buf(inst, &fdata);
+	if (!ret)
+		buf->in_fw = true;
+
+	return ret;
 }
 
 static bool is_dynamic_bufmode(struct venus_inst *inst)
@@ -1565,6 +1571,10 @@ static void delayed_process_buf_func(struct work_struct *work)
 	list_for_each_entry_safe(buf, n, &inst->delayed_process, ref_list) {
 		if (READ_ONCE(buf->flags) & HFI_BUFFERFLAG_READONLY)
 			continue;
+		if (buf->in_fw) {
+			list_del_init(&buf->ref_list);
+			continue;
+		}
 
 		ret = session_process_buf(inst, &buf->vb);
 		if (ret)
@@ -1632,11 +1642,17 @@ struct vb2_v4l2_buffer *
 venus_helper_find_buf(struct venus_inst *inst, unsigned int type, u32 idx)
 {
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
+	struct vb2_v4l2_buffer *vbuf;
 
 	if (type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
-		return v4l2_m2m_src_buf_remove_by_idx(m2m_ctx, idx);
+		vbuf = v4l2_m2m_src_buf_remove_by_idx(m2m_ctx, idx);
 	else
-		return v4l2_m2m_dst_buf_remove_by_idx(m2m_ctx, idx);
+		vbuf = v4l2_m2m_dst_buf_remove_by_idx(m2m_ctx, idx);
+
+	if (vbuf)
+		to_venus_buffer(vbuf)->in_fw = false;
+
+	return vbuf;
 }
 EXPORT_SYMBOL_GPL(venus_helper_find_buf);
 
@@ -1722,6 +1738,7 @@ void venus_helper_vb2_buf_queue(struct vb2_buffer *vb)
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
 	int ret;
 
+	to_venus_buffer(vbuf)->in_fw = false;
 	v4l2_m2m_buf_queue(m2m_ctx, vbuf);
 
 	/* Skip processing queued capture buffers after LAST flag */
@@ -1755,11 +1772,15 @@ void venus_helper_buffers_done(struct venus_inst *inst, unsigned int type,
 	struct vb2_v4l2_buffer *buf;
 
 	if (type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-		while ((buf = v4l2_m2m_src_buf_remove(inst->m2m_ctx)))
+		while ((buf = v4l2_m2m_src_buf_remove(inst->m2m_ctx))) {
+			to_venus_buffer(buf)->in_fw = false;
 			v4l2_m2m_buf_done(buf, state);
+		}
 	} else if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-		while ((buf = v4l2_m2m_dst_buf_remove(inst->m2m_ctx)))
+		while ((buf = v4l2_m2m_dst_buf_remove(inst->m2m_ctx))) {
+			to_venus_buffer(buf)->in_fw = false;
 			v4l2_m2m_buf_done(buf, state);
+		}
 	}
 }
 EXPORT_SYMBOL_GPL(venus_helper_buffers_done);
@@ -1834,9 +1855,11 @@ int venus_helper_process_initial_cap_bufs(struct venus_inst *inst)
 	int ret;
 
 	v4l2_m2m_for_each_dst_buf_safe(m2m_ctx, buf, n) {
-		if (inst->core->msm_vidc) {
-			struct venus_buffer *buffer = to_venus_buffer(&buf->vb);
+		struct venus_buffer *buffer = to_venus_buffer(&buf->vb);
 
+		if (buffer->in_fw)
+			continue;
+		if (inst->core->msm_vidc) {
 			if (is_buf_refed(inst, &buf->vb))
 				continue;
 			list_del_init(&buffer->ref_list);
@@ -1859,6 +1882,8 @@ int venus_helper_process_initial_out_bufs(struct venus_inst *inst)
 	int ret;
 
 	v4l2_m2m_for_each_src_buf_safe(m2m_ctx, buf, n) {
+		if (to_venus_buffer(&buf->vb)->in_fw)
+			continue;
 		ret = session_process_buf(inst, &buf->vb);
 		if (ret) {
 			return_buf_error(inst, &buf->vb);
@@ -1920,12 +1945,16 @@ void venus_helper_m2m_device_run(void *priv)
 	mutex_lock(&inst->lock);
 
 	v4l2_m2m_for_each_dst_buf_safe(m2m_ctx, buf, n) {
+		if (to_venus_buffer(&buf->vb)->in_fw)
+			continue;
 		ret = session_process_buf(inst, &buf->vb);
 		if (ret)
 			return_buf_error(inst, &buf->vb);
 	}
 
 	v4l2_m2m_for_each_src_buf_safe(m2m_ctx, buf, n) {
+		if (to_venus_buffer(&buf->vb)->in_fw)
+			continue;
 		ret = session_process_buf(inst, &buf->vb);
 		if (ret)
 			return_buf_error(inst, &buf->vb);

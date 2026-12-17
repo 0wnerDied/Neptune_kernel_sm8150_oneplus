@@ -396,6 +396,7 @@ struct venus_buffer {
 	struct list_head reg_list;
 	u32 flags;
 	struct list_head ref_list;
+	bool in_fw;
 };
 
 struct clock_data {
