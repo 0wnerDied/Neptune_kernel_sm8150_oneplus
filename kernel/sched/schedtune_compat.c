@@ -105,6 +105,9 @@ static int schedtune_css_online(struct cgroup_subsys_state *css)
 			st->uc_min = schedtune_boost_to_uclamp(st->boost);
 			schedtune_enable_boost();
 		}
+	} else if (!strcmp(name, "foreground")) {
+		st->flags[SCHEDTUNE_PREFER_IDLE] = true;
+		schedtune_enable_used();
 	}
 
 	return 0;
