@@ -16,6 +16,7 @@
 #include "disp/msm_disp_snapshot.h"
 
 #include <drm/drm_managed.h>
+#include <drm/drm_vblank.h>
 
 #define DPU_DEBUG_CMDENC(e, fmt, ...) DPU_DEBUG("enc%d intf%d " fmt, \
 		(e) && (e)->base.parent ? \
@@ -59,7 +60,7 @@ dpu_encoder_phys_cmd_take_retire(struct dpu_encoder_phys_cmd *cmd_enc)
 	return fence;
 }
 
-static void dpu_encoder_phys_cmd_signal_retire(struct dma_fence *fence, int error)
+static void dpu_encoder_phys_cmd_signal_fence(struct dma_fence *fence, int error)
 {
 	if (!fence)
 		return;
@@ -82,7 +83,24 @@ static void dpu_encoder_phys_cmd_complete_retire(struct dpu_encoder_phys *phys_e
 	spin_lock_irqsave(phys_enc->enc_spinlock, flags);
 	fence = dpu_encoder_phys_cmd_take_retire(cmd_enc);
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, flags);
-	dpu_encoder_phys_cmd_signal_retire(fence, error);
+	dpu_encoder_phys_cmd_signal_fence(fence, error);
+}
+
+static void dpu_encoder_phys_cmd_complete_release(struct dpu_encoder_phys *phys_enc,
+						  int error)
+{
+	struct dpu_encoder_phys_cmd *cmd_enc = to_dpu_encoder_phys_cmd(phys_enc);
+	struct dma_fence *fence;
+	unsigned long flags;
+
+	if (!READ_ONCE(cmd_enc->release_fence))
+		return;
+
+	spin_lock_irqsave(phys_enc->enc_spinlock, flags);
+	fence = cmd_enc->release_fence;
+	WRITE_ONCE(cmd_enc->release_fence, NULL);
+	spin_unlock_irqrestore(phys_enc->enc_spinlock, flags);
+	dpu_encoder_phys_cmd_signal_fence(fence, error);
 }
 
 int dpu_encoder_phys_cmd_arm_transfer(struct dpu_encoder_phys *phys_enc,
@@ -233,6 +251,7 @@ static void dpu_encoder_phys_cmd_pp_tx_done_irq(void *arg)
 			event |= DPU_ENCODER_FRAME_EVENT_PANEL_TX;
 	}
 	dpu_encoder_phys_cmd_complete_retire(phys_enc, 0);
+	dpu_encoder_phys_cmd_complete_release(phys_enc, 0);
 	/* notify all synchronous clients first, then asynchronous clients */
 	dpu_encoder_frame_done_callback(phys_enc->parent, phys_enc, event);
 
@@ -263,7 +282,7 @@ static void dpu_encoder_phys_cmd_te_rd_ptr_irq(void *arg)
 		if (cmd_enc->retire_wait_rd_ptr)
 			fence = dpu_encoder_phys_cmd_take_retire(cmd_enc);
 		spin_unlock_irqrestore(phys_enc->enc_spinlock, flags);
-		dpu_encoder_phys_cmd_signal_retire(fence, 0);
+		dpu_encoder_phys_cmd_signal_fence(fence, 0);
 	}
 
 	dpu_encoder_vblank_callback(phys_enc->parent, phys_enc);
@@ -293,7 +312,7 @@ static void dpu_encoder_phys_cmd_ctl_start_irq(void *arg)
 				cmd_enc->retire_wait_rd_ptr = true;
 		}
 		spin_unlock_irqrestore(phys_enc->enc_spinlock, flags);
-		dpu_encoder_phys_cmd_signal_retire(fence, 0);
+		dpu_encoder_phys_cmd_signal_fence(fence, 0);
 	}
 
 	atomic_add_unless(&phys_enc->pending_ctlstart_cnt, -1, 0);
@@ -379,6 +398,7 @@ static int _dpu_encoder_phys_cmd_handle_ppdone_timeout(
 
 	dpu_encoder_phys_cmd_cancel_transfer(phys_enc, -ETIMEDOUT);
 	dpu_encoder_phys_cmd_complete_retire(phys_enc, -ETIMEDOUT);
+	dpu_encoder_phys_cmd_complete_release(phys_enc, -ETIMEDOUT);
 	dpu_encoder_frame_done_callback(phys_enc->parent, phys_enc, frame_event);
 
 	return -ETIMEDOUT;
@@ -402,9 +422,10 @@ static int _dpu_encoder_phys_cmd_wait_for_idle(
 			&wait_info);
 	if (ret == -ETIMEDOUT)
 		_dpu_encoder_phys_cmd_handle_ppdone_timeout(phys_enc);
-	else if (ret)
+	else if (ret) {
 		dpu_encoder_phys_cmd_complete_retire(phys_enc, ret);
-	else if (!ret)
+		dpu_encoder_phys_cmd_complete_release(phys_enc, ret);
+	} else if (!ret)
 		cmd_enc->pp_timeout_report_cnt = 0;
 
 	return ret;
@@ -726,6 +747,7 @@ static void dpu_encoder_phys_cmd_disable(struct dpu_encoder_phys *phys_enc)
 
 	dpu_encoder_phys_cmd_cancel_transfer(phys_enc, -ECANCELED);
 	dpu_encoder_phys_cmd_complete_retire(phys_enc, -ECANCELED);
+	dpu_encoder_phys_cmd_complete_release(phys_enc, -ECANCELED);
 	if (phys_enc->enable_state == DPU_ENC_DISABLED) {
 		DPU_ERROR_CMDENC(cmd_enc, "already disabled\n");
 		return;
@@ -842,8 +864,10 @@ static int _dpu_encoder_phys_cmd_wait_for_ctl_start(
 			phys_enc->irq[INTR_IDX_CTL_START],
 			dpu_encoder_phys_cmd_ctl_start_irq,
 			&wait_info);
-	if (ret)
+	if (ret) {
 		dpu_encoder_phys_cmd_complete_retire(phys_enc, ret);
+		dpu_encoder_phys_cmd_complete_release(phys_enc, ret);
+	}
 	if (ret == -ETIMEDOUT) {
 		if (READ_ONCE(cmd_enc->track_retire))
 			atomic_add_unless(&phys_enc->pending_ctlstart_cnt, -1, 0);
@@ -907,10 +931,23 @@ static void dpu_encoder_phys_cmd_trigger_start(
 	struct drm_crtc *crtc = phys_enc->parent->crtc;
 
 	lockdep_assert_held(phys_enc->enc_spinlock);
-	if (crtc && cmd_enc->track_retire &&
-	    dpu_encoder_phys_cmd_is_master(phys_enc) &&
-	    !cmd_enc->retire_fence)
-		WRITE_ONCE(cmd_enc->retire_fence, xchg(&crtc->state->retire_fence, NULL));
+	if (crtc && dpu_encoder_phys_cmd_is_master(phys_enc)) {
+		if (cmd_enc->track_retire && !cmd_enc->retire_fence)
+			WRITE_ONCE(cmd_enc->retire_fence,
+				   xchg(&crtc->state->retire_fence, NULL));
+		if (crtc->legacy_output_fence_property && !cmd_enc->release_fence) {
+			struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+			struct drm_pending_vblank_event *event;
+
+			spin_lock(&crtc->dev->event_lock);
+			event = dpu_crtc->event;
+			if (event && event->legacy_output_fence && event->base.fence) {
+				WRITE_ONCE(cmd_enc->release_fence, event->base.fence);
+				event->base.fence = NULL;
+			}
+			spin_unlock(&crtc->dev->event_lock);
+		}
+	}
 
 	if (cmd_enc->transfer && atomic_read(&phys_enc->pending_kickoff_cnt) == 1)
 		cmd_enc->transfer_started = true;
