@@ -185,3 +185,48 @@
 			<3000000 2092000000>;
 	};
 };
+
+/*
+ * Hardware PMU bw_hwmon and arm-memlat-mon dynamically scale DDR, LLCC, and
+ * OSM L3 on OnePlus SM8150. Drop static per-CPU OPP interconnect tables so
+ * qcom-cpufreq-hw uses native MMIO fast_switch without over-voting DDR/L3.
+ */
+&cpu0 {
+	/delete-property/ operating-points-v2;
+	/delete-property/ interconnects;
+};
+
+&cpu1 {
+	/delete-property/ operating-points-v2;
+	/delete-property/ interconnects;
+};
+
+&cpu2 {
+	/delete-property/ operating-points-v2;
+	/delete-property/ interconnects;
+};
+
+&cpu3 {
+	/delete-property/ operating-points-v2;
+	/delete-property/ interconnects;
+};
+
+&cpu4 {
+	/delete-property/ operating-points-v2;
+	/delete-property/ interconnects;
+};
+
+&cpu5 {
+	/delete-property/ operating-points-v2;
+	/delete-property/ interconnects;
+};
+
+&cpu6 {
+	/delete-property/ operating-points-v2;
+	/delete-property/ interconnects;
+};
+
+&cpu7 {
+	/delete-property/ operating-points-v2;
+	/delete-property/ interconnects;
+};
