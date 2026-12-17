@@ -231,23 +231,26 @@ static void memlat_read_core(void *arg)
 	core->snap = snap;
 }
 
-static bool memlat_get_snap(struct memlat_core *core, int cpu, u8 req_mask,
-			    struct memlat_core_snap *out)
+static int memlat_get_snap(struct memlat_core *core, int cpu, u8 req_mask,
+			   struct memlat_core_snap *out)
 {
 	s64 now_us = ktime_to_us(ktime_get());
 
 	guard(mutex)(&core->read_lock);
 	if ((core->snap.valid_mask & req_mask) != req_mask ||
 	    now_us - core->snap.usec >= MEMLAT_CACHE_US) {
+		if (cpu != raw_smp_processor_id() &&
+		    idle_cpu(cpu) && !guacamole_interaction_active())
+			return -EAGAIN;
 		core->snap.valid_mask = 0;
 		if (smp_call_function_single(cpu, memlat_read_core, core, true))
-			return false;
+			return -ENODATA;
 	}
 	if ((core->snap.valid_mask & req_mask) != req_mask)
-		return false;
+		return -ENODATA;
 
 	*out = core->snap;
-	return true;
+	return 0;
 }
 
 static void memlat_sample_cpu(struct memlat_monitor *mon, int cpu, struct memlat_sample *s)
@@ -257,6 +260,7 @@ static void memlat_sample_cpu(struct memlat_monitor *mon, int cpu, struct memlat
 	struct memlat_core_snap snap;
 	struct memlat_sample now = {};
 	s64 delta_wall, max_delta_us;
+	int ret;
 
 	if (mon->reset) {
 		c->prev.usec = 0;
@@ -268,7 +272,12 @@ static void memlat_sample_cpu(struct memlat_monitor *mon, int cpu, struct memlat
 		c->was_idle = true;
 		return;
 	}
-	if (!memlat_get_snap(c->core, cpu, lat->ev_mask, &snap)) {
+	ret = memlat_get_snap(c->core, cpu, lat->ev_mask, &snap);
+	if (ret == -EAGAIN) {
+		c->was_idle = true;
+		return;
+	}
+	if (ret) {
 		c->prev.usec = 0;
 		c->was_idle = false;
 		return;
