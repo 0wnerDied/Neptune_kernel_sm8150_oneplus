@@ -264,6 +264,24 @@ void dpu_core_perf_crtc_release_bw(struct drm_crtc *crtc)
 	}
 }
 
+static bool _dpu_core_perf_all_crtcs_idle(struct dpu_kms *kms)
+{
+	struct drm_crtc *tmp_crtc;
+	bool has_enabled = false;
+
+	drm_for_each_crtc(tmp_crtc, kms->dev) {
+		struct dpu_crtc *tmp_dpu_crtc = to_dpu_crtc(tmp_crtc);
+
+		if (!tmp_crtc->enabled || !tmp_dpu_crtc->enabled)
+			continue;
+		has_enabled = true;
+		if (!tmp_dpu_crtc->perf_idle)
+			return false;
+	}
+
+	return has_enabled;
+}
+
 static u64 _dpu_core_perf_get_core_clk_rate(struct dpu_kms *kms,
 					    struct drm_crtc *target, u64 clk_rate)
 {
@@ -319,6 +337,21 @@ int dpu_core_perf_crtc_update(struct drm_crtc *crtc,
 	update_bus = dpu_crtc->bus_vote_failed;
 
 	if (crtc->enabled) {
+		if (dpu_crtc->perf_idle) {
+			if (!params_changed)
+				return 0;
+
+			ret = msm_mdss_set_mdp_data_idle(&kms->pdev->dev, false);
+			if (ret) {
+				DPU_ERROR("crtc-%d: failed to restore mdss data bw: %d\n",
+					  crtc->base.id, ret);
+				return ret;
+			}
+			dpu_crtc->perf_idle = false;
+			update_bus = true;
+			update_clk = true;
+		}
+
 		/*
 		 * cases for bus bandwidth update.
 		 * 1. new bandwidth vote - "ab or ib vote" is higher
@@ -341,6 +374,7 @@ int dpu_core_perf_crtc_update(struct drm_crtc *crtc,
 			update_clk = true;
 	} else {
 		DRM_DEBUG_ATOMIC("crtc=%d disable\n", crtc->base.id);
+		dpu_crtc->perf_idle = false;
 		update_bus = true;
 		update_clk = true;
 	}
@@ -400,6 +434,138 @@ int dpu_core_perf_crtc_update(struct drm_crtc *crtc,
 		DRM_DEBUG_ATOMIC("update clk rate = %lld HZ\n", clk_rate);
 	}
 	return bus_ret;
+}
+
+/**
+ * dpu_core_perf_crtc_set_idle - toggle command-mode IDLE_PC perf floor
+ * @crtc: pointer to a crtc
+ * @idle: true to collapse data-bus votes and lower MDP_CLK OPP, false to restore
+ *
+ * Keeps MDP_CLK, AHB_CLK, and VSYNC_CLK enabled and ungated; only data-bus
+ * bandwidth and the core clock OPP rate are reduced during IDLE_PC.
+ */
+int dpu_core_perf_crtc_set_idle(struct drm_crtc *crtc, bool idle)
+{
+	struct dpu_core_perf_params *old, *new;
+	struct dpu_crtc *dpu_crtc;
+	struct dpu_kms *kms;
+	int ret = 0, bus_ret = 0;
+
+	if (!crtc)
+		return -EINVAL;
+
+	kms = _dpu_crtc_get_kms(crtc);
+	guard(mutex)(&kms->perf.lock);
+
+	dpu_crtc = to_dpu_crtc(crtc);
+	old = &dpu_crtc->cur_perf;
+
+	if (idle) {
+		struct dpu_core_perf_params zero = {};
+		u64 idle_clk = kms->perf.min_core_clk_rate;
+
+		if (dpu_crtc->perf_idle || !crtc->enabled ||
+		    !dpu_crtc->enabled ||
+		    kms->perf.perf_tune.mode != DPU_PERF_MODE_NORMAL)
+			return 0;
+
+		dpu_crtc->perf_idle = true;
+
+		bus_ret = _dpu_core_perf_crtc_update_bus(kms, crtc, &zero);
+		dpu_crtc->bus_vote_failed = !!bus_ret;
+		if (bus_ret) {
+			DPU_ERROR("crtc-%d: failed to release idle bus bw: %d\n",
+				  crtc->base.id, bus_ret);
+		} else {
+			old->bw_ctl = 0;
+			old->max_per_pipe_ib = 0;
+		}
+
+		if (idle_clk) {
+			u64 clk_rate;
+
+			clk_rate = _dpu_core_perf_get_core_clk_rate(kms, crtc,
+								    idle_clk);
+			clk_rate = min(clk_rate, kms->perf.max_core_clk_rate);
+			trace_dpu_core_perf_update_clk(kms->dev, false, clk_rate);
+			ret = dev_pm_opp_set_rate(&kms->pdev->dev, clk_rate);
+			if (ret) {
+				DPU_ERROR("failed to set idle core clock rate %llu\n",
+					  clk_rate);
+			} else {
+				old->core_clk_rate = idle_clk;
+				kms->perf.core_clk_rate = clk_rate;
+			}
+		}
+
+		if (!bus_ret && _dpu_core_perf_all_crtcs_idle(kms))
+			msm_mdss_set_mdp_data_idle(&kms->pdev->dev, true);
+
+		return bus_ret ?: ret;
+	}
+
+	if (!dpu_crtc->perf_idle)
+		return 0;
+
+	ret = msm_mdss_set_mdp_data_idle(&kms->pdev->dev, false);
+	if (ret) {
+		DPU_ERROR("crtc-%d: failed to restore mdss data bw: %d\n",
+			  crtc->base.id, ret);
+		return ret;
+	}
+
+	dpu_crtc->perf_idle = false;
+
+	if (!crtc->enabled || !dpu_crtc->enabled || !crtc->state)
+		return 0;
+
+	new = &to_dpu_crtc_state(crtc->state)->new_perf;
+
+	bus_ret = _dpu_core_perf_crtc_update_bus(kms, crtc, new);
+	dpu_crtc->bus_vote_failed = !!bus_ret;
+	if (bus_ret) {
+		DPU_ERROR("crtc-%d: failed to restore bus bw vote: %d\n",
+			  crtc->base.id, bus_ret);
+	} else {
+		old->bw_ctl = new->bw_ctl;
+		old->max_per_pipe_ib = new->max_per_pipe_ib;
+	}
+
+	if (new->core_clk_rate) {
+		u64 clk_rate;
+
+		clk_rate = _dpu_core_perf_get_core_clk_rate(kms, crtc,
+							    new->core_clk_rate);
+		clk_rate = min(clk_rate, kms->perf.max_core_clk_rate);
+		trace_dpu_core_perf_update_clk(kms->dev, false, clk_rate);
+		ret = dev_pm_opp_set_rate(&kms->pdev->dev, clk_rate);
+		if (ret) {
+			DPU_ERROR("failed to restore core clock rate %llu\n",
+				  clk_rate);
+		} else {
+			old->core_clk_rate = new->core_clk_rate;
+			kms->perf.core_clk_rate = clk_rate;
+		}
+	}
+
+	return bus_ret ?: ret;
+}
+
+void dpu_core_perf_crtc_reset_idle(struct drm_crtc *crtc)
+{
+	struct dpu_crtc *dpu_crtc;
+	struct dpu_kms *kms;
+
+	if (!crtc)
+		return;
+
+	kms = _dpu_crtc_get_kms(crtc);
+	dpu_crtc = to_dpu_crtc(crtc);
+
+	guard(mutex)(&kms->perf.lock);
+	dpu_crtc->perf_idle = false;
+	if (!_dpu_core_perf_all_crtcs_idle(kms))
+		msm_mdss_set_mdp_data_idle(&kms->pdev->dev, false);
 }
 
 #ifdef CONFIG_DEBUG_FS
@@ -496,16 +662,27 @@ int dpu_core_perf_debugfs_init(struct dpu_kms *dpu_kms, struct dentry *parent)
 /**
  * dpu_core_perf_init - initialize the given core performance context
  * @perf: Pointer to core performance context
+ * @dev: Pointer to DPU platform device
  * @perf_cfg: Pointer to platform performance configuration
  * @max_core_clk_rate: Maximum core clock rate
  */
 int dpu_core_perf_init(struct dpu_core_perf *perf,
-		const struct dpu_perf_cfg *perf_cfg,
-		unsigned long max_core_clk_rate)
+		       struct device *dev,
+		       const struct dpu_perf_cfg *perf_cfg,
+		       unsigned long max_core_clk_rate)
 {
+	unsigned long min_freq = 0;
+	struct dev_pm_opp *opp;
+
 	mutex_init(&perf->lock);
 	perf->perf_cfg = perf_cfg;
 	perf->max_core_clk_rate = max_core_clk_rate;
+
+	opp = dev_pm_opp_find_freq_ceil(dev, &min_freq);
+	if (!IS_ERR(opp)) {
+		dev_pm_opp_put(opp);
+		perf->min_core_clk_rate = min(min_freq, max_core_clk_rate);
+	}
 
 	return 0;
 }

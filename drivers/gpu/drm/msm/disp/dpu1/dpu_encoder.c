@@ -908,6 +908,9 @@ static void _dpu_encoder_resource_enable(struct drm_encoder *drm_enc)
 	/* enable DPU core clks */
 	pm_runtime_get_sync(&dpu_kms->pdev->dev);
 
+	if (dpu_enc->disp_info.is_cmd_mode && drm_enc->crtc)
+		dpu_core_perf_crtc_set_idle(drm_enc->crtc, false);
+
 	/* enable all the irq */
 	_dpu_encoder_irq_enable(drm_enc);
 }
@@ -931,6 +934,9 @@ static void _dpu_encoder_resource_disable(struct drm_encoder *drm_enc)
 
 	/* disable all the irq */
 	_dpu_encoder_irq_disable(drm_enc);
+
+	if (dpu_enc->disp_info.is_cmd_mode && drm_enc->crtc)
+		dpu_core_perf_crtc_set_idle(drm_enc->crtc, true);
 
 	/* disable DPU core clks */
 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
