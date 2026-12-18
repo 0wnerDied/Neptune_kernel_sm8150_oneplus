@@ -120,8 +120,9 @@ static void backlight_generate_event(struct backlight_device *bd,
 
 	switch (reason) {
 	case BACKLIGHT_UPDATE_SYSFS:
-		envp[0] = "SOURCE=sysfs";
-		break;
+		sysfs_notify(&bd->dev.kobj, NULL, "brightness");
+		sysfs_notify(&bd->dev.kobj, NULL, "actual_brightness");
+		return;
 	case BACKLIGHT_UPDATE_HOTKEY:
 		envp[0] = "SOURCE=hotkey";
 		break;
