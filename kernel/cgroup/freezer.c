@@ -114,13 +114,19 @@ void cgroup_freezer_reclaim_cancel(struct cgroup *cgrp)
 		cgroup_put(cgrp);
 }
 
+static long freezer_reclaim_min_swap(void)
+{
+	return max_t(long, READ_ONCE(total_swap_pages) / 4,
+		     FREEZER_RECLAIM_MIN_SWAP);
+}
+
 static bool freezer_reclaim_should_abort(void *priv)
 {
 	struct cgroup *cgrp = priv;
 
 	return !test_bit(CGRP_FROZEN, &cgrp->flags) || cgroup_is_dead(cgrp) ||
 	       !freezer_reclaim_panel_on() ||
-	       get_nr_swap_pages() < FREEZER_RECLAIM_MIN_SWAP;
+	       get_nr_swap_pages() < freezer_reclaim_min_swap();
 }
 
 /* Page out @cgrp's processes and drop the reference owned by the caller */
