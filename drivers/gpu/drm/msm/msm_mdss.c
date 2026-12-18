@@ -538,25 +538,9 @@ static int __maybe_unused mdss_runtime_resume(struct device *dev)
 	return msm_mdss_enable(mdss);
 }
 
-static int __maybe_unused mdss_pm_suspend(struct device *dev)
-{
-
-	if (pm_runtime_suspended(dev))
-		return 0;
-
-	return mdss_runtime_suspend(dev);
-}
-
-static int __maybe_unused mdss_pm_resume(struct device *dev)
-{
-	if (pm_runtime_suspended(dev))
-		return 0;
-
-	return mdss_runtime_resume(dev);
-}
-
 static const struct dev_pm_ops mdss_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(mdss_pm_suspend, mdss_pm_resume)
+	SET_LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				     pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(mdss_runtime_suspend, mdss_runtime_resume, NULL)
 };
 
