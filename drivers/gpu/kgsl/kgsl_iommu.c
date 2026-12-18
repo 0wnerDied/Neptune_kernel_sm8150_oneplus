@@ -312,16 +312,35 @@ static size_t _iopgtbl_map_pages(struct kgsl_iommu_pt *pt, u64 gpuaddr,
 	struct io_pgtable_ops *ops = pt->pgtbl_ops;
 	size_t mapped = 0;
 	u64 addr = gpuaddr;
-	int ret, i;
+	int ret, i = 0;
 
-	for (i = 0; i < npages; i++) {
-		ret = ops->map_pages(ops, addr, page_to_phys(pages[i]), PAGE_SIZE, 1,
-			prot, GFP_KERNEL, &mapped);
-		if (ret) {
-			_iopgtbl_unmap(pt, gpuaddr, mapped);
-			return 0;
+	while (i < npages) {
+		phys_addr_t phys = page_to_phys(pages[i]);
+		size_t size = PAGE_SIZE;
+
+		while (++i < npages && page_to_phys(pages[i]) == phys + size)
+			size += PAGE_SIZE;
+
+		while (size) {
+			size_t count, map_size = 0;
+			size_t pgsize = iommu_pgsize(pt->cfg.pgsize_bitmap,
+					addr, phys, size, &count);
+
+			ret = ops->map_pages(ops, addr, phys, pgsize, count,
+					     prot, GFP_KERNEL, &map_size);
+
+			mapped += map_size;
+
+			if (ret) {
+				if (mapped)
+					_iopgtbl_unmap(pt, gpuaddr, mapped);
+				return 0;
+			}
+
+			addr += map_size;
+			phys += map_size;
+			size -= map_size;
 		}
-		addr += PAGE_SIZE;
 	}
 
 	return mapped;
