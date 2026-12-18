@@ -195,6 +195,7 @@ struct icnss_priv {
 	u32 nr_mem_region;
 	struct icnss_mem_region_info mem_region[WLFW_MAX_NUM_MEMORY_REGIONS];
 	struct mutex on_off_lock;
+	struct mutex fw_down_lock; /* serializes FW_DOWN uevent delivery */
 	struct icnss_pdr pdr;
 	void *modem_notify_handler;
 	struct notifier_block modem_ssr_nb;

@@ -570,10 +570,23 @@ static void icnss_watch_boot(struct work_struct *work)
 	schedule_delayed_work(&priv->boot_watch, priv->boot_reason ? 1 : msecs_to_jiffies(100));
 }
 
+static void icnss_notify_fw_down(struct icnss_priv *priv, bool crashed)
+{
+	struct icnss_uevent_fw_down_data fw_down = { .crashed = crashed };
+
+	guard(mutex)(&priv->fw_down_lock);
+	if (test_and_set_bit(ICNSS_FW_DOWN, &priv->state))
+		return;
+	if ((test_bit(ICNSS_FW_READY, &priv->state) ||
+	     (test_bit(ICNSS_DRIVER_PROBED, &priv->state) &&
+	      !test_bit(ICNSS_SHUTDOWN_DONE, &priv->state))) &&
+	    !test_bit(ICNSS_DRIVER_UNLOADING, &priv->state))
+		icnss_call_driver_uevent(priv, ICNSS_UEVENT_FW_DOWN, &fw_down);
+}
+
 static irqreturn_t fw_crash_indication_handler(int irq, void *ctx)
 {
 	struct icnss_priv *priv = ctx;
-	struct icnss_uevent_fw_down_data fw_down = { .crashed = true };
 
 	ramoops_boot_progress("ICNSS early crash IRQ\n");
 
@@ -595,10 +608,7 @@ static irqreturn_t fw_crash_indication_handler(int irq, void *ctx)
 	if (!priv)
 		return IRQ_HANDLED;
 
-	set_bit(ICNSS_FW_DOWN, &priv->state);
-	if (test_bit(ICNSS_FW_READY, &priv->state) &&
-	    !test_bit(ICNSS_DRIVER_UNLOADING, &priv->state))
-		icnss_call_driver_uevent(priv, ICNSS_UEVENT_FW_DOWN, &fw_down);
+	icnss_notify_fw_down(priv, true);
 
 	icnss_driver_event_post(priv, ICNSS_DRIVER_EVENT_FW_EARLY_CRASH_IND,
 				0, NULL);
@@ -1172,7 +1182,6 @@ static int icnss_modem_notifier_nb(struct notifier_block *nb,
 	struct icnss_priv *priv = container_of(nb, struct icnss_priv,
 					       modem_ssr_nb);
 	const struct qcom_ssr_notify_data *notif = data;
-	struct icnss_uevent_fw_down_data fw_down;
 	union icnss_event_data event = {};
 	int ret;
 
@@ -1219,11 +1228,7 @@ static int icnss_modem_notifier_nb(struct notifier_block *nb,
 	if (priv->fw_early_crash_irq)
 		synchronize_irq(priv->fw_early_crash_irq);
 
-	set_bit(ICNSS_FW_DOWN, &priv->state);
-	fw_down.crashed = !!notif->crashed;
-	if (test_bit(ICNSS_FW_READY, &priv->state) &&
-	    !test_bit(ICNSS_DRIVER_UNLOADING, &priv->state))
-		icnss_call_driver_uevent(priv, ICNSS_UEVENT_FW_DOWN, &fw_down);
+	icnss_notify_fw_down(priv, !!notif->crashed);
 
 	if (test_bit(ICNSS_PDR_REGISTERED, &priv->state))
 		return NOTIFY_OK;
@@ -1265,7 +1270,6 @@ static void icnss_modem_ssr_unregister_notifier(struct icnss_priv *priv)
 static void icnss_pdr_notify_status(int state, char *path, void *data)
 {
 	struct icnss_priv *priv = data;
-	struct icnss_uevent_fw_down_data fw_down;
 	union icnss_event_data event = {};
 	enum icnss_pdr_cause_index cause;
 	bool root;
@@ -1304,13 +1308,7 @@ static void icnss_pdr_notify_status(int state, char *path, void *data)
 	pr_info("WLAN PD down: %s, state 0x%lx\n",
 		icnss_pdr_cause[cause], priv->state);
 
-	if (!test_and_set_bit(ICNSS_FW_DOWN, &priv->state)) {
-		fw_down.crashed = event.pd_down.crashed;
-		if (test_bit(ICNSS_FW_READY, &priv->state) &&
-		    !test_bit(ICNSS_DRIVER_UNLOADING, &priv->state))
-			icnss_call_driver_uevent(priv, ICNSS_UEVENT_FW_DOWN,
-						 &fw_down);
-	}
+	icnss_notify_fw_down(priv, event.pd_down.crashed);
 
 	/* The native PDR service sends its ACK after this callback returns. */
 	icnss_driver_event_post(priv, ICNSS_DRIVER_EVENT_PD_SERVICE_DOWN,
@@ -1984,6 +1982,7 @@ static int icnss_probe(struct platform_device *pdev)
 	spin_lock_init(&priv->event_lock);
 	spin_lock_init(&priv->wake.lock);
 	mutex_init(&priv->on_off_lock);
+	mutex_init(&priv->fw_down_lock);
 	mutex_init(&priv->pdr.lock);
 
 	priv->event_wq = alloc_workqueue("icnss_driver_event", WQ_UNBOUND, 1);
