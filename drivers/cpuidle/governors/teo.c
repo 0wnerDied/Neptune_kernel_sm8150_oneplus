@@ -243,16 +243,12 @@ static void teo_update(struct cpuidle_driver *drv, struct cpuidle_device *dev)
 			return;
 		}
 		/*
-		 * If intercepts within the tick period range are not frequent
-		 * enough, count this wakeup as a hit, since it is likely that
-		 * the tick has woken up the CPU because an expected intercept
-		 * was not there.  Otherwise, one of the intercepts may have
-		 * been incidentally preceded by the tick wakeup.
+		 * The scheduler tick only wakes an idle CPU when no earlier
+		 * non-timer event arrived, so credit it as a timer hit rather
+		 * than falling through to count it as a fresh intercept.
 		 */
-		if (3 * cpu_data->tick_intercepts < 2 * total) {
-			cpu_data->state_bins[idx_timer].hits += PULSE;
-			return;
-		}
+		cpu_data->state_bins[idx_timer].hits += PULSE;
+		return;
 	}
 
 	/*
