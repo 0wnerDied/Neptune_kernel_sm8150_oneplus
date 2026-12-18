@@ -371,11 +371,19 @@ static int guacamole_touch_panel_cb(struct notifier_block *nb,
 	if (event == MSM_DPU_PANEL_OFF) {
 		WRITE_ONCE(boost_screen_off, true);
 		WRITE_ONCE(boost_expires_ns, 0);
-	} else {
-		WRITE_ONCE(boost_screen_off, false);
+		WRITE_ONCE(transition_expires_ns, 0);
+		/* Publish cleared expiry before reading active state. */
+		smp_mb();
+		if (READ_ONCE(guacamole_boost_active))
+			mod_delayed_work(system_unbound_wq,
+					 &guacamole_unboost_work, 0);
+		return NOTIFY_OK;
 	}
 
-	guacamole_wake_transition_boost(PANEL_TRANSITION_BOOST_MS);
+	WRITE_ONCE(boost_screen_off, false);
+	if (event == MSM_DPU_PANEL_ON)
+		guacamole_wake_transition_boost(PANEL_TRANSITION_BOOST_MS);
+
 	return NOTIFY_OK;
 }
 
