@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <crypto/sha2.h>
+#include <linux/bitmap.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
@@ -129,6 +130,12 @@ struct tfa9874 {
 struct tfa9874_regval {
 	u8 reg;
 	u16 value;
+};
+
+struct tfa9874_reg_shadow {
+	DECLARE_BITMAP(known, 256);
+	DECLARE_BITMAP(dirty, 256);
+	u16 values[256];
 };
 
 /* NXP revision settings from Neptune U-Ice tfa9874_specific(). */
@@ -359,9 +366,43 @@ static void tfa9874_dai_shutdown(struct snd_pcm_substream *substream,
 		tfa9874_mute_playback(dai, substream->stream);
 }
 
+static bool tfa9874_is_key_reg(unsigned int reg)
+{
+	return reg == TFA9874_TEST_KEY_REG ||
+	       reg == TFA9874_MTP_KEY1_REG ||
+	       reg == TFA9874_MTP_KEY2_REG;
+}
+
+static int tfa9874_flush_shadow(struct i2c_client *client,
+				struct tfa9874_reg_shadow *shadow)
+{
+	unsigned int reg;
+	int ret;
+
+	for_each_set_bit(reg, shadow->dirty, 256) {
+		if (reg == TFA9874_SYS_CTRL1_REG)
+			continue;
+		ret = i2c_smbus_write_word_swapped(client, reg, shadow->values[reg]);
+		if (ret)
+			return ret;
+		__clear_bit(reg, shadow->dirty);
+	}
+
+	if (test_bit(TFA9874_SYS_CTRL1_REG, shadow->dirty)) {
+		ret = i2c_smbus_write_word_swapped(client, TFA9874_SYS_CTRL1_REG,
+						   shadow->values[TFA9874_SYS_CTRL1_REG]);
+		if (ret)
+			return ret;
+		__clear_bit(TFA9874_SYS_CTRL1_REG, shadow->dirty);
+	}
+
+	return 0;
+}
+
 static int tfa9874_setup_registers(struct i2c_client *client, const struct firmware *fw,
-				    const struct tfa9874_pm3_ref *items, unsigned int count,
-				    bool *boost_requested)
+				   const struct tfa9874_pm3_ref *items, unsigned int count,
+				   bool *boost_requested,
+				   struct tfa9874_reg_shadow *shadow)
 {
 	unsigned int i;
 
@@ -415,19 +456,51 @@ static int tfa9874_setup_registers(struct i2c_client *client, const struct firmw
 			continue;
 		}
 
+		/* Execute MTP key unlock/lock sequences verbatim in order. */
+		if (tfa9874_is_key_reg(reg)) {
+			if (!bitmap_empty(shadow->dirty, 256)) {
+				ret = tfa9874_flush_shadow(client, shadow);
+				if (ret)
+					return ret;
+			}
+			if (mask == 0xffff) {
+				next = value;
+			} else {
+				prev = i2c_smbus_read_word_swapped(client, reg);
+				if (prev < 0)
+					return prev;
+				next = (prev & ~mask) | value;
+				if (next == prev)
+					continue;
+			}
+			ret = i2c_smbus_write_word_swapped(client, reg, next);
+			if (ret)
+				return ret;
+			continue;
+		}
+
 		if (mask == 0xffff) {
-			next = value;
-		} else {
+			if (!test_bit(reg, shadow->known) || shadow->values[reg] != value) {
+				shadow->values[reg] = value;
+				__set_bit(reg, shadow->known);
+				__set_bit(reg, shadow->dirty);
+			}
+			continue;
+		}
+
+		if (!test_bit(reg, shadow->known)) {
 			prev = i2c_smbus_read_word_swapped(client, reg);
 			if (prev < 0)
 				return prev;
-			next = (prev & ~mask) | value;
-			if (next == prev)
-				continue;
+			shadow->values[reg] = prev;
+			__set_bit(reg, shadow->known);
 		}
-		ret = i2c_smbus_write_word_swapped(client, reg, next);
-		if (ret)
-			return ret;
+
+		next = (shadow->values[reg] & ~mask) | value;
+		if (next != shadow->values[reg]) {
+			shadow->values[reg] = next;
+			__set_bit(reg, shadow->dirty);
+		}
 	}
 
 	return 0;
@@ -446,7 +519,8 @@ static int tfa9874_set_key2(struct i2c_client *client, bool unlock)
 }
 
 static int tfa9874_setup_revision(struct i2c_client *client,
-				   const struct tfa9874_regval *settings, unsigned int count)
+				  const struct tfa9874_regval *settings, unsigned int count,
+				  struct tfa9874_reg_shadow *shadow)
 {
 	unsigned int i;
 	int ret;
@@ -468,15 +542,18 @@ static int tfa9874_setup_revision(struct i2c_client *client,
 		ret = i2c_smbus_write_word_swapped(client, settings[i].reg, settings[i].value);
 		if (ret)
 			return ret;
+		shadow->values[settings[i].reg] = settings[i].value;
+		__set_bit(settings[i].reg, shadow->known);
 	}
 
 	return 0;
 }
 
 static int tfa9874_configure_down(struct i2c_client *client, struct tfa9874 *tfa,
-				   const struct tfa9874_pm3_profile *profile,
-				   unsigned int slot)
+				  const struct tfa9874_pm3_profile *profile,
+				  unsigned int slot)
 {
+	struct tfa9874_reg_shadow shadow = {};
 	const struct tfa9874_regval *settings;
 	struct device *dev = &client->dev;
 	int ret, lock_ret;
@@ -538,7 +615,9 @@ static int tfa9874_configure_down(struct i2c_client *client, struct tfa9874 *tfa
 				ret = tfa9874_setup_registers(client, tfa->firmware,
 							      profile->items,
 							      profile->count - 1,
-							      &boost);
+							      &boost, &shadow);
+			if (!ret)
+				ret = tfa9874_flush_shadow(client, &shadow);
 			lock_ret = tfa9874_set_key2(client, false);
 			if (lock_ret)
 				dev_err(dev, "Failed to lock amplifier configuration: %d\n",
@@ -587,17 +666,19 @@ static int tfa9874_configure_down(struct i2c_client *client, struct tfa9874 *tfa
 	tfa->configured_slot = -1;
 	tfa->base_boost_requested = false;
 	tfa->boost_requested = false;
-	ret = tfa9874_setup_revision(client, settings, count);
+	ret = tfa9874_setup_revision(client, settings, count, &shadow);
 	if (!ret)
 		ret = tfa9874_setup_registers(client, tfa->firmware, tfa->part->items,
 					      tfa->part->count,
-					      &tfa->base_boost_requested);
+					      &tfa->base_boost_requested, &shadow);
 	if (!ret) {
 		tfa->boost_requested = tfa->base_boost_requested;
 		ret = tfa9874_setup_registers(client, tfa->firmware, profile->items,
 					      profile->count - 1,
-					      &tfa->boost_requested);
+					      &tfa->boost_requested, &shadow);
 	}
+	if (!ret)
+		ret = tfa9874_flush_shadow(client, &shadow);
 	lock_ret = tfa9874_set_key2(client, false);
 	if (lock_ret)
 		dev_err(dev, "Failed to lock amplifier configuration: %d\n", lock_ret);
