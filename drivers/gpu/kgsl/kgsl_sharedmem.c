@@ -1506,6 +1506,33 @@ done:
 	return count;
 }
 
+/*
+ * Pages backing memdescs allocated by kgsl_alloc_pages() are accounted in
+ * NR_GPU_ACTIVE from the moment the allocation succeeds until right before
+ * they are freed. Walk memdesc->pages one page or compound page group at a
+ * time, the same way the free paths do, so both directions always see the
+ * same set of pages.
+ */
+static void kgsl_memdesc_mod_gpu_active(struct kgsl_memdesc *memdesc, bool add)
+{
+	u32 i, n;
+
+	if (!memdesc->pages)
+		return;
+
+	for (i = 0; i < memdesc->page_count; i += n) {
+		struct page *page = memdesc->pages[i];
+
+		n = 1;
+		if (!page)
+			continue;
+
+		n = 1 << compound_order(page);
+		mod_node_page_state(page_pgdat(page), NR_GPU_ACTIVE,
+				    add ? (long)n : -(long)n);
+	}
+}
+
 static void kgsl_free_pages(struct kgsl_memdesc *memdesc)
 {
 	kgsl_paged_unmap_kernel(memdesc);
@@ -1516,6 +1543,7 @@ static void kgsl_free_pages(struct kgsl_memdesc *memdesc)
 
 	atomic_long_sub(memdesc->size, &kgsl_driver.stats.page_alloc);
 
+	kgsl_memdesc_mod_gpu_active(memdesc, false);
 	_kgsl_free_pages(memdesc);
 
 }
@@ -1532,6 +1560,7 @@ static void kgsl_free_system_pages(struct kgsl_memdesc *memdesc)
 
 	atomic_long_sub(memdesc->size, &kgsl_driver.stats.page_alloc);
 
+	kgsl_memdesc_mod_gpu_active(memdesc, false);
 	for (i = 0; i < memdesc->page_count; i++)
 		__free_pages(memdesc->pages[i], get_order(PAGE_SIZE));
 
@@ -1904,6 +1933,7 @@ static int kgsl_alloc_pages(struct kgsl_device *device,
 		return count;
 
 	memdesc->pages = pages;
+	kgsl_memdesc_mod_gpu_active(memdesc, true);
 
 	KGSL_STATS_ADD(size, &kgsl_driver.stats.page_alloc,
 		&kgsl_driver.stats.page_alloc_max);
