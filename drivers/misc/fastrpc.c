@@ -302,6 +302,7 @@ struct fastrpc_invoke_ctx {
 	bool response_pending;
 	bool response_done;
 	bool interrupted;
+	bool wake_held;
 	bool sent;
 	struct kref refcount;
 	struct completion work;
@@ -401,6 +402,8 @@ struct fastrpc_user {
 	bool profile;
 	/* Lock for lists */
 	spinlock_t lock;
+	/* Lock for legacy wakeup source state (irqsave-safe inside cctx->lock) */
+	spinlock_t wake_lock;
 	/* lock for allocations */
 	struct mutex mutex;
 	/* Reference count */
@@ -1625,6 +1628,35 @@ static int fastrpc_put_args(struct fastrpc_invoke_ctx *ctx, u32 kernel, u32 __us
 	return ret;
 }
 
+static bool fastrpc_legacy_stay_awake(struct fastrpc_user *fl)
+{
+	unsigned long flags;
+	bool enabled;
+
+	if (!READ_ONCE(fl->wake_enabled))
+		return false;
+
+	spin_lock_irqsave(&fl->wake_lock, flags);
+	enabled = fl->wake_enabled;
+	if (enabled && !fl->wake_users++)
+		__pm_stay_awake(fl->wake_source);
+	spin_unlock_irqrestore(&fl->wake_lock, flags);
+	return enabled;
+}
+
+static void fastrpc_legacy_relax(struct fastrpc_user *fl, bool awake)
+{
+	unsigned long flags;
+
+	if (!awake)
+		return;
+
+	spin_lock_irqsave(&fl->wake_lock, flags);
+	if (!--fl->wake_users)
+		__pm_relax(fl->wake_source);
+	spin_unlock_irqrestore(&fl->wake_lock, flags);
+}
+
 static void fastrpc_complete_invoke(struct fastrpc_invoke_ctx *ctx, int retval)
 {
 	lockdep_assert_held(&ctx->cctx->lock);
@@ -1640,6 +1672,7 @@ static void fastrpc_complete_invoke(struct fastrpc_invoke_ctx *ctx, int retval)
 		/* DMA buffers must be released in process context. */
 		queue_work(fastrpc_workqueue, &ctx->put_work);
 	} else {
+		ctx->wake_held = fastrpc_legacy_stay_awake(ctx->fl);
 		ctx->response_done = true;
 		complete(&ctx->work);
 	}
@@ -1733,37 +1766,11 @@ static inline int fastrpc_wait_for_response(struct fastrpc_invoke_ctx *ctx,
 	return err;
 }
 
-static bool fastrpc_legacy_stay_awake(struct fastrpc_user *fl)
-{
-	bool enabled;
-
-	if (!READ_ONCE(fl->wake_enabled))
-		return false;
-
-	spin_lock(&fl->lock);
-	enabled = fl->wake_enabled;
-	if (enabled && !fl->wake_users++)
-		__pm_stay_awake(fl->wake_source);
-	spin_unlock(&fl->lock);
-	return enabled;
-}
-
-static void fastrpc_legacy_relax(struct fastrpc_user *fl, bool awake)
-{
-	if (!awake)
-		return;
-
-	spin_lock(&fl->lock);
-	if (!--fl->wake_users)
-		__pm_relax(fl->wake_source);
-	spin_unlock(&fl->lock);
-}
-
 static int fastrpc_do_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u32 sc, int pd,
 			     const struct fastrpc_invoke_args *args, u32 __user *crc)
 {
 	struct fastrpc_invoke_ctx *ctx = NULL;
-	bool awake, drop_completion_ref = false;
+	bool awake, wake_held, drop_completion_ref = false;
 	unsigned long flags;
 	u64 started, stage;
 	int err = 0;
@@ -1842,7 +1849,10 @@ bail:
 	} else {
 		fastrpc_ctx_retire_locked(ctx);
 	}
+	wake_held = ctx->wake_held;
+	ctx->wake_held = false;
 	spin_unlock_irqrestore(&fl->cctx->lock, flags);
+	fastrpc_legacy_relax(fl, wake_held);
 	if (drop_completion_ref)
 		fastrpc_context_put(ctx);
 	fastrpc_context_put(ctx);
@@ -2123,6 +2133,7 @@ static struct fastrpc_user *fastrpc_user_alloc(bool secure)
 		return NULL;
 
 	spin_lock_init(&fl->lock);
+	spin_lock_init(&fl->wake_lock);
 	mutex_init(&fl->mutex);
 	xa_init(&fl->perf);
 	INIT_LIST_HEAD(&fl->maps);
@@ -3126,9 +3137,8 @@ static int fastrpc_legacy_control(struct fastrpc_user *fl,
 				break;
 			}
 		}
-		spin_lock(&fl->lock);
-		WRITE_ONCE(fl->wake_enabled, req.value[0] != 0);
-		spin_unlock(&fl->lock);
+		scoped_guard(spinlock_irqsave, &fl->wake_lock)
+			WRITE_ONCE(fl->wake_enabled, req.value[0] != 0);
 		break;
 	default:
 		err = -EBADRQC;
