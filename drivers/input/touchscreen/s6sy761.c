@@ -283,7 +283,9 @@ struct s6sy761_data {
 	bool sleep_active;
 	bool irq_wake_enabled;
 	bool panel_nb_registered;
+	struct mutex adapter_rpm_lock; /* Serialize parent adapter RPM ref. */
 	bool adapter_rpm_held;
+	u32 active_slots;
 	enum s6sy761_fault fault;
 	struct work_struct recovery_work;
 	struct gf9508 *fingerprint;
@@ -454,10 +456,14 @@ static bool s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
 	case S6SY761_TS_NONE:
 		return false;
 	case S6SY761_TS_RELEASE:
+		if (tid < BITS_PER_TYPE(sdata->active_slots))
+			sdata->active_slots &= ~BIT(tid);
 		s6sy761_report_release(sdata, event, tid);
 		return true;
 	case S6SY761_TS_PRESS:
 	case S6SY761_TS_MOVE:
+		if (tid < BITS_PER_TYPE(sdata->active_slots))
+			sdata->active_slots |= BIT(tid);
 		s6sy761_report_coordinates(sdata, event, tid);
 		return true;
 	}
@@ -477,10 +483,42 @@ static void s6sy761_reset_doze_tap(struct s6sy761_data *sdata)
 	sdata->doze_tap_valid = false;
 }
 
+static void s6sy761_adapter_rpm_get(struct s6sy761_data *sdata)
+{
+	struct device *parent = sdata->client->adapter->dev.parent;
+
+	if (!parent)
+		return;
+
+	guard(mutex)(&sdata->adapter_rpm_lock);
+	if (sdata->adapter_rpm_held || READ_ONCE(sdata->panel_blanked))
+		return;
+
+	if (!pm_runtime_resume_and_get(parent))
+		sdata->adapter_rpm_held = true;
+}
+
+static void s6sy761_adapter_rpm_put(struct s6sy761_data *sdata)
+{
+	struct device *parent = sdata->client->adapter->dev.parent;
+
+	if (!parent)
+		return;
+
+	guard(mutex)(&sdata->adapter_rpm_lock);
+	if (!sdata->adapter_rpm_held)
+		return;
+
+	sdata->adapter_rpm_held = false;
+	pm_runtime_mark_last_busy(parent);
+	pm_runtime_put_autosuspend(parent);
+}
+
 static void s6sy761_release_contacts(struct s6sy761_data *sdata)
 {
 	struct input_dev *input = sdata->input;
 
+	sdata->active_slots = 0;
 	s6sy761_reset_doze_tap(sdata);
 	for (int i = 0; i < input->mt->num_slots; i++) {
 		input_mt_slot(input, i);
@@ -488,6 +526,7 @@ static void s6sy761_release_contacts(struct s6sy761_data *sdata)
 	}
 	input_mt_sync_frame(input);
 	input_sync(input);
+	s6sy761_adapter_rpm_put(sdata);
 }
 
 static void s6sy761_decode_gesture_point(const u8 *buf,
@@ -1038,6 +1077,11 @@ static void s6sy761_handle_events(struct s6sy761_data *sdata, u8 n_rem)
 		input_mt_sync_frame(sdata->input);
 		input_sync(sdata->input);
 	}
+
+	if (!READ_ONCE(sdata->panel_blanked) && sdata->active_slots)
+		s6sy761_adapter_rpm_get(sdata);
+	else
+		s6sy761_adapter_rpm_put(sdata);
 }
 
 static irqreturn_t s6sy761_irq_handler(int irq, void *dev)
@@ -1179,30 +1223,6 @@ static void s6sy761_power_off(void *data)
 	if (ret)
 		dev_err(&sdata->client->dev, "failed to disable supplies: %d\n",
 			ret);
-}
-
-static void s6sy761_adapter_rpm_get(struct s6sy761_data *sdata)
-{
-	struct device *parent = sdata->client->adapter->dev.parent;
-
-	if (!parent || sdata->adapter_rpm_held)
-		return;
-
-	if (pm_runtime_get_sync(parent) >= 0)
-		sdata->adapter_rpm_held = true;
-	else
-		pm_runtime_put_noidle(parent);
-}
-
-static void s6sy761_adapter_rpm_put(struct s6sy761_data *sdata)
-{
-	struct device *parent = sdata->client->adapter->dev.parent;
-
-	if (!parent || !sdata->adapter_rpm_held)
-		return;
-
-	sdata->adapter_rpm_held = false;
-	pm_runtime_put(parent);
 }
 
 static int s6sy761_program_refresh_rate(struct s6sy761_data *sdata,
@@ -1634,6 +1654,7 @@ static int s6sy761_sync_idle_locked(struct s6sy761_data *sdata)
 		return 0;
 
 	disable_irq(client->irq);
+	sdata->active_slots = 0;
 	s6sy761_reset_doze_tap(sdata);
 
 	if (doze) {
@@ -1701,6 +1722,7 @@ static int s6sy761_resume_error_locked(struct s6sy761_data *sdata, int ret)
 	WRITE_ONCE(sdata->hold_armed, false);
 	WRITE_ONCE(sdata->lpwg_active, false);
 	sdata->sleep_active = false;
+	sdata->active_slots = 0;
 	if (sdata->fingerprint)
 		gf9508_report_touch(sdata->fingerprint, false);
 	s6sy761_adapter_rpm_put(sdata);
@@ -1759,9 +1781,8 @@ static int s6sy761_panel_resume_locked(struct s6sy761_data *sdata, bool from_doz
 		return 0;
 	}
 
-	s6sy761_adapter_rpm_get(sdata);
-
 	disable_irq(client->irq);
+	sdata->active_slots = 0;
 	s6sy761_reset_doze_tap(sdata);
 	sdata->has_last_tap = false;
 	if (READ_ONCE(sdata->lpwg_active)) {
@@ -1954,7 +1975,6 @@ static void s6sy761_adapter_rpm_cleanup(void *data)
 {
 	struct s6sy761_data *sdata = data;
 
-	guard(mutex)(&sdata->input->mutex);
 	s6sy761_adapter_rpm_put(sdata);
 }
 
@@ -2780,6 +2800,7 @@ static int s6sy761_probe(struct i2c_client *client)
 		return dev_err_probe(&client->dev, PTR_ERR(sdata->reset_gpio),
 				     "failed to request reset GPIO\n");
 
+	mutex_init(&sdata->adapter_rpm_lock);
 	spin_lock_init(&sdata->coord_lock);
 	spin_lock_init(&sdata->single_tap_lock);
 	strscpy(sdata->coord_buf, "0,0:0,0:0,0:0,0:0,0:0,0:0,0\n",
@@ -2917,6 +2938,11 @@ static int s6sy761_probe(struct i2c_client *client)
 	if (err)
 		return err;
 
+	err = devm_add_action_or_reset(&client->dev, s6sy761_adapter_rpm_cleanup,
+				       sdata);
+	if (err)
+		return err;
+
 	INIT_WORK(&sdata->recovery_work, s6sy761_recovery_work);
 	err = devm_request_threaded_irq(&client->dev, client->irq, NULL,
 					s6sy761_irq_handler,
@@ -2926,11 +2952,6 @@ static int s6sy761_probe(struct i2c_client *client)
 	if (err)
 		return err;
 	err = devm_add_action_or_reset(&client->dev, s6sy761_disable_recovery,
-				       sdata);
-	if (err)
-		return err;
-
-	err = devm_add_action_or_reset(&client->dev, s6sy761_adapter_rpm_cleanup,
 				       sdata);
 	if (err)
 		return err;
@@ -2989,11 +3010,6 @@ static int s6sy761_probe(struct i2c_client *client)
 	err = s6sy761_init_proc(sdata);
 	if (err)
 		return err;
-
-	scoped_guard(mutex, &sdata->input->mutex) {
-		if (!READ_ONCE(sdata->panel_blanked))
-			s6sy761_adapter_rpm_get(sdata);
-	}
 
 	return 0;
 }
@@ -3139,9 +3155,6 @@ static int s6sy761_resume_locked(struct s6sy761_data *sdata)
 		disable_irq_wake(client->irq);
 		sdata->irq_wake_enabled = false;
 	}
-
-	if (!READ_ONCE(sdata->panel_blanked))
-		s6sy761_adapter_rpm_get(sdata);
 
 	if (sdata->powered && !sdata->resume_pending) {
 		if (!READ_ONCE(sdata->panel_blanked)) {
