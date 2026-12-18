@@ -463,8 +463,8 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
 	struct device *dev = pmic_typec_port->dev;
-	unsigned int mode, currsrc;
-	unsigned int misc;
+	unsigned int mode = 0, currsrc = 0;
+	unsigned int misc = 0;
 	unsigned long flags;
 	int ret;
 
@@ -481,6 +481,7 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
 	switch (cc) {
 	case TYPEC_CC_OPEN:
 		currsrc = TYPEC_SRC_RP_SEL_80UA;
+		mode = TYPEC_DISABLE_CMD;
 		break;
 	case TYPEC_CC_RP_DEF:
 		currsrc = TYPEC_SRC_RP_SEL_80UA;
@@ -509,16 +510,19 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
 			goto done;
 	}
 
+	ret = regmap_write(pmic_typec_port->regmap,
+			   pmic_typec_port->base + TYPEC_MODE_CFG_REG, mode);
+	if (ret)
+		goto done;
+
 	pmic_typec_port->cc = cc;
 	qcom_pmic_set_cc_debounce(pmic_typec_port);
-	ret = 0;
 
 done:
 	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
 
-	dev_dbg(dev, "set_cc: currsrc=%x %s mode %s debounce %d attached %d cc=%s\n",
-		currsrc, rp_sel_to_name(currsrc),
-		mode == EN_SRC_ONLY ? "EN_SRC_ONLY" : "EN_SNK_ONLY",
+	dev_dbg(dev, "set_cc: currsrc=%x %s mode 0x%x debounce %d attached %d cc=%s\n",
+		currsrc, rp_sel_to_name(currsrc), mode,
 		pmic_typec_port->debouncing_cc, !!(misc & CC_ATTACHED),
 		misc_to_cc(misc));
 
