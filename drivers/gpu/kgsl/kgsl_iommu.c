@@ -256,9 +256,8 @@ out_set_count:
 	return pgsize;
 }
 
-static void kgsl_iommu_flush_tlb(struct kgsl_mmu *mmu)
+static void kgsl_iommu_flush_gpu_tlb(struct kgsl_mmu *mmu)
 {
-	struct kgsl_device *device = KGSL_MMU_DEVICE(mmu);
 	struct kgsl_iommu *iommu = &mmu->iommu;
 
 	if (atomic_read(&iommu->skip_tlb_flush))
@@ -269,8 +268,19 @@ static void kgsl_iommu_flush_tlb(struct kgsl_mmu *mmu)
 	/* As LPAC is optional, check LPAC domain is present before flush */
 	if (iommu->lpac_context.domain)
 		iommu_flush_iotlb_all(to_iommu_domain(&iommu->lpac_context));
+}
 
-	/* Flush iotbl for GMU domian */
+static void kgsl_iommu_flush_tlb(struct kgsl_mmu *mmu)
+{
+	struct kgsl_device *device = KGSL_MMU_DEVICE(mmu);
+	struct kgsl_iommu *iommu = &mmu->iommu;
+
+	if (atomic_read(&iommu->skip_tlb_flush))
+		return;
+
+	kgsl_iommu_flush_gpu_tlb(mmu);
+
+	/* Flush iotlb for GMU domain */
 	if (device->gmu_core.domain)
 		iommu_flush_iotlb_all(device->gmu_core.domain);
 }
@@ -302,7 +312,7 @@ static int _iopgtbl_unmap(struct kgsl_iommu_pt *pt, u64 gpuaddr, size_t size)
 	if (unmapped != size)
 		return -EINVAL;
 
-	kgsl_iommu_flush_tlb(pt->base.mmu);
+	kgsl_iommu_flush_gpu_tlb(pt->base.mmu);
 	return 0;
 }
 
