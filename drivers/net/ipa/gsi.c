@@ -7,6 +7,7 @@
 #include <linux/bits.h>
 #include <linux/bug.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
@@ -1903,19 +1904,30 @@ static int gsi_modem_channel_alloc(struct gsi *gsi, u32 channel_id)
 				   GSI_GENERIC_ALLOCATE_CHANNEL, 0);
 }
 
-static void gsi_modem_channel_halt(struct gsi *gsi, u32 channel_id)
+static void gsi_modem_channel_halt_locked(struct gsi *gsi, u32 channel_id)
 {
 	u32 retries = GSI_CHANNEL_MODEM_HALT_RETRIES;
 	int ret;
 
-	do
+	for (;;) {
 		ret = gsi_generic_command(gsi, channel_id,
 					  GSI_GENERIC_HALT_CHANNEL, 0);
-	while (ret == -EAGAIN && retries--);
+		if (ret != -EAGAIN || !retries--)
+			break;
+
+		usleep_range(5000, 10000);
+	}
 
 	if (ret)
 		dev_err(gsi->dev, "error %d halting modem channel %u\n",
 			ret, channel_id);
+}
+
+void gsi_modem_channel_halt(struct gsi *gsi, u32 channel_id)
+{
+	mutex_lock(&gsi->mutex);
+	gsi_modem_channel_halt_locked(gsi, channel_id);
+	mutex_unlock(&gsi->mutex);
 }
 
 /* Enable or disable flow control for a modem GSI TX channel (IPA v4.2+) */
@@ -2000,7 +2012,7 @@ err_unwind_modem:
 
 		mask ^= BIT(channel_id);
 
-		gsi_modem_channel_halt(gsi, channel_id);
+		gsi_modem_channel_halt_locked(gsi, channel_id);
 	}
 
 err_unwind:
@@ -2027,7 +2039,7 @@ static void gsi_channel_teardown(struct gsi *gsi)
 
 		mask ^= BIT(channel_id);
 
-		gsi_modem_channel_halt(gsi, channel_id);
+		gsi_modem_channel_halt_locked(gsi, channel_id);
 	}
 
 	channel_id = gsi->channel_count - 1;

@@ -531,6 +531,10 @@ static void ipa_modem_crashed(struct ipa *ipa)
 
 	ipa_endpoint_modem_pause_all(ipa, false);
 
+	ipa_endpoint_modem_hol_block_clear_all(ipa);
+
+	ipa_endpoint_modem_halt_all(ipa);
+
 	ret = ipa_modem_stop(ipa);
 	if (ret)
 		dev_err(dev, "error %d stopping modem\n", ret);

@@ -208,6 +208,13 @@ int gsi_setup_command(struct gsi_trans *trans);
 int gsi_channel_stop(struct gsi *gsi, u32 channel_id);
 
 /**
+ * gsi_modem_channel_halt() - Halt a modem GSI channel
+ * @gsi:	GSI pointer returned by gsi_setup()
+ * @channel_id:	Modem channel to halt
+ */
+void gsi_modem_channel_halt(struct gsi *gsi, u32 channel_id);
+
+/**
  * gsi_modem_channel_flow_control() - Set channel flow control state (IPA v4.2+)
  * @gsi:	GSI pointer returned by gsi_setup()
  * @channel_id:	Modem TX channel to control

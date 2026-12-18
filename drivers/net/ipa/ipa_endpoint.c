@@ -600,6 +600,27 @@ void ipa_endpoint_modem_pause_all(struct ipa *ipa, bool enable)
 	}
 }
 
+/* Halt all modem GSI channels prior to modem reset.  Starting with IPA v4.0,
+ * both TX (toward IPA) and RX (from IPA) modem channels must be halted so no
+ * stale descriptors are injected while the modem subsystem restarts.
+ */
+void ipa_endpoint_modem_halt_all(struct ipa *ipa)
+{
+	u32 endpoint_id = 0;
+
+	while (endpoint_id < ipa->endpoint_count) {
+		struct ipa_endpoint *endpoint = &ipa->endpoint[endpoint_id++];
+
+		if (endpoint->ee_id != GSI_EE_MODEM)
+			continue;
+
+		if (endpoint->toward_ipa && ipa->version < IPA_VERSION_4_0)
+			continue;
+
+		gsi_modem_channel_halt(&ipa->gsi, endpoint->channel_id);
+	}
+}
+
 /* Reset all modem endpoints to use the default exception endpoint */
 int ipa_endpoint_modem_exception_reset_all(struct ipa *ipa)
 {
