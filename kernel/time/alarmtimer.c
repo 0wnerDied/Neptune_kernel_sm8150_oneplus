@@ -279,12 +279,15 @@ static int alarmtimer_suspend(struct device *dev)
 	 * for.
 	 */
 	/*
-	 * Round sub-second wakeups up to whole seconds before programming
-	 * the 1-second-resolution RTC alarm so truncation never fires early.
+	 * rtc_read_time() floors the current RTC second phase f_now in [0, 1s),
+	 * so tick (now + K) fires after (K - f_now) seconds.  Add 1 second on
+	 * top of DIV_ROUND_UP_ULL(min, NSEC_PER_SEC) so (K - f_now) >= min for
+	 * every f_now in [0, 1s) and the RTC never wakes before the hrtimer
+	 * deadline only to trip the < 2s -EBUSY check on autosleep retry.
 	 */
-	if (ktime_to_ns(min) <= KTIME_MAX - (NSEC_PER_SEC - 1))
+	if (ktime_to_ns(min) <= KTIME_MAX - (2 * NSEC_PER_SEC - 1))
 		min = ktime_set(DIV_ROUND_UP_ULL(ktime_to_ns(min),
-						 NSEC_PER_SEC), 0);
+						 NSEC_PER_SEC) + 1, 0);
 
 	min = rtc_bound_alarmtime(rtc, min);
 
