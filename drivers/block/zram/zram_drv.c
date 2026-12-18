@@ -3061,6 +3061,15 @@ static ssize_t disksize_store(struct device *dev, struct device_attribute *attr,
 		return -EBUSY;
 	}
 
+	if (IS_ENABLED(CONFIG_ZRAM_ONEPLUS_VBSWAP) &&
+	    oneplus_sm8150_machine() &&
+	    !strcmp(zram->disk->disk_name, "vbswap0")) {
+		u64 min_disksize = round_up((u64)totalram_pages() << PAGE_SHIFT,
+					    SZ_1G);
+
+		disksize = max(disksize, min_t(u64, min_disksize, 12ULL * SZ_1G));
+	}
+
 	disksize = PAGE_ALIGN(disksize);
 	num_pages = disksize >> PAGE_SHIFT;
 	/* Slots are addressed by an unsigned long index */
