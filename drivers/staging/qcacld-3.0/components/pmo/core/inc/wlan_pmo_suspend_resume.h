@@ -355,6 +355,17 @@ QDF_STATUS pmo_core_config_listen_interval(struct wlan_objmgr_vdev *vdev,
 QDF_STATUS pmo_core_config_modulated_dtim(struct wlan_objmgr_vdev *vdev,
 					  uint32_t mod_dtim);
 
+/**
+ * pmo_core_config_sta_ps_inactivity_time() - set STA BMPS inactivity timeout
+ * @vdev: objmgr vdev handle
+ * @low_power: true to apply WoW inactivity timeout, false to restore normal
+ *
+ * Return: QDF_STATUS
+ */
+QDF_STATUS
+pmo_core_config_sta_ps_inactivity_time(struct wlan_objmgr_vdev *vdev,
+				       bool low_power);
+
 #ifdef SYSTEM_PM_CHECK
 /**
  * pmo_core_system_resume() - function to handle system resume notification
