@@ -5,6 +5,7 @@
  */
 
 #include <linux/capability.h>
+#include <linux/cleanup.h>
 #include <linux/errno.h>
 #include <linux/etherdevice.h>
 #include <linux/if_arp.h>
@@ -14,6 +15,7 @@
 #include <linux/oneplus/guacamole.h>
 #include <linux/pm_runtime.h>
 #include <linux/skbuff.h>
+#include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include <net/pkt_sched.h>
 
@@ -502,6 +504,10 @@ static void ipa_modem_crashed(struct ipa *ipa)
 
 	/* Prevent the modem from triggering a call to ipa_setup() */
 	ipa_smp2p_irq_disable_setup(ipa);
+
+	/* Stop new modem QMI requests before tearing down endpoints */
+	scoped_guard(spinlock, &ipa->qmi.modem_lock)
+		WRITE_ONCE(ipa->qmi.modem_ready, false);
 
 	ret = pm_runtime_get_sync(dev);
 	if (ret < 0) {
