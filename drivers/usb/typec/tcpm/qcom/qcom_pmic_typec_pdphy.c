@@ -247,11 +247,6 @@ qcom_pmic_typec_pdphy_pd_transmit_signal(struct pmic_typec_pdphy *pmic_typec_pdp
 		goto done;
 
 	val = TX_CONTROL_SEND_SIGNAL;
-	if (negotiated_rev == PD_REV30)
-		val |= TX_CONTROL_RETRY_COUNT(2);
-	else
-		val |= TX_CONTROL_RETRY_COUNT(3);
-
 	if (type == TCPC_TX_CABLE_RESET)
 		val |= TX_CONTROL_FRAME_TYPE_CABLE_RESET;
 
@@ -428,12 +423,22 @@ static irqreturn_t qcom_pmic_typec_pdphy_isr(int irq, void *dev_id)
 {
 	struct pmic_typec_pdphy_irq_data *irq_data = dev_id;
 	struct pmic_typec_pdphy *pmic_typec_pdphy = irq_data->pmic_typec_pdphy;
+	unsigned long flags;
 
 	switch (irq_data->virq) {
 	case PMIC_PDPHY_SIG_RX_IRQ:
 		schedule_work(&pmic_typec_pdphy->reset_work);
 		break;
 	case PMIC_PDPHY_SIG_TX_IRQ:
+		spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
+		regmap_write(pmic_typec_pdphy->regmap,
+			     pmic_typec_pdphy->base + USB_PDPHY_BIST_MODE_REG, 0);
+		regmap_write(pmic_typec_pdphy->regmap,
+			     pmic_typec_pdphy->base + USB_PDPHY_TX_CONTROL_REG, 0);
+		spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
+		tcpm_pd_transmit_complete(pmic_typec_pdphy->tcpm_port,
+					  TCPC_TX_SUCCESS);
+		break;
 	case PMIC_PDPHY_MSG_TX_IRQ:
 		tcpm_pd_transmit_complete(pmic_typec_pdphy->tcpm_port,
 					  TCPC_TX_SUCCESS);
