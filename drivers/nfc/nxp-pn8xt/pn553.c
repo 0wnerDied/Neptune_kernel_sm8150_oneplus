@@ -31,7 +31,8 @@
 #include "pn8xt.h"
 
 #define PN553_MAX_TRANSFER 512
-#define PN553_WAKEUP_MS 5000
+#define PN553_WAKEUP_MS 500
+#define PN553_WAKE_HANDOFF_MS 200
 #define PN553_ROM_REPLY_LEN 14
 #define PN553_ROM_READY_US 2000000
 
@@ -49,6 +50,7 @@ struct pn8xt_nfc {
 	spinlock_t irq_lock; /* Keep the IRQ enable depth balanced. */
 	bool irq_enabled;
 	bool irq_wake;
+	bool wake_handoff;
 	bool removed;
 	u8 *rx_buf;
 	u8 *tx_buf;
@@ -180,8 +182,17 @@ static ssize_t pn553_read(struct file *file, char __user *buf, size_t count, lof
 	count = min_t(size_t, count, PN553_MAX_TRANSFER);
 	ret = i2c_master_recv(nfc->client, nfc->rx_buf, count);
 	usleep_range(1000, 1100);
-	if (ret > 0 && copy_to_user(buf, nfc->rx_buf, ret))
-		return -EFAULT;
+	if (ret > 0) {
+		if (copy_to_user(buf, nfc->rx_buf, ret))
+			return -EFAULT;
+		if (device_may_wakeup(&nfc->client->dev) &&
+		    !gpiod_get_value_cansleep(nfc->irq_gpio)) {
+			pm_relax(&nfc->client->dev);
+			if (xchg(&nfc->wake_handoff, false))
+				pm_wakeup_event(&nfc->client->dev,
+						PN553_WAKE_HANDOFF_MS);
+		}
+	}
 	return ret;
 }
 
@@ -484,6 +495,7 @@ static int pn553_suspend(struct device *dev)
 		if (ret < 0)
 			return ret;
 		if (ret) {
+			WRITE_ONCE(nfc->wake_handoff, true);
 			pm_wakeup_event(dev, PN553_WAKEUP_MS);
 			return -EBUSY;
 		}
@@ -494,8 +506,10 @@ static int pn553_suspend(struct device *dev)
 		return ret;
 	if (powered && device_may_wakeup(dev)) {
 		pn553_set_irq(nfc, true);
-		if (!enable_irq_wake(nfc->client->irq))
+		if (!enable_irq_wake(nfc->client->irq)) {
 			nfc->irq_wake = true;
+			WRITE_ONCE(nfc->wake_handoff, true);
+		}
 	}
 	return 0;
 }
@@ -503,12 +517,18 @@ static int pn553_suspend(struct device *dev)
 static int pn553_resume(struct device *dev)
 {
 	struct pn8xt_nfc *nfc = dev_get_drvdata(dev);
+	bool was_wake = nfc->irq_wake;
+	int ret;
 
-	if (nfc->irq_wake) {
+	if (was_wake) {
 		disable_irq_wake(nfc->client->irq);
 		nfc->irq_wake = false;
 	}
-	return pinctrl_pm_select_default_state(dev);
+	ret = pinctrl_pm_select_default_state(dev);
+	if (was_wake && READ_ONCE(nfc->irq_enabled) &&
+	    !gpiod_get_value_cansleep(nfc->irq_gpio))
+		WRITE_ONCE(nfc->wake_handoff, false);
+	return ret;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(pn553_pm_ops, pn553_suspend, pn553_resume);
