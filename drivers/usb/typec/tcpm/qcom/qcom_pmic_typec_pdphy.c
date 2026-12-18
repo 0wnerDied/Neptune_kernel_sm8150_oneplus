@@ -62,7 +62,7 @@
 /* VDD regulator */
 #define VDD_PDPHY_VOL_MIN		2800000	/* uV */
 #define VDD_PDPHY_VOL_MAX		3300000	/* uV */
-#define VDD_PDPHY_HPM_LOAD		3000	/* uA */
+#define VDD_PDPHY_HPM_LOAD		10000	/* uA */
 
 /* Message Spec Rev field */
 #define PD_MSG_HDR_REV(hdr)		(((hdr) >> 6) & 3)
@@ -511,23 +511,38 @@ static int qcom_pmic_typec_pdphy_start(struct pmic_typec *tcpm,
 	int i;
 	int ret;
 
-	ret = regulator_enable(pmic_typec_pdphy->vdd_pdphy);
+	ret = regulator_set_load(pmic_typec_pdphy->vdd_pdphy,
+				 VDD_PDPHY_HPM_LOAD);
 	if (ret)
 		return ret;
+
+	ret = regulator_set_voltage(pmic_typec_pdphy->vdd_pdphy,
+				    VDD_PDPHY_VOL_MIN, VDD_PDPHY_VOL_MAX);
+	if (ret)
+		goto err_clear_load;
+
+	ret = regulator_enable(pmic_typec_pdphy->vdd_pdphy);
+	if (ret)
+		goto err_clear_voltage;
 
 	pmic_typec_pdphy->tcpm_port = tcpm_port;
 
 	ret = pmic_typec_pdphy_reset(pmic_typec_pdphy);
 	if (ret)
-		goto err_disable_vdd_pdhy;
+		goto err_disable_vdd_pdphy;
 
 	for (i = 0; i < pmic_typec_pdphy->nr_irqs; i++)
 		enable_irq(pmic_typec_pdphy->irq_data[i].irq);
 
 	return 0;
 
-err_disable_vdd_pdhy:
+err_disable_vdd_pdphy:
 	regulator_disable(pmic_typec_pdphy->vdd_pdphy);
+err_clear_voltage:
+	regulator_set_voltage(pmic_typec_pdphy->vdd_pdphy, 0,
+			      VDD_PDPHY_VOL_MAX);
+err_clear_load:
+	regulator_set_load(pmic_typec_pdphy->vdd_pdphy, 0);
 
 	return ret;
 }
@@ -545,6 +560,9 @@ static void qcom_pmic_typec_pdphy_stop(struct pmic_typec *tcpm)
 	qcom_pmic_typec_pdphy_reset_on(pmic_typec_pdphy);
 
 	regulator_disable(pmic_typec_pdphy->vdd_pdphy);
+	regulator_set_voltage(pmic_typec_pdphy->vdd_pdphy, 0,
+			      VDD_PDPHY_VOL_MAX);
+	regulator_set_load(pmic_typec_pdphy->vdd_pdphy, 0);
 }
 
 int qcom_pmic_typec_pdphy_probe(struct platform_device *pdev,
