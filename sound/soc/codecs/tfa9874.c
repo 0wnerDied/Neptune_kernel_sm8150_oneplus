@@ -8,6 +8,7 @@
 #include <linux/i2c.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/nvmem-provider.h>
 #include <linux/of.h>
 #include <linux/overflow.h>
@@ -109,9 +110,11 @@ static const u8 tfa9874_chip_masks[] = {
 };
 
 struct tfa9874 {
+	struct mutex fw_lock; /* Serializes one-shot firmware container loading. */
 	const struct firmware *firmware;
 	const struct tfa9874_pm3_device *part;
 	struct gpio_desc *reset;
+	u16 revision;
 	enum tfa9874_profile profile;
 	enum tfa9874_selection selection;
 	enum tfa9874_playback_state playback_state;
@@ -289,6 +292,16 @@ static int tfa9874_release_playback(struct snd_soc_dai *dai)
 	return ret;
 }
 
+static void tfa9874_release_firmware(void *data)
+{
+	struct tfa9874 *tfa = data;
+
+	guard(mutex)(&tfa->fw_lock);
+	release_firmware(tfa->firmware);
+	tfa->firmware = NULL;
+	tfa->part = NULL;
+}
+
 static int tfa9874_dai_startup(struct snd_pcm_substream *substream,
 			       struct snd_soc_dai *dai)
 {
@@ -301,6 +314,7 @@ static int tfa9874_dai_startup(struct snd_pcm_substream *substream,
 	if (tfa->probe_error)
 		return tfa->probe_error;
 
+	guard(mutex)(&tfa->fw_lock);
 	if (tfa->firmware)
 		return 0;
 
@@ -315,8 +329,8 @@ static int tfa9874_dai_startup(struct snd_pcm_substream *substream,
 		return PTR_ERR(part);
 	}
 
-	tfa->firmware = fw;
 	tfa->part = part;
+	tfa->firmware = fw;
 	return 0;
 }
 
@@ -338,13 +352,6 @@ static void tfa9874_dai_shutdown(struct snd_pcm_substream *substream,
 		tfa9874_release_playback(dai);
 	else if (tfa->playback_state == TFA9874_OUTPUT_ENABLED)
 		tfa9874_mute_playback(dai, substream->stream);
-
-	if (snd_soc_dai_active(dai))
-		return;
-
-	release_firmware(tfa->firmware);
-	tfa->firmware = NULL;
-	tfa->part = NULL;
 }
 
 static int tfa9874_setup_registers(struct i2c_client *client, const struct firmware *fw,
@@ -485,8 +492,7 @@ static int tfa9874_configure_down(struct i2c_client *client, struct tfa9874 *tfa
 		tfa->reset_held = false;
 	}
 
-	ret = i2c_smbus_read_word_swapped(client, TFA9874_REVISION_REG);
-	switch (ret) {
+	switch (tfa->revision) {
 	case 0x0a74:
 		settings = tfa9874_rev_a;
 		count = ARRAY_SIZE(tfa9874_rev_a);
@@ -500,7 +506,7 @@ static int tfa9874_configure_down(struct i2c_client *client, struct tfa9874 *tfa
 		count = ARRAY_SIZE(tfa9874_rev_c);
 		break;
 	default:
-		return ret < 0 ? ret : -EOPNOTSUPP;
+		return -EOPNOTSUPP;
 	}
 
 	ret = tfa9874_powerdown(client);
@@ -1091,7 +1097,7 @@ static int tfa9874_powerdown(struct i2c_client *client)
 	return (control & TFA9874_POWER_MASK) == TFA9874_PWDN ? 0 : -EIO;
 }
 
-static int tfa9874_identify(struct i2c_client *client)
+static int tfa9874_identify(struct i2c_client *client, u16 *rev)
 {
 	struct device *dev = &client->dev;
 	int revision;
@@ -1103,6 +1109,7 @@ static int tfa9874_identify(struct i2c_client *client)
 		return dev_err_probe(dev, -ENODEV, "Unexpected part revision 0x%04x\n",
 				     revision);
 
+	*rev = revision;
 	dev_info(dev, "TFA9874 revision 0x%04x\n", revision);
 	return 0;
 }
@@ -1125,6 +1132,7 @@ static int tfa9874_probe(struct i2c_client *client)
 	};
 	struct gpio_desc *reset;
 	struct tfa9874 *tfa;
+	u16 revision = 0;
 	int ret;
 
 	if (guacamole && client->addr != TFA9874_GUAC_RECEIVER_ADDR &&
@@ -1134,7 +1142,7 @@ static int tfa9874_probe(struct i2c_client *client)
 	reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
 	ret = IS_ERR(reset) ? PTR_ERR(reset) : tfa9874_reset(reset);
 	if (!ret)
-		ret = tfa9874_identify(client);
+		ret = tfa9874_identify(client, &revision);
 	if (!ret && IS_ENABLED(CONFIG_NVMEM))
 		ret = PTR_ERR_OR_ZERO(devm_nvmem_register(dev, &config));
 	if (!guacamole || ret == -EPROBE_DEFER)
@@ -1151,8 +1159,13 @@ static int tfa9874_probe(struct i2c_client *client)
 
 	/* Keep the other links on the Tavil card available on amplifier faults. */
 	tfa->probe_error = ret;
+	tfa->revision = revision;
 	tfa->reset = IS_ERR(reset) ? NULL : reset;
 	tfa->playback_enabled = true;
+	mutex_init(&tfa->fw_lock);
+	ret = devm_add_action_or_reset(dev, tfa9874_release_firmware, tfa);
+	if (ret)
+		return ret;
 	i2c_set_clientdata(client, tfa);
 	return devm_snd_soc_register_component(dev, &tfa9874_component, &tfa9874_dai, 1);
 }
