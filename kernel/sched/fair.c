@@ -8530,6 +8530,14 @@ static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	/*
 	 * Must not reference @p after __dequeue_task(DEQUEUE_DELAYED).
 	 */
+	if (!rq->cfs.h_nr_queued && rq->fair_server.dl_server_active &&
+	    rq->fair_server.dl_defer_armed &&
+	    !rq->fair_server.dl_defer_running) {
+		if (rq->fair_server.runtime < 0)
+			rq->fair_server.runtime = 0;
+		dl_server_stop(&rq->fair_server);
+	}
+
 	return true;
 }
 
