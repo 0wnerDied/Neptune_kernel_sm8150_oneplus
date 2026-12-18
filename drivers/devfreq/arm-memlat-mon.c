@@ -15,6 +15,7 @@
 #include <linux/perf/arm_pmuv3.h>
 #include <linux/perf_event.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <soc/qcom/osm-l3.h>
 
 #include "governor_memlat.h"
@@ -69,6 +70,7 @@ struct arm_memlat {
 	struct memlat_cpu *cpu;
 	struct devfreq_dev_profile profile;
 	struct device *dev;
+	struct devfreq *df;
 	struct icc_path *path;
 	struct hlist_node node;
 	u32 miss_type;
@@ -538,6 +540,7 @@ static int memlat_probe(struct platform_device *pdev)
 	if (IS_ERR(df))
 		return dev_err_probe(dev, PTR_ERR(df), "cannot register devfreq\n");
 
+	lat->df = df;
 	return devm_devfreq_register_opp_notifier(dev, df);
 }
 
@@ -547,11 +550,28 @@ static const struct of_device_id memlat_match[] = {
 	{ }
 };
 
+static int memlat_suspend(struct device *dev)
+{
+	struct arm_memlat *lat = dev_get_drvdata(dev);
+
+	return devfreq_suspend_device(lat->df);
+}
+
+static int memlat_resume(struct device *dev)
+{
+	struct arm_memlat *lat = dev_get_drvdata(dev);
+
+	return devfreq_resume_device(lat->df);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(memlat_pm_ops, memlat_suspend, memlat_resume);
+
 static struct platform_driver memlat_driver = {
 	.probe = memlat_probe,
 	.driver = {
 		.name = "arm-memlat-mon",
 		.of_match_table = memlat_match,
+		.pm = pm_sleep_ptr(&memlat_pm_ops),
 	},
 };
 
