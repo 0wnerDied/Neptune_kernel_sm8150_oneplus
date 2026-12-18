@@ -432,7 +432,8 @@ static void task_non_contending(struct sched_dl_entity *dl_se, bool dl_task)
 	 * If the "0-lag time" already passed, decrease the active
 	 * utilization now, instead of starting a timer
 	 */
-	if ((zerolag_time < 0) || hrtimer_active(&dl_se->inactive_timer)) {
+	if (zerolag_time < 0 || hrtimer_active(&dl_se->inactive_timer) ||
+	    (dl_server(dl_se) && dl_se->dl_defer_armed && !dl_se->dl_defer_running)) {
 		if (dl_server(dl_se)) {
 			sub_running_bw(dl_se, dl_rq);
 		} else {
@@ -1146,7 +1147,8 @@ static enum hrtimer_restart dl_server_timer(struct hrtimer *timer, struct sched_
 	scoped_guard (rq_lock, rq) {
 		struct rq_flags *rf = &scope.rf;
 
-		if (!dl_se->dl_throttled || !dl_se->dl_runtime)
+		if (!dl_se->dl_server_active || !dl_se->dl_throttled ||
+		    !dl_se->dl_runtime || hrtimer_is_queued(timer))
 			return HRTIMER_NORESTART;
 
 		sched_clock_tick();
@@ -1158,6 +1160,10 @@ static enum hrtimer_restart dl_server_timer(struct hrtimer *timer, struct sched_
 		 * friends.
 		 */
 		rq->donor->sched_class->update_curr(rq);
+
+		if (!dl_se->dl_server_active || !dl_se->dl_throttled ||
+		    hrtimer_is_queued(timer))
+			return HRTIMER_NORESTART;
 
 		if (dl_se->dl_defer_idle) {
 			dl_server_stop(dl_se);
@@ -1484,8 +1490,13 @@ static void update_curr_dl_se(struct rq *rq, struct sched_dl_entity *dl_se, s64 
 
 		replenish_dl_new_period(dl_se, dl_se->rq);
 
-		if (idle)
+		if (idle) {
+			if (dl_se == &rq->fair_server && !rq->cfs.h_nr_queued) {
+				dl_server_stop(dl_se);
+				return;
+			}
 			dl_se->dl_defer_idle = 1;
+		}
 
 		/*
 		 * Not being able to start the timer seems problematic. If it could not
