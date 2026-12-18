@@ -22,6 +22,7 @@ struct schedtune_compat {
 	unsigned int boost;
 	bool is_top_app;
 	bool is_foreground;
+	bool is_background;
 	bool flags[SCHEDTUNE_NUM_FLAGS];
 };
 
@@ -84,6 +85,34 @@ bool schedtune_compat_prefer_idle(struct task_struct *p)
 		return true;
 
 	return st->is_foreground && guacamole_interaction_active();
+}
+
+bool schedtune_compat_should_pack_silver(struct task_struct *p)
+{
+	struct cgroup_subsys_state *css;
+	struct schedtune_compat *st;
+
+	if (!static_branch_unlikely(&schedtune_compat_used))
+		return false;
+
+	if (guacamole_interaction_active() || rt_task(p) || dl_task(p))
+		return false;
+
+	if (p->flags & PF_KTHREAD) {
+		if ((p->flags & PF_NO_SETAFFINITY) || task_nice(p) < 0)
+			return false;
+		return true;
+	}
+
+	guard(rcu)();
+	css = task_css(p, schedtune_cgrp_id);
+	st = css_schedtune(css);
+	if (st->is_background)
+		return true;
+
+	return !st->is_top_app && !st->is_foreground &&
+	       !READ_ONCE(st->uc_min).value &&
+	       !READ_ONCE(st->flags[SCHEDTUNE_PREFER_IDLE]);
 }
 
 static bool schedtune_compat_is_top_app(struct task_struct *p)
@@ -157,6 +186,9 @@ static int schedtune_css_online(struct cgroup_subsys_state *css)
 		}
 	} else if (!strcmp(name, "foreground")) {
 		st->is_foreground = true;
+		schedtune_enable_used();
+	} else if (!strcmp(name, "background")) {
+		st->is_background = true;
 		schedtune_enable_used();
 	}
 

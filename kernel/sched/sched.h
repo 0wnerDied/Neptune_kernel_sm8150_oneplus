@@ -3862,9 +3862,15 @@ static inline bool uclamp_rq_is_idle(struct rq *rq)
 
 #ifdef CONFIG_SCHEDTUNE_COMPAT
 bool schedtune_compat_prefer_idle(struct task_struct *p);
+bool schedtune_compat_should_pack_silver(struct task_struct *p);
 void schedtune_compat_on_exec(struct task_struct *p);
 #else
 static inline bool schedtune_compat_prefer_idle(struct task_struct *p)
+{
+	return false;
+}
+
+static inline bool schedtune_compat_should_pack_silver(struct task_struct *p)
 {
 	return false;
 }
