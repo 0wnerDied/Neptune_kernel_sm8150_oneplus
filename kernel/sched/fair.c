@@ -9833,6 +9833,88 @@ compute_energy(struct energy_env *eenv, struct perf_domain *pd,
  * other use-cases too. So, until someone finds a better way to solve this,
  * let's keep things simple by re-using the existing slow path.
  */
+static unsigned long asym_min_cpu_capacity(struct perf_domain *pd)
+{
+	unsigned long min_cap = ULONG_MAX;
+
+	for (; pd; pd = pd->next) {
+		int cpu = cpumask_first(perf_domain_span(pd));
+
+		if (cpu < nr_cpu_ids)
+			min_cap = min(min_cap, arch_scale_cpu_capacity(cpu));
+	}
+
+	return min_cap;
+}
+
+static int find_little_cluster_cpu(struct task_struct *p,
+				   struct sched_domain *sd,
+				   struct perf_domain *pd,
+				   struct cpumask *cpus, int prev_cpu,
+				   unsigned long min_cap,
+				   unsigned long p_util_min,
+				   unsigned long p_util_max,
+				   bool prefer_active)
+{
+	long best_spare_cap = -1;
+	bool best_active = false;
+	int best_cpu = -1;
+	int cpu;
+
+	for (; pd; pd = pd->next) {
+		if (!cpumask_and(cpus, perf_domain_span(pd), cpu_online_mask))
+			continue;
+
+		cpu = cpumask_first(cpus);
+		if (arch_scale_cpu_capacity(cpu) > min_cap)
+			continue;
+
+		for_each_cpu(cpu, cpus) {
+			unsigned long util_min = p_util_min;
+			unsigned long util_max = p_util_max;
+			struct rq *rq = cpu_rq(cpu);
+			unsigned long cpu_cap, util;
+			bool active;
+			int fits;
+
+			if (!cpumask_test_cpu(cpu, sched_domain_span(sd)))
+				continue;
+
+			if (!cpumask_test_cpu(cpu, p->cpus_ptr))
+				continue;
+
+			util = cpu_util(cpu, p, cpu, 0);
+			cpu_cap = capacity_of(cpu);
+
+			if (uclamp_is_used() && !uclamp_rq_is_idle(rq)) {
+				util_min = max(uclamp_rq_get(rq, UCLAMP_MIN),
+					       p_util_min);
+				util_max = max(uclamp_rq_get(rq, UCLAMP_MAX),
+					       p_util_max);
+			}
+
+			fits = util_fits_cpu(util, util_min, util_max, cpu);
+			if (fits <= 0)
+				continue;
+
+			lsub_positive(&cpu_cap, util);
+			active = prefer_active && !available_idle_cpu(cpu);
+
+			if (best_cpu < 0 || active > best_active ||
+			    (active == best_active &&
+			     ((long)cpu_cap > best_spare_cap ||
+			      ((long)cpu_cap == best_spare_cap &&
+			       cpu == prev_cpu)))) {
+				best_spare_cap = cpu_cap;
+				best_active = active;
+				best_cpu = cpu;
+			}
+		}
+	}
+
+	return best_cpu;
+}
+
 static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sync)
 {
 	struct cpumask *cpus = this_cpu_cpumask_var_ptr(select_rq_mask);
@@ -9875,8 +9957,17 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 	target = prev_cpu;
 
-	if (!task_util_est(p) && p_util_min == 0)
-		return target;
+	if (!task_util_est(p) && p_util_min == 0 && !prefer_idle) {
+		unsigned long min_cap = asym_min_cpu_capacity(pd);
+
+		if (arch_scale_cpu_capacity(prev_cpu) <= min_cap)
+			return target;
+
+		cpu = find_little_cluster_cpu(p, sd, pd, cpus, prev_cpu,
+					      min_cap, 0, p_util_max,
+					      schedtune_compat_should_pack_silver(p));
+		return cpu >= 0 ? cpu : target;
+	}
 
 	eenv_task_busy_time(&eenv, p, prev_cpu);
 
