@@ -265,6 +265,11 @@ int __cgroup_task_count(const struct cgroup *cgrp);
 int cgroup_task_count(const struct cgroup *cgrp);
 
 /*
+ * freezer.c
+ */
+void cgroup_freezer_reclaim_cancel(struct cgroup *cgrp);
+
+/*
  * rstat.c
  */
 int css_rstat_init(struct cgroup_subsys_state *css);

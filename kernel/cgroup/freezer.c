@@ -1,12 +1,232 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/cgroup.h>
+#include <linux/jiffies.h>
+#include <linux/notifier.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/task.h>
 #include <linux/sched/signal.h>
+#include <linux/spinlock.h>
+#include <linux/swap.h>
+#include <linux/workqueue.h>
+#include <drm/panel-samsung-oneplus.h>
 
 #include "cgroup-internal.h"
 
 #include <trace/events/cgroup.h>
+
+/*
+ * Frozen cgroups keep their anonymous memory resident although their tasks
+ * cannot touch it until they are thawed. Once a cgroup with tasks has stayed
+ * frozen for FREEZER_RECLAIM_DELAY_MS, page out the private anonymous memory
+ * of its processes into swap from a deferrable worker.
+ *
+ * Reclaim only runs while the panel is on, so a frozen system in DOZE or
+ * s2idle is never woken up for it. Work interrupted by the panel turning off
+ * is resumed once the panel is back on.
+ *
+ * Lock order: cgroup_mutex -> css_set_lock -> freezer_reclaim_lock.
+ * freezer_reclaim_lock is a leaf lock taken with interrupts disabled, and
+ * cgroup_put() is never called under it. Each queued cgroup holds a
+ * reference which is owned by whoever unlinks it from freezer_reclaim_list.
+ */
+#define FREEZER_RECLAIM_DELAY_MS	8000
+#define FREEZER_RECLAIM_MAX_MMS		16
+#define FREEZER_RECLAIM_MIN_SWAP	((long)(SWAP_CLUSTER_MAX * 64))
+
+static void freezer_reclaim_work_fn(struct work_struct *work);
+
+static DEFINE_SPINLOCK(freezer_reclaim_lock);
+static LIST_HEAD(freezer_reclaim_list);
+static DECLARE_DEFERRABLE_WORK(freezer_reclaim_work, freezer_reclaim_work_fn);
+
+static bool freezer_reclaim_panel_on(void)
+{
+	return samsung_oneplus_panel_get_power_state() == MSM_DPU_PANEL_ON;
+}
+
+/* Arm the worker for the first queued cgroup while the panel is on */
+static void freezer_reclaim_kick(void)
+{
+	struct cgroup *cgrp;
+	unsigned long delay = 0;
+
+	lockdep_assert_held(&freezer_reclaim_lock);
+
+	if (!freezer_reclaim_panel_on())
+		return;
+
+	cgrp = list_first_entry_or_null(&freezer_reclaim_list, struct cgroup,
+					freezer.reclaim_node);
+	if (!cgrp)
+		return;
+
+	if (time_before(jiffies, cgrp->freezer.reclaim_due_jiffies))
+		delay = cgrp->freezer.reclaim_due_jiffies - jiffies;
+
+	queue_delayed_work(system_power_efficient_wq, &freezer_reclaim_work,
+			   delay);
+}
+
+/*
+ * Queue @cgrp for proactive reclaim. Entries are appended with the same
+ * delay, so freezer_reclaim_list stays sorted by reclaim_due_jiffies.
+ */
+static void freezer_reclaim_queue(struct cgroup *cgrp)
+{
+	unsigned long flags;
+
+	lockdep_assert_held(&css_set_lock);
+
+	if (!cgroup_parent(cgrp) || cgroup_is_dead(cgrp) ||
+	    cgrp->freezer.nr_frozen_tasks <= 0)
+		return;
+
+	spin_lock_irqsave(&freezer_reclaim_lock, flags);
+	if (!cgrp->freezer.reclaim_done &&
+	    list_empty(&cgrp->freezer.reclaim_node) && cgroup_tryget(cgrp)) {
+		cgrp->freezer.reclaim_due_jiffies = jiffies +
+			msecs_to_jiffies(FREEZER_RECLAIM_DELAY_MS);
+		list_add_tail(&cgrp->freezer.reclaim_node,
+			      &freezer_reclaim_list);
+		freezer_reclaim_kick();
+	}
+	spin_unlock_irqrestore(&freezer_reclaim_lock, flags);
+}
+
+/*
+ * Forget about proactive reclaim of @cgrp, because it was thawed or is being
+ * removed.
+ */
+void cgroup_freezer_reclaim_cancel(struct cgroup *cgrp)
+{
+	unsigned long flags;
+	bool queued;
+
+	spin_lock_irqsave(&freezer_reclaim_lock, flags);
+	cgrp->freezer.reclaim_done = false;
+	queued = !list_empty(&cgrp->freezer.reclaim_node);
+	if (queued)
+		list_del_init(&cgrp->freezer.reclaim_node);
+	spin_unlock_irqrestore(&freezer_reclaim_lock, flags);
+
+	if (queued)
+		cgroup_put(cgrp);
+}
+
+static bool freezer_reclaim_should_abort(void *priv)
+{
+	struct cgroup *cgrp = priv;
+
+	return !test_bit(CGRP_FROZEN, &cgrp->flags) || cgroup_is_dead(cgrp) ||
+	       !freezer_reclaim_panel_on() ||
+	       get_nr_swap_pages() < FREEZER_RECLAIM_MIN_SWAP;
+}
+
+/* Page out @cgrp's processes and drop the reference owned by the caller */
+static void freezer_reclaim_cgroup(struct cgroup *cgrp)
+{
+	struct mm_struct *mms[FREEZER_RECLAIM_MAX_MMS];
+	unsigned int nr_mms = 0, i, j;
+	struct css_task_iter it;
+	struct task_struct *task;
+	bool aborted = false;
+
+	css_task_iter_start(&cgrp->self, CSS_TASK_ITER_PROCS, &it);
+	while (nr_mms < ARRAY_SIZE(mms) && (task = css_task_iter_next(&it))) {
+		struct mm_struct *mm = get_task_mm(task);
+
+		if (!mm)
+			continue;
+
+		for (j = 0; j < nr_mms; j++) {
+			if (mms[j] == mm)
+				break;
+		}
+		if (j < nr_mms) {
+			mmput(mm);
+			continue;
+		}
+		mms[nr_mms++] = mm;
+	}
+	css_task_iter_end(&it);
+
+	for (i = 0; i < nr_mms; i++) {
+		if (!aborted) {
+			mm_proactive_pageout_anon(mms[i],
+						  freezer_reclaim_should_abort,
+						  cgrp);
+			aborted = freezer_reclaim_should_abort(cgrp);
+		}
+		mmput(mms[i]);
+	}
+
+	spin_lock_irq(&freezer_reclaim_lock);
+	if (test_bit(CGRP_FROZEN, &cgrp->flags) && !cgroup_is_dead(cgrp)) {
+		if (aborted && !freezer_reclaim_panel_on()) {
+			/* Finish on the next screen-on, keep the reference */
+			if (list_empty(&cgrp->freezer.reclaim_node)) {
+				cgrp->freezer.reclaim_due_jiffies = jiffies +
+					msecs_to_jiffies(FREEZER_RECLAIM_DELAY_MS);
+				list_add_tail(&cgrp->freezer.reclaim_node,
+					      &freezer_reclaim_list);
+				cgrp = NULL;
+			}
+		} else {
+			cgrp->freezer.reclaim_done = true;
+		}
+	}
+	spin_unlock_irq(&freezer_reclaim_lock);
+
+	if (cgrp)
+		cgroup_put(cgrp);
+}
+
+static void freezer_reclaim_work_fn(struct work_struct *work)
+{
+	struct cgroup *cgrp;
+
+	if (!freezer_reclaim_panel_on())
+		return;
+
+	spin_lock_irq(&freezer_reclaim_lock);
+	cgrp = list_first_entry_or_null(&freezer_reclaim_list, struct cgroup,
+					freezer.reclaim_node);
+	if (cgrp && time_after_eq(jiffies, cgrp->freezer.reclaim_due_jiffies))
+		list_del_init(&cgrp->freezer.reclaim_node);
+	else
+		cgrp = NULL;
+	spin_unlock_irq(&freezer_reclaim_lock);
+
+	if (cgrp)
+		freezer_reclaim_cgroup(cgrp);
+
+	spin_lock_irq(&freezer_reclaim_lock);
+	freezer_reclaim_kick();
+	spin_unlock_irq(&freezer_reclaim_lock);
+}
+
+static int freezer_reclaim_panel_notify(struct notifier_block *nb,
+					unsigned long state, void *data)
+{
+	if (state == MSM_DPU_PANEL_ON) {
+		spin_lock_irq(&freezer_reclaim_lock);
+		freezer_reclaim_kick();
+		spin_unlock_irq(&freezer_reclaim_lock);
+	}
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block freezer_reclaim_panel_nb = {
+	.notifier_call = freezer_reclaim_panel_notify,
+};
+
+static int __init freezer_reclaim_init(void)
+{
+	return samsung_oneplus_panel_register_notifier(&freezer_reclaim_panel_nb);
+}
+late_initcall(freezer_reclaim_init);
 
 /*
  * Update CGRP_FROZEN of cgroup.flag
@@ -20,10 +240,13 @@ static bool cgroup_update_frozen_flag(struct cgroup *cgrp, bool frozen)
 	if (test_bit(CGRP_FROZEN, &cgrp->flags) == frozen)
 		return false;
 
-	if (frozen)
+	if (frozen) {
 		set_bit(CGRP_FROZEN, &cgrp->flags);
-	else
+		freezer_reclaim_queue(cgrp);
+	} else {
 		clear_bit(CGRP_FROZEN, &cgrp->flags);
+		cgroup_freezer_reclaim_cancel(cgrp);
+	}
 
 	cgroup_file_notify(&cgrp->events_file);
 	TRACE_CGROUP_PATH(notify_frozen, cgrp, frozen);

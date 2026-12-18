@@ -481,6 +481,17 @@ struct cgroup_freezer_state {
 	 * by css_set_lock.
 	 */
 	u64 frozen_nsec;
+
+	/* Fields below are protected by freezer_reclaim_lock */
+
+	/* Entry on the list of frozen cgroups awaiting proactive reclaim */
+	struct list_head reclaim_node;
+
+	/* Earliest time proactive reclaim of the cgroup may start */
+	unsigned long reclaim_due_jiffies;
+
+	/* Has the cgroup been proactively reclaimed since it froze? */
+	bool reclaim_done;
 };
 
 struct cgroup {

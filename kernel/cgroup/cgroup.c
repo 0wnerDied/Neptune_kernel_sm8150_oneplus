@@ -2124,6 +2124,7 @@ static void init_cgroup_housekeeping(struct cgroup *cgrp)
 	INIT_LIST_HEAD(&cgrp->self.children);
 	INIT_LIST_HEAD(&cgrp->cset_links);
 	INIT_LIST_HEAD(&cgrp->pidlists);
+	INIT_LIST_HEAD(&cgrp->freezer.reclaim_node);
 	mutex_init(&cgrp->pidlist_mutex);
 	cgrp->self.cgroup = cgrp;
 	cgrp->self.flags |= CSS_ONLINE;
@@ -6387,6 +6388,8 @@ static int cgroup_destroy_locked(struct cgroup *cgrp)
 	list_for_each_entry(link, &cgrp->cset_links, cset_link)
 		link->cset->dead = true;
 	spin_unlock_irq(&css_set_lock);
+
+	cgroup_freezer_reclaim_cancel(cgrp);
 
 	for_each_css(css, ssid, cgrp)
 		kill_css_sync(css);
