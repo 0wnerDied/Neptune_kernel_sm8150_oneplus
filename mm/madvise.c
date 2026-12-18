@@ -52,6 +52,11 @@
 struct madvise_walk_private {
 	struct mmu_gather *tlb;
 	bool pageout;
+	/* Set by mm_proactive_pageout_anon() */
+	bool proactive;
+	bool (*should_abort)(void *priv);
+	void *priv;
+	unsigned long nr_reclaimed;
 };
 
 enum madvise_lock_mode {
@@ -402,6 +407,25 @@ static void madvise_pageout_prep_folio(struct folio *folio)
 		__folio_set_lru_refs(folio, lru_refs_is_workingset(refs) ? LRU_REFS_WORKINGSET : 0);
 }
 
+static void madvise_reclaim_pages(struct madvise_walk_private *private,
+				  struct list_head *folio_list)
+{
+	if (private->proactive)
+		private->nr_reclaimed += reclaim_pages_proactive(folio_list);
+	else
+		reclaim_pages(folio_list);
+}
+
+static bool madvise_proactive_should_stop(struct madvise_walk_private *private,
+					  struct mm_struct *mm)
+{
+	if (!private->proactive)
+		return false;
+	if (rwsem_is_contended(&mm->mmap_lock))
+		return true;
+	return private->should_abort && private->should_abort(private->priv);
+}
+
 static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 				unsigned long addr, unsigned long end,
 				struct mm_walk *walk)
@@ -421,6 +445,9 @@ static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 
 	if (fatal_signal_pending(current))
 		return -EINTR;
+
+	if (madvise_proactive_should_stop(private, mm))
+		return -EAGAIN;
 
 	pageout_anon_only_filter = pageout && !vma_is_anonymous(vma) &&
 					!can_do_file_pageout(vma);
@@ -490,7 +517,7 @@ static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 huge_unlock:
 		spin_unlock(ptl);
 		if (pageout)
-			reclaim_pages(&folio_list);
+			madvise_reclaim_pages(private, &folio_list);
 		cond_resched();
 		return 0;
 	}
@@ -603,7 +630,7 @@ out:
 		pte_unmap_unlock(start_pte, ptl);
 	}
 	if (pageout)
-		reclaim_pages(&folio_list);
+		madvise_reclaim_pages(private, &folio_list);
 	cond_resched();
 
 	return 0;
@@ -692,6 +719,96 @@ static long madvise_pageout(struct madvise_behavior *madv_behavior)
 
 	return 0;
 }
+
+#ifdef CONFIG_SWAP
+/* Largest address range paged out per mmap_lock hold */
+#define PROACTIVE_PAGEOUT_CHUNK	SZ_64M
+
+/**
+ * mm_proactive_pageout_anon - page out private anonymous memory of an mm
+ * @mm: target address space, pinned by the caller through mm_users
+ * @should_abort: optional callback polled between page table batches
+ * @priv: argument passed to @should_abort
+ *
+ * Reclaim folios mapped exclusively by @mm in private anonymous VMAs, using
+ * the MADV_PAGEOUT page table walker, without leaving workingset shadow
+ * entries behind. Folios shared with other address spaces (e.g. after fork)
+ * and file-backed folios are left alone.
+ *
+ * mmap_lock is only ever trylocked for read and is dropped at least every
+ * PROACTIVE_PAGEOUT_CHUNK bytes. The walk stops as soon as the lock cannot
+ * be taken or is contended, the address space becomes unstable, or
+ * @should_abort returns true.
+ *
+ * Context: Process context. Must not be called with locks held.
+ * Return: number of pages reclaimed.
+ */
+unsigned long mm_proactive_pageout_anon(struct mm_struct *mm,
+					bool (*should_abort)(void *priv),
+					void *priv)
+{
+	struct madvise_walk_private walk_private = {
+		.pageout = true,
+		.proactive = true,
+		.should_abort = should_abort,
+		.priv = priv,
+	};
+	unsigned long addr = 0;
+
+	lru_add_drain();
+
+	for (;;) {
+		struct vm_area_struct *vma;
+		struct vma_iterator vmi;
+		struct mmu_gather tlb;
+		unsigned long end;
+		int err;
+
+		if (should_abort && should_abort(priv))
+			break;
+		if (!mmap_read_trylock(mm))
+			break;
+		if (mm_flags_test(MMF_UNSTABLE, mm)) {
+			mmap_read_unlock(mm);
+			break;
+		}
+
+		vma_iter_init(&vmi, mm, addr);
+		for_each_vma(vmi, vma) {
+			if (vma_is_anonymous(vma) && can_madv_lru_vma(vma))
+				break;
+		}
+		if (!vma) {
+			mmap_read_unlock(mm);
+			break;
+		}
+
+		/* Keep chunk boundaries PMD aligned to avoid splitting THPs */
+		addr = max(addr, vma->vm_start);
+		end = vma->vm_end;
+		if (end - addr > PROACTIVE_PAGEOUT_CHUNK)
+			end = ALIGN_DOWN(addr + PROACTIVE_PAGEOUT_CHUNK,
+					 PMD_SIZE);
+
+		tlb_gather_mmu(&tlb, mm);
+		walk_private.tlb = &tlb;
+		tlb_start_vma(&tlb, vma);
+		err = walk_page_range_vma(vma, addr, end, &cold_walk_ops,
+					  &walk_private);
+		tlb_end_vma(&tlb, vma);
+		tlb_finish_mmu(&tlb);
+		mmap_read_unlock(mm);
+
+		if (err)
+			break;
+
+		addr = end;
+		cond_resched();
+	}
+
+	return walk_private.nr_reclaimed;
+}
+#endif /* CONFIG_SWAP */
 
 bool madvise_free_try_prepare_folio(struct folio *folio, int nr_mappings)
 {

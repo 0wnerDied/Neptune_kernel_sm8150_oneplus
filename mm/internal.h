@@ -1229,6 +1229,7 @@ extern unsigned long  __must_check vm_mmap_pgoff(struct file *, unsigned long,
         unsigned long, unsigned long);
 
 unsigned long reclaim_pages(struct list_head *folio_list);
+unsigned long reclaim_pages_proactive(struct list_head *folio_list);
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 					    struct list_head *folio_list);
 

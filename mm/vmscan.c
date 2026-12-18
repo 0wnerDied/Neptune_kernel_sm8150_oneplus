@@ -129,6 +129,9 @@ struct scan_control {
 	/* Proactive reclaim invoked by userspace */
 	unsigned int proactive:1;
 
+	/* Do not leave workingset shadow entries for reclaimed folios */
+	unsigned int no_workingset_shadow:1;
+
 	/*
 	 * Cgroup memory below memory.low is protected as long as we
 	 * don't threaten to OOM. If any cgroup is reclaimed at
@@ -1745,8 +1748,10 @@ retry:
 			 */
 			count_vm_events(PGLAZYFREED, nr_pages);
 			count_memcg_folio_events(folio, PGLAZYFREED, nr_pages);
-		} else if (!mapping || !__remove_mapping(mapping, folio, true,
-							 sc->target_mem_cgroup))
+		} else if (!mapping ||
+			   !__remove_mapping(mapping, folio,
+					     !sc->no_workingset_shadow,
+					     sc->target_mem_cgroup))
 			goto keep_locked;
 
 		folio_unlock(folio);
@@ -2405,7 +2410,8 @@ static void shrink_active_list(unsigned long nr_to_scan,
 }
 
 static unsigned int reclaim_folio_list(struct list_head *folio_list,
-				      struct pglist_data *pgdat)
+				      struct pglist_data *pgdat,
+				      bool proactive)
 {
 	struct reclaim_stat stat;
 	unsigned int nr_reclaimed;
@@ -2416,6 +2422,8 @@ static unsigned int reclaim_folio_list(struct list_head *folio_list,
 		.may_unmap = 1,
 		.may_swap = 1,
 		.no_demotion = 1,
+		.proactive = proactive,
+		.no_workingset_shadow = proactive,
 	};
 
 	nr_reclaimed = shrink_folio_list(folio_list, pgdat, &sc, &stat, true, NULL);
@@ -2426,10 +2434,16 @@ static unsigned int reclaim_folio_list(struct list_head *folio_list,
 	}
 	trace_mm_vmscan_reclaim_pages(pgdat->node_id, sc.nr_scanned, nr_reclaimed, &stat);
 
+	if (proactive) {
+		mod_node_page_state(pgdat, PGSCAN_PROACTIVE, sc.nr_scanned);
+		mod_node_page_state(pgdat, PGSTEAL_PROACTIVE, nr_reclaimed);
+	}
+
 	return nr_reclaimed;
 }
 
-unsigned long reclaim_pages(struct list_head *folio_list)
+static unsigned long __reclaim_pages(struct list_head *folio_list,
+				     bool proactive)
 {
 	int nid;
 	unsigned int nr_reclaimed = 0;
@@ -2451,15 +2465,33 @@ unsigned long reclaim_pages(struct list_head *folio_list)
 			continue;
 		}
 
-		nr_reclaimed += reclaim_folio_list(&node_folio_list, NODE_DATA(nid));
+		nr_reclaimed += reclaim_folio_list(&node_folio_list,
+						   NODE_DATA(nid), proactive);
 		nid = folio_nid(lru_to_folio(folio_list));
 	} while (!list_empty(folio_list));
 
-	nr_reclaimed += reclaim_folio_list(&node_folio_list, NODE_DATA(nid));
+	nr_reclaimed += reclaim_folio_list(&node_folio_list, NODE_DATA(nid),
+					   proactive);
 
 	memalloc_noreclaim_restore(noreclaim_flag);
 
 	return nr_reclaimed;
+}
+
+unsigned long reclaim_pages(struct list_head *folio_list)
+{
+	return __reclaim_pages(folio_list, false);
+}
+
+/*
+ * Reclaim isolated folios on behalf of a proactive reclaimer. The work is
+ * accounted as PGSCAN_PROACTIVE/PGSTEAL_PROACTIVE, and no workingset shadow
+ * entries are left behind, so faulting the folios back in later is not
+ * mistaken for a working set refault and does not count as a memory stall.
+ */
+unsigned long reclaim_pages_proactive(struct list_head *folio_list)
+{
+	return __reclaim_pages(folio_list, true);
 }
 
 static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,

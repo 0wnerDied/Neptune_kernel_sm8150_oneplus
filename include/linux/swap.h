@@ -409,6 +409,10 @@ void swap_put_entries_direct(swp_entry_t entry, int nr);
  */
 bool folio_free_swap(struct folio *folio);
 
+unsigned long mm_proactive_pageout_anon(struct mm_struct *mm,
+					bool (*should_abort)(void *priv),
+					void *priv);
+
 /* Allocate / free (hibernation) exclusive entries */
 swp_entry_t swap_alloc_hibernation_slot(int type);
 void swap_free_hibernation_slot(swp_entry_t entry);
@@ -471,6 +475,13 @@ static inline int swp_swapcount(swp_entry_t entry)
 static inline bool folio_free_swap(struct folio *folio)
 {
 	return false;
+}
+
+static inline unsigned long
+mm_proactive_pageout_anon(struct mm_struct *mm,
+			  bool (*should_abort)(void *priv), void *priv)
+{
+	return 0;
 }
 
 static inline int add_swap_extent(struct swap_info_struct *sis,
