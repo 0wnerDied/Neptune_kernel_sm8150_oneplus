@@ -14,7 +14,7 @@ struct zram;
 #define ZRAM_DEDUP_FLAG_HUGE	BIT(0)
 #define ZRAM_DEDUP_LOCK_SHARDS	512U
 #define ZRAM_DEDUP_MAX_CANDS	4U
-#define ZRAM_DEDUP_MAX_ENTRIES	262144UL
+#define ZRAM_DEDUP_MAX_ENTRIES	1048576UL
 
 struct zram_dedup_entry {
 	struct hlist_node node;

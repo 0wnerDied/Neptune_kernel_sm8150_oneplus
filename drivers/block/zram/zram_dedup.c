@@ -85,8 +85,8 @@ int zram_dedup_init(struct zram *zram, unsigned long num_pages)
 	if (!dedup)
 		return -ENOMEM;
 
-	nr_buckets = clamp(roundup_pow_of_two(max(num_pages >> 4, 1UL)),
-			   1024UL, 65536UL);
+	nr_buckets = clamp(roundup_pow_of_two(max(num_pages >> 3, 1UL)),
+			   1024UL, 262144UL);
 	dedup->buckets = kvcalloc(nr_buckets, sizeof(*dedup->buckets),
 				  GFP_KERNEL);
 	if (!dedup->buckets) {
@@ -96,7 +96,7 @@ int zram_dedup_init(struct zram *zram, unsigned long num_pages)
 
 	dedup->nr_buckets = nr_buckets;
 	dedup->bucket_mask = nr_buckets - 1;
-	dedup->max_entries = min(num_pages >> 1, ZRAM_DEDUP_MAX_ENTRIES);
+	dedup->max_entries = min(num_pages, ZRAM_DEDUP_MAX_ENTRIES);
 	if (!dedup->max_entries)
 		dedup->max_entries = 1;
 
