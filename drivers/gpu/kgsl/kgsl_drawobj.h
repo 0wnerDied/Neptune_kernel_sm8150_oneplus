@@ -105,6 +105,42 @@ struct kgsl_drawobj_sync_hw_fence {
 	struct kgsl_context *context;
 };
 
+struct kgsl_drawobj_sync;
+
+#define KGSL_DRAWOBJ_SYNC_INLINE_EVENTS 2
+
+/**
+ * struct kgsl_drawobj_sync_event
+ * @id: identifer (positiion within the pending bitmap)
+ * @type: Syncpoint type
+ * @syncobj: Pointer to the syncobj that owns the sync event
+ * @context: KGSL context for whose timestamp we want to
+ *           register this event
+ * @timestamp: Pending timestamp for the event
+ * @handle: Pointer to a sync fence handle
+ * @device: Pointer to the KGSL device
+ */
+struct kgsl_drawobj_sync_event {
+	unsigned int id;
+	int type;
+	struct kgsl_drawobj_sync *syncobj;
+	struct kgsl_context *context;
+	unsigned int timestamp;
+	struct kgsl_sync_fence_cb *handle;
+	struct kgsl_device *device;
+	/** @priv: Type specific private information */
+	void *priv;
+	/**
+	 * @fence: Pointer to a dma fence for KGSL_CMD_SYNCPOINT_TYPE_TIMELINE
+	 * events
+	 */
+	struct dma_fence *fence;
+	/** @cb: Callback struct for KGSL_CMD_SYNCPOINT_TYPE_TIMELINE */
+	struct dma_fence_cb cb;
+	/** @work : work_struct for KGSL_CMD_SYNCPOINT_TYPE_TIMELINE */
+	struct work_struct work;
+};
+
 /**
  * struct kgsl_drawobj_sync - KGSL sync object
  * @base: Base kgsl_drawobj, this needs to be the first entry
@@ -115,6 +151,7 @@ struct kgsl_drawobj_sync_hw_fence {
  *         sync obj
  * @timeout_jiffies: For a sync obj the jiffies at
  * which the timer will expire
+ * @inline_synclist: Embedded storage for up to two sync events
  */
 struct kgsl_drawobj_sync {
 	struct kgsl_drawobj base;
@@ -131,6 +168,7 @@ struct kgsl_drawobj_sync {
 	 * @hw_fences: Array to hold information regarding hardware fences that are in this syncobj
 	 */
 	struct kgsl_drawobj_sync_hw_fence *hw_fences;
+	struct kgsl_drawobj_sync_event inline_synclist[KGSL_DRAWOBJ_SYNC_INLINE_EVENTS];
 };
 
 #define KGSL_BINDOBJ_STATE_START 0
@@ -187,38 +225,6 @@ struct event_fence_info {
 struct event_timeline_info {
 	u64 seqno;
 	u32 timeline;
-};
-
-/**
- * struct kgsl_drawobj_sync_event
- * @id: identifer (positiion within the pending bitmap)
- * @type: Syncpoint type
- * @syncobj: Pointer to the syncobj that owns the sync event
- * @context: KGSL context for whose timestamp we want to
- *           register this event
- * @timestamp: Pending timestamp for the event
- * @handle: Pointer to a sync fence handle
- * @device: Pointer to the KGSL device
- */
-struct kgsl_drawobj_sync_event {
-	unsigned int id;
-	int type;
-	struct kgsl_drawobj_sync *syncobj;
-	struct kgsl_context *context;
-	unsigned int timestamp;
-	struct kgsl_sync_fence_cb *handle;
-	struct kgsl_device *device;
-	/** @priv: Type specific private information */
-	void *priv;
-	/**
-	 * @fence: Pointer to a dma fence for KGSL_CMD_SYNCPOINT_TYPE_TIMELINE
-	 * events
-	 */
-	struct dma_fence *fence;
-	/** @cb: Callback struct for KGSL_CMD_SYNCPOINT_TYPE_TIMELINE */
-	struct dma_fence_cb cb;
-	/** @work : work_struct for KGSL_CMD_SYNCPOINT_TYPE_TIMELINE */
-	struct work_struct work;
 };
 
 #define KGSL_DRAWOBJ_FLAGS \
