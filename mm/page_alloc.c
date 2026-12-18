@@ -6382,7 +6382,7 @@ static int zone_batchsize(struct zone *zone)
 #endif
 }
 
-static int percpu_pagelist_high_fraction;
+static int percpu_pagelist_high_fraction = 128;
 static int zone_highsize(struct zone *zone, int batch, int cpu_online,
 			 int high_fraction)
 {
