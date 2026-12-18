@@ -53,13 +53,16 @@ struct bq27xxx_reg_cache {
 };
 
 struct bq27xxx_live_cache {
+	u64 flags_ts_ns;
 	u64 volt_ts_ns;
 	u64 curr_status_ts_ns;
 	u64 temp_ts_ns;
+	int flags;
 	int volt_uv;
 	int curr_ua;
 	int status;
 	int temp_decic;
+	bool flags_valid;
 	bool volt_valid;
 	bool curr_status_valid;
 	bool temp_valid;

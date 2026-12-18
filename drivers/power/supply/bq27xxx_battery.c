@@ -1752,6 +1752,7 @@ static int bq27xxx_battery_read_energy(struct bq27xxx_device_info *di,
 
 static void bq27xxx_live_invalidate(struct bq27xxx_device_info *di)
 {
+	di->live.flags_valid = false;
 	di->live.volt_valid = false;
 	di->live.curr_status_valid = false;
 	di->live.temp_valid = false;
@@ -1938,10 +1939,21 @@ static int bq27xxx_battery_current_and_status(
 	if (cache) {
 		flags = cache->flags;
 	} else {
-		flags = bq27xxx_read(di, BQ27XXX_REG_FLAGS, single_flags);
-		if (flags < 0) {
-			dev_err(di->dev, "error reading flags\n");
-			return flags;
+		u64 now_ns = ktime_get_boottime_ns();
+
+		if (bq27xxx_live_fresh(di->live.flags_valid,
+				       di->live.flags_ts_ns, now_ns)) {
+			flags = di->live.flags;
+		} else {
+			flags = bq27xxx_read(di, BQ27XXX_REG_FLAGS,
+					     single_flags);
+			if (flags < 0) {
+				dev_err(di->dev, "error reading flags\n");
+				return flags;
+			}
+			di->live.flags = flags;
+			di->live.flags_ts_ns = ktime_get_boottime_ns();
+			di->live.flags_valid = true;
 		}
 	}
 
@@ -1999,6 +2011,9 @@ static int bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 	if (di->chip == BQ27000 && (cache.flags & 0xff) == 0xff)
 		cache.flags = -ENODEV; /* bq27000 hdq read error */
 	if (cache.flags >= 0) {
+		di->live.flags = cache.flags;
+		di->live.flags_ts_ns = ktime_get_boottime_ns();
+		di->live.flags_valid = true;
 		cache.capacity = bq27xxx_battery_read_soc(di);
 
 		/*
@@ -2465,6 +2480,7 @@ int bq27541_read_live_current(struct power_supply *psy,
 			      union power_supply_propval *val)
 {
 	struct bq27xxx_device_info *di;
+	u64 now_ns;
 
 	di = bq27xxx_get_oneplus_gauge(psy);
 	if (IS_ERR(di))
@@ -2477,6 +2493,13 @@ int bq27541_read_live_current(struct power_supply *psy,
 		return -EBUSY;
 	if (di->suspended)
 		return -ENODATA;
+
+	now_ns = ktime_get_boottime_ns();
+	if (bq27xxx_live_fresh(di->live.curr_status_valid,
+			       di->live.curr_status_ts_ns, now_ns)) {
+		val->intval = di->live.curr_ua;
+		return 0;
+	}
 
 	return bq27xxx_battery_current_and_status(di, val, NULL, NULL);
 }
@@ -2494,7 +2517,8 @@ int bq27541_read_charge_sample(struct power_supply *psy,
 {
 	struct bq27xxx_device_info *di;
 	union power_supply_propval temp, volt;
-	int ret;
+	u64 now_ns;
+	int flags, ret;
 
 	di = bq27xxx_get_oneplus_gauge(psy);
 	if (IS_ERR(di))
@@ -2508,18 +2532,39 @@ int bq27541_read_charge_sample(struct power_supply *psy,
 	if (di->suspended)
 		return -ENODATA;
 
-	ret = bq27xxx_read(di, BQ27XXX_REG_FLAGS, false);
-	if (ret < 0)
-		return ret;
-	if (bq27xxx_battery_overtemp(di, ret) || bq27xxx_battery_undertemp(di, ret))
+	now_ns = ktime_get_boottime_ns();
+	if (bq27xxx_live_fresh(di->live.flags_valid,
+			       di->live.flags_ts_ns, now_ns)) {
+		flags = di->live.flags;
+	} else {
+		flags = bq27xxx_read(di, BQ27XXX_REG_FLAGS, false);
+		if (flags < 0)
+			return flags;
+		di->live.flags = flags;
+		di->live.flags_ts_ns = ktime_get_boottime_ns();
+		di->live.flags_valid = true;
+	}
+	if (bq27xxx_battery_overtemp(di, flags) ||
+	    bq27xxx_battery_undertemp(di, flags))
 		return -ERANGE;
 
-	ret = bq27xxx_battery_read_temperature(di, &temp);
-	if (ret)
-		return ret;
-	ret = bq27xxx_battery_voltage(di, &volt);
-	if (ret)
-		return ret;
+	if (bq27xxx_live_fresh(di->live.temp_valid,
+			       di->live.temp_ts_ns, now_ns)) {
+		temp.intval = di->live.temp_decic;
+	} else {
+		ret = bq27xxx_battery_read_temperature(di, &temp);
+		if (ret)
+			return ret;
+	}
+
+	if (bq27xxx_live_fresh(di->live.volt_valid,
+			       di->live.volt_ts_ns, now_ns)) {
+		volt.intval = di->live.volt_uv;
+	} else {
+		ret = bq27xxx_battery_voltage(di, &volt);
+		if (ret)
+			return ret;
+	}
 
 	sample->temperature_decic = temp.intval;
 	sample->voltage_uv = volt.intval;
