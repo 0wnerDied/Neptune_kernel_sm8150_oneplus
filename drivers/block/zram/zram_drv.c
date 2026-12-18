@@ -3464,8 +3464,8 @@ static void zram_screen_off_compact_fn(struct work_struct *work)
 	mutex_unlock(&zram_index_mutex);
 }
 
-static DECLARE_DELAYED_WORK(zram_screen_off_compact_work,
-			    zram_screen_off_compact_fn);
+static DECLARE_DEFERRABLE_WORK(zram_screen_off_compact_work,
+			       zram_screen_off_compact_fn);
 
 static int zram_panel_notifier_cb(struct notifier_block *nb,
 				  unsigned long event, void *data)
