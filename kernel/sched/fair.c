@@ -8772,6 +8772,8 @@ static int wake_affine(struct sched_domain *sd, struct task_struct *p,
 	return target;
 }
 
+static unsigned long
+cpu_util(int cpu, struct task_struct *p, int dst_cpu, int boost);
 static struct sched_group *
 sched_balance_find_dst_group(struct sched_domain *sd, struct task_struct *p, int this_cpu);
 
@@ -8835,10 +8837,76 @@ sched_balance_find_dst_group_cpu(struct sched_group *group, struct task_struct *
 	return shallowest_idle_cpu != -1 ? shallowest_idle_cpu : least_loaded_cpu;
 }
 
+static int find_silver_fork_exec_cpu(struct sched_domain *sd,
+				     struct task_struct *p, int sd_flag)
+{
+	unsigned long p_util_min = 0, p_util_max = SCHED_CAPACITY_SCALE;
+	unsigned long min_cap = ULONG_MAX;
+	long max_spare_cap = -1;
+	int best_cpu = -1;
+	int i;
+
+	if (!(sd_flag & (SD_BALANCE_FORK | SD_BALANCE_EXEC)) ||
+	    !sched_asym_cpucap_active() ||
+	    !schedtune_compat_should_pack_silver(p))
+		return -1;
+
+	for_each_cpu_and(i, sched_domain_span(sd), cpu_online_mask)
+		min_cap = min(min_cap, arch_scale_cpu_capacity(i));
+
+	if (min_cap >= SCHED_CAPACITY_SCALE)
+		return -1;
+
+	if (!(sd_flag & SD_BALANCE_FORK) && uclamp_is_used()) {
+		p_util_min = uclamp_eff_value(p, UCLAMP_MIN);
+		p_util_max = uclamp_eff_value(p, UCLAMP_MAX);
+	}
+
+	for_each_cpu_and(i, sched_domain_span(sd), p->cpus_ptr) {
+		struct rq *rq = cpu_rq(i);
+		unsigned long cpu_cap, util;
+
+		if (!cpu_online(i) || arch_scale_cpu_capacity(i) > min_cap)
+			continue;
+
+		if (!sched_core_cookie_match(rq, p))
+			continue;
+
+		cpu_cap = capacity_of(i);
+		if (sd_flag & SD_BALANCE_FORK) {
+			util = cpu_util_cfs(i);
+			if (!fits_capacity(util, cpu_cap))
+				continue;
+		} else {
+			unsigned long util_min = p_util_min;
+			unsigned long util_max = p_util_max;
+
+			util = cpu_util(i, p, i, 0);
+			if (uclamp_is_used() && !uclamp_rq_is_idle(rq)) {
+				util_min = max(uclamp_rq_get(rq, UCLAMP_MIN),
+					       p_util_min);
+				util_max = max(uclamp_rq_get(rq, UCLAMP_MAX),
+					       p_util_max);
+			}
+			if (util_fits_cpu(util, util_min, util_max, i) <= 0)
+				continue;
+		}
+
+		lsub_positive(&cpu_cap, util);
+		if ((long)cpu_cap > max_spare_cap) {
+			max_spare_cap = cpu_cap;
+			best_cpu = i;
+		}
+	}
+
+	return best_cpu;
+}
+
 static inline int sched_balance_find_dst_cpu(struct sched_domain *sd, struct task_struct *p,
 				  int cpu, int prev_cpu, int sd_flag)
 {
 	int new_cpu = cpu;
+	int silver_cpu;
 
 	if (!cpumask_intersects(sched_domain_span(sd), p->cpus_ptr))
 		return prev_cpu;
@@ -8849,6 +8917,10 @@ static inline int sched_balance_find_dst_cpu(struct sched_domain *sd, struct tas
 	 */
 	if (!(sd_flag & SD_BALANCE_FORK))
 		sync_entity_load_avg(&p->se);
+
+	silver_cpu = find_silver_fork_exec_cpu(sd, p, sd_flag);
+	if (silver_cpu >= 0)
+		return silver_cpu;
 
 	while (sd) {
 		struct sched_group *group;
@@ -9922,12 +9994,14 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	unsigned long p_util_min = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MIN) : 0;
 	unsigned long p_util_max = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MAX) : 1024;
 	bool prefer_idle = schedtune_compat_prefer_idle(p);
+	bool pack_silver = schedtune_compat_should_pack_silver(p);
 	struct root_domain *rd = this_rq()->rd;
 	int cpu, best_energy_cpu = -1, target = -1;
 	int prev_fits = -1, best_fits = -1;
 	bool prev_idle = false, best_idle = false;
 	unsigned long best_actual_cap = 0;
 	unsigned long prev_actual_cap = 0;
+	unsigned long min_cap = 0;
 	struct sched_domain *sd;
 	struct perf_domain *pd;
 	struct energy_env eenv;
@@ -9938,9 +10012,13 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	if (!pd)
 		return target;
 
+	if (pack_silver)
+		min_cap = asym_min_cpu_capacity(pd);
+
 	cpu = smp_processor_id();
 	if (sync && cpu_rq(cpu)->nr_running == 1 &&
 	    cpumask_test_cpu(cpu, p->cpus_ptr) &&
+	    (!pack_silver || arch_scale_cpu_capacity(cpu) <= min_cap) &&
 	    task_fits_cpu(p, cpu)) {
 		return cpu;
 	}
@@ -9958,15 +10036,24 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	target = prev_cpu;
 
 	if (!task_util_est(p) && p_util_min == 0 && !prefer_idle) {
-		unsigned long min_cap = asym_min_cpu_capacity(pd);
+		if (!min_cap)
+			min_cap = asym_min_cpu_capacity(pd);
 
 		if (arch_scale_cpu_capacity(prev_cpu) <= min_cap)
 			return target;
 
 		cpu = find_little_cluster_cpu(p, sd, pd, cpus, prev_cpu,
 					      min_cap, 0, p_util_max,
-					      schedtune_compat_should_pack_silver(p));
+					      pack_silver);
 		return cpu >= 0 ? cpu : target;
+	}
+
+	if (pack_silver) {
+		cpu = find_little_cluster_cpu(p, sd, pd, cpus, prev_cpu,
+					      min_cap, p_util_min, p_util_max,
+					      true);
+		if (cpu >= 0)
+			return cpu;
 	}
 
 	eenv_task_busy_time(&eenv, p, prev_cpu);
