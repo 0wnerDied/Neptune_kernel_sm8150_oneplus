@@ -310,21 +310,16 @@ static void memlat_sample_cpu(struct memlat_monitor *mon, int cpu, struct memlat
 
 		if (snap.idle_usec >= c->prev_idle_usec)
 			active_usec = delta_wall - (s64)(snap.idle_usec - c->prev_idle_usec);
-		if (active_usec >= MEMLAT_MIN_ACTIVE_US && active_usec <= max_delta_us) {
-			s->usec = max_t(s64, active_usec,
-					(s64)READ_ONCE(lat->profile.polling_ms) *
-					USEC_PER_MSEC);
-			s->cycles = now.cycles - c->prev.cycles;
-			s->instructions = now.instructions - c->prev.instructions;
-			s->misses = now.misses - c->prev.misses;
-		}
-	} else {
-		s->usec = delta_wall;
-		s->cycles = now.cycles - c->prev.cycles;
-		s->instructions = now.instructions - c->prev.instructions;
-		s->misses = now.misses - c->prev.misses;
+		if (active_usec < MEMLAT_MIN_ACTIVE_US)
+			goto out_update;
 	}
 
+	s->usec = delta_wall;
+	s->cycles = now.cycles - c->prev.cycles;
+	s->instructions = now.instructions - c->prev.instructions;
+	s->misses = now.misses - c->prev.misses;
+
+out_update:
 	c->prev = now;
 	c->prev_idle_usec = snap.idle_usec;
 	c->was_idle = false;
