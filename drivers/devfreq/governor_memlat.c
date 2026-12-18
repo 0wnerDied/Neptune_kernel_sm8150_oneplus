@@ -28,6 +28,11 @@ static DEFINE_MUTEX(memlat_list_lock);
 static LIST_HEAD(memlat_monitors);
 static atomic_t memlat_panel_state = ATOMIC_INIT(MSM_DPU_PANEL_ON);
 
+static bool memlat_is_quiescent(enum msm_dpu_panel_power_state state)
+{
+	return state != MSM_DPU_PANEL_ON && !guacamole_interaction_active();
+}
+
 static unsigned int memlat_poll_interval_ms(enum msm_dpu_panel_power_state state)
 {
 	if (guacamole_interaction_active())
@@ -43,7 +48,7 @@ static DECLARE_DEFERRABLE_WORK(memlat_poll_work, memlat_poll_work_fn);
 static void memlat_poll_work_fn(struct work_struct *work)
 {
 	enum msm_dpu_panel_power_state state = atomic_read(&memlat_panel_state);
-	bool panel_off = state == MSM_DPU_PANEL_OFF;
+	bool quiescent = memlat_is_quiescent(state);
 	unsigned int interval_ms = memlat_poll_interval_ms(state);
 	struct memlat_monitor *mon;
 	bool has_active = false;
@@ -56,7 +61,7 @@ static void memlat_poll_work_fn(struct work_struct *work)
 			scoped_guard(mutex, &mon->df->lock) {
 				if (mon->df->stop_polling)
 					continue;
-				if (panel_off)
+				if (quiescent)
 					mon->reset = true;
 				else
 					WRITE_ONCE(mon->df->profile->polling_ms, interval_ms);
@@ -65,8 +70,8 @@ static void memlat_poll_work_fn(struct work_struct *work)
 		}
 	}
 
-	if (has_active && !panel_off &&
-	    atomic_read(&memlat_panel_state) != MSM_DPU_PANEL_OFF)
+	if (has_active && !quiescent &&
+	    !memlat_is_quiescent(atomic_read(&memlat_panel_state)))
 		queue_delayed_work(system_freezable_power_efficient_wq,
 				   &memlat_poll_work,
 				   msecs_to_jiffies(interval_ms));
@@ -90,11 +95,11 @@ static unsigned long memlat_target(struct memlat_monitor *mon, u64 mhz)
 static int memlat_get_freq(struct devfreq *df, unsigned long *freq)
 {
 	struct memlat_monitor *mon = df->data;
-	bool panel_off = atomic_read(&memlat_panel_state) == MSM_DPU_PANEL_OFF;
+	bool quiescent = memlat_is_quiescent(atomic_read(&memlat_panel_state));
 	u64 mhz = 0;
 	int cpu;
 
-	if (!df->stop_polling && !panel_off) {
+	if (!df->stop_polling && !quiescent) {
 		bool interactive = guacamole_interaction_active();
 		u64 min_misses_per_ms = interactive ? MEMLAT_MIN_MISSES_PER_MS :
 						      MEMLAT_IDLE_MIN_MISSES_PER_MS;
@@ -142,7 +147,7 @@ static int memlat_event(struct devfreq *df, unsigned int event, void *data)
 			if (list_empty(&mon->node))
 				list_add_tail(&mon->node, &memlat_monitors);
 		}
-		if (state != MSM_DPU_PANEL_OFF)
+		if (!memlat_is_quiescent(state))
 			mod_delayed_work(system_freezable_power_efficient_wq,
 					 &memlat_poll_work,
 					 msecs_to_jiffies(memlat_poll_interval_ms(state)));
@@ -172,7 +177,7 @@ static int memlat_event(struct devfreq *df, unsigned int event, void *data)
 			mon->suspended = false;
 			mon->reset = true;
 		}
-		if (state != MSM_DPU_PANEL_OFF)
+		if (!memlat_is_quiescent(state))
 			mod_delayed_work(system_freezable_power_efficient_wq,
 					 &memlat_poll_work,
 					 msecs_to_jiffies(memlat_poll_interval_ms(state)));
