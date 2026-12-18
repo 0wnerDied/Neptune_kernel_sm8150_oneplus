@@ -125,6 +125,12 @@ module_param_named(debug_mask, binder_debug_mask, uint, 0644);
 char *binder_devices_param = CONFIG_ANDROID_BINDER_DEVICES;
 module_param_named(devices, binder_devices_param, charp, 0444);
 
+static u32 binder_frozen_sync_wait_ms = 250;
+module_param_named(frozen_sync_wait_ms, binder_frozen_sync_wait_ms,
+		   uint, 0644);
+
+static struct task_struct *binder_freezer_mgr_tsk;
+
 static DECLARE_WAIT_QUEUE_HEAD(binder_user_error_wait);
 static int binder_stop_on_user_error;
 
@@ -3058,6 +3064,26 @@ binder_find_outdated_transaction_ilocked(struct binder_transaction *t,
 	return NULL;
 }
 
+static bool binder_target_unfrozen_or_dead(struct binder_proc *proc,
+					   struct binder_thread *thread)
+{
+	bool ready;
+
+	binder_inner_proc_lock(proc);
+	ready = !proc->is_frozen || proc->is_dead ||
+		(thread && thread->is_dead);
+	binder_inner_proc_unlock(proc);
+	return ready;
+}
+
+static void binder_wait_for_thaw(struct binder_proc *proc,
+				 struct binder_thread *thread, u32 wait_ms)
+{
+	wait_event_interruptible_timeout(proc->freeze_wait,
+					 binder_target_unfrozen_or_dead(proc, thread),
+					 msecs_to_jiffies(wait_ms));
+}
+
 /**
  * binder_proc_transaction() - sends a transaction to a process and wakes it up
  * @t:		transaction to send
@@ -3562,6 +3588,17 @@ static void binder_transaction(struct binder_proc *proc,
 			}
 		}
 		binder_inner_proc_unlock(proc);
+
+		if (!(tr->flags & TF_ONE_WAY) &&
+		    proc->tsk != READ_ONCE(binder_freezer_mgr_tsk)) {
+			u32 wait_ms = READ_ONCE(binder_frozen_sync_wait_ms);
+
+			if (wait_ms &&
+			    !binder_target_unfrozen_or_dead(target_proc,
+							    target_thread))
+				binder_wait_for_thaw(target_proc, target_thread,
+						     wait_ms);
+		}
 	}
 
 	t->to_proc = target_proc;
@@ -5606,6 +5643,8 @@ static void binder_free_proc(struct binder_proc *proc)
 		kfree(device);
 	}
 	binder_alloc_deferred_release(&proc->alloc);
+	if (READ_ONCE(binder_freezer_mgr_tsk) == proc->tsk)
+		cmpxchg(&binder_freezer_mgr_tsk, proc->tsk, NULL);
 	put_task_struct(proc->tsk);
 	put_cred(proc->cred);
 	binder_stats_deleted(BINDER_STAT_PROC);
@@ -5692,6 +5731,9 @@ static int binder_thread_release(struct binder_proc *proc,
 	 */
 	if (thread->looper & BINDER_LOOPER_STATE_POLL)
 		wake_up_pollfree(&thread->wait);
+
+	if (proc->is_frozen)
+		wake_up_interruptible_all(&proc->freeze_wait);
 
 	binder_inner_proc_unlock(thread->proc);
 
@@ -5976,6 +6018,7 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
 		target_proc->async_recv = false;
 		target_proc->is_frozen = false;
 		binder_inner_proc_unlock(target_proc);
+		wake_up_interruptible_all(&target_proc->freeze_wait);
 		binder_add_freeze_work(target_proc, false);
 		return 0;
 	}
@@ -6009,6 +6052,7 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
 		binder_inner_proc_lock(target_proc);
 		target_proc->is_frozen = false;
 		binder_inner_proc_unlock(target_proc);
+		wake_up_interruptible_all(&target_proc->freeze_wait);
 	} else {
 		binder_add_freeze_work(target_proc, true);
 	}
@@ -6239,6 +6283,8 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 		if (ret < 0)
 			goto err;
+		if (READ_ONCE(binder_freezer_mgr_tsk) != proc->tsk)
+			WRITE_ONCE(binder_freezer_mgr_tsk, proc->tsk);
 		break;
 	}
 	case BINDER_GET_FROZEN_INFO: {
@@ -6598,6 +6644,7 @@ static void binder_deferred_release(struct binder_proc *proc)
 	proc->is_frozen = false;
 	proc->sync_recv = false;
 	proc->async_recv = false;
+	wake_up_interruptible_all(&proc->freeze_wait);
 	threads = 0;
 	active_transactions = 0;
 	while ((n = rb_first(&proc->threads))) {
