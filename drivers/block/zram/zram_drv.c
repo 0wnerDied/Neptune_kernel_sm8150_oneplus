@@ -3067,7 +3067,7 @@ static ssize_t disksize_store(struct device *dev, struct device_attribute *attr,
 		u64 min_disksize = round_up((u64)totalram_pages() << PAGE_SHIFT,
 					    SZ_1G);
 
-		disksize = max(disksize, min_t(u64, min_disksize, SZ_8G));
+		disksize = max(disksize, min_t(u64, min_disksize, 12ULL * SZ_1G));
 		if (!zram->limit_pages)
 			zram->limit_pages = mult_frac(totalram_pages(), 40, 100);
 	}
