@@ -43,6 +43,7 @@ __kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 {
 	struct rb_node **node, *parent = NULL;
 	struct kgsl_pool_page_entry *new_page, *entry;
+	bool leftmost = true;
 
 	spin_lock(&pool->list_lock);
 	new_page = pool->mempool ? mempool_alloc(pool->mempool, GFP_ATOMIC) :
@@ -52,7 +53,7 @@ __kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 		return -ENOMEM;
 	}
 
-	node = &pool->pool_rbtree.rb_node;
+	node = &pool->pool_rbtree.rb_root.rb_node;
 	new_page->physaddr = page_to_phys(p);
 	new_page->page = p;
 
@@ -60,14 +61,16 @@ __kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 		parent = *node;
 		entry = rb_entry(parent, struct kgsl_pool_page_entry, node);
 
-		if (new_page->physaddr < entry->physaddr)
+		if (new_page->physaddr < entry->physaddr) {
 			node = &parent->rb_left;
-		else
+		} else {
 			node = &parent->rb_right;
+			leftmost = false;
+		}
 	}
 
 	rb_link_node(&new_page->node, parent, node);
-	rb_insert_color(&new_page->node, &pool->pool_rbtree);
+	rb_insert_color_cached(&new_page->node, &pool->pool_rbtree, leftmost);
 
 	/*
 	 * page_count may be read without the list_lock held. Use WRITE_ONCE
@@ -87,13 +90,13 @@ __kgsl_pool_get_page(struct kgsl_page_pool *pool)
 	struct kgsl_pool_page_entry *entry;
 	struct page *p;
 
-	node = rb_first(&pool->pool_rbtree);
+	node = rb_first_cached(&pool->pool_rbtree);
 	if (!node)
 		return NULL;
 
 	entry = rb_entry(node, struct kgsl_pool_page_entry, node);
 	p = entry->page;
-	rb_erase(&entry->node, &pool->pool_rbtree);
+	rb_erase_cached(&entry->node, &pool->pool_rbtree);
 	if (pool->mempool)
 		mempool_free(entry, pool->mempool);
 	else
@@ -110,7 +113,7 @@ __kgsl_pool_get_page(struct kgsl_page_pool *pool)
 
 static void kgsl_pool_list_init(struct kgsl_page_pool *pool)
 {
-	pool->pool_rbtree = RB_ROOT;
+	pool->pool_rbtree = RB_ROOT_CACHED;
 }
 
 static void kgsl_pool_cache_init(void)

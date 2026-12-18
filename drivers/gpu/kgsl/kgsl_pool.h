@@ -59,7 +59,7 @@ struct kgsl_page_pool {
 	u32 page_count;
 	u32 reserved_pages;
 	spinlock_t list_lock;
-	struct rb_root pool_rbtree;
+	struct rb_root_cached pool_rbtree;
 	mempool_t *mempool;
 	struct dentry *debug_root;
 	u32 max_pages;
