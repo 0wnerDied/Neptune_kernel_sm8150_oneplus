@@ -938,6 +938,10 @@ struct task_struct {
 	 */
 	struct uclamp_se		uclamp[UCLAMP_CNT];
 #endif
+#ifdef CONFIG_SCHEDTUNE_COMPAT
+	u16				binder_uc_min;
+	bool				binder_prefer_idle;
+#endif
 
 	struct sched_statistics         stats;
 
@@ -2582,5 +2586,34 @@ extern void migrate_enable(void);
 #endif /* MODULE */
 
 DEFINE_LOCK_GUARD_0(migrate, migrate_disable(), migrate_enable())
+
+#ifdef CONFIG_SCHEDTUNE_COMPAT
+u16 schedtune_compat_binder_uc_min(struct task_struct *p);
+bool schedtune_compat_prefer_idle(struct task_struct *p);
+bool schedtune_compat_binder_prefer_idle(struct task_struct *p);
+void schedtune_compat_binder_set_boost(struct task_struct *p, u16 uc_min,
+				       bool prefer_idle);
+#else
+static inline u16 schedtune_compat_binder_uc_min(struct task_struct *p)
+{
+	return 0;
+}
+
+static inline bool schedtune_compat_prefer_idle(struct task_struct *p)
+{
+	return false;
+}
+
+static inline bool schedtune_compat_binder_prefer_idle(struct task_struct *p)
+{
+	return false;
+}
+
+static inline void schedtune_compat_binder_set_boost(struct task_struct *p,
+						     u16 uc_min,
+						     bool prefer_idle)
+{
+}
+#endif
 
 #endif

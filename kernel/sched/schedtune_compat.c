@@ -2,6 +2,7 @@
 
 #include <drm/panel-samsung-oneplus.h>
 #include <linux/cgroup.h>
+#include <linux/export.h>
 #include <linux/mutex.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/slab.h>
@@ -49,6 +50,7 @@ struct uclamp_se schedtune_compat_min(struct task_struct *p)
 	struct cgroup_subsys_state *css;
 	struct schedtune_compat *st;
 	struct uclamp_se uc_min;
+	u16 binder_uc_min;
 
 	if (!static_branch_unlikely(&schedtune_compat_used))
 		return (struct uclamp_se){};
@@ -60,12 +62,16 @@ struct uclamp_se schedtune_compat_min(struct task_struct *p)
 	if (guacamole_interaction_active()) {
 		if (rt_task(p) && !(p->flags & PF_KTHREAD)) {
 			if (touch_rt_uc_min.value > uc_min.value)
-				return touch_rt_uc_min;
+				uc_min = touch_rt_uc_min;
 		} else if (st->is_top_app) {
 			if (touch_top_app_uc_min.value > uc_min.value)
-				return touch_top_app_uc_min;
+				uc_min = touch_top_app_uc_min;
 		}
 	}
+
+	binder_uc_min = READ_ONCE(p->binder_uc_min);
+	if (binder_uc_min > uc_min.value)
+		uclamp_se_set(&uc_min, binder_uc_min, false);
 
 	return uc_min;
 }
@@ -78,6 +84,9 @@ bool schedtune_compat_prefer_idle(struct task_struct *p)
 	if (!static_branch_unlikely(&schedtune_compat_used))
 		return false;
 
+	if (READ_ONCE(p->binder_prefer_idle))
+		return true;
+
 	guard(rcu)();
 	css = task_css(p, schedtune_cgrp_id);
 	st = css_schedtune(css);
@@ -86,6 +95,51 @@ bool schedtune_compat_prefer_idle(struct task_struct *p)
 
 	return st->is_foreground && guacamole_interaction_active();
 }
+EXPORT_SYMBOL_GPL(schedtune_compat_prefer_idle);
+
+u16 schedtune_compat_binder_uc_min(struct task_struct *p)
+{
+	unsigned long uc_min;
+
+	if (!static_branch_unlikely(&schedtune_compat_used) || !uclamp_is_used())
+		return 0;
+
+	uc_min = max_t(unsigned long, uclamp_eff_value(p, UCLAMP_MIN),
+		       schedtune_compat_min(p).value);
+	return min_t(unsigned long, uc_min, SCHED_CAPACITY_SCALE);
+}
+EXPORT_SYMBOL_GPL(schedtune_compat_binder_uc_min);
+
+bool schedtune_compat_binder_prefer_idle(struct task_struct *p)
+{
+	if (!static_branch_unlikely(&schedtune_compat_used))
+		return false;
+
+	return schedtune_compat_prefer_idle(p) || rt_task(p);
+}
+EXPORT_SYMBOL_GPL(schedtune_compat_binder_prefer_idle);
+
+void schedtune_compat_binder_set_boost(struct task_struct *p, u16 uc_min,
+				       bool prefer_idle)
+{
+	u16 old_uc_min = READ_ONCE(p->binder_uc_min);
+
+	WRITE_ONCE(p->binder_uc_min, uc_min);
+	WRITE_ONCE(p->binder_prefer_idle, prefer_idle);
+
+	if (old_uc_min == uc_min || !uclamp_is_used() ||
+	    !static_branch_unlikely(&schedtune_compat_used))
+		return;
+
+	/*
+	 * Order the boost update before checking whether @p is queued;
+	 * sleeping binder threads pick up the updated clamp on wakeup.
+	 */
+	smp_mb();
+	if (READ_ONCE(p->on_rq))
+		uclamp_update_active(p);
+}
+EXPORT_SYMBOL_GPL(schedtune_compat_binder_set_boost);
 
 bool schedtune_compat_should_pack_silver(struct task_struct *p)
 {
@@ -96,6 +150,9 @@ bool schedtune_compat_should_pack_silver(struct task_struct *p)
 		return false;
 
 	if (guacamole_interaction_active() || rt_task(p) || dl_task(p))
+		return false;
+
+	if (READ_ONCE(p->binder_uc_min) || READ_ONCE(p->binder_prefer_idle))
 		return false;
 
 	if (p->flags & PF_KTHREAD) {
@@ -129,6 +186,9 @@ static bool schedtune_compat_is_top_app(struct task_struct *p)
 
 void schedtune_compat_on_exec(struct task_struct *p)
 {
+	if (READ_ONCE(p->binder_uc_min) || READ_ONCE(p->binder_prefer_idle))
+		schedtune_compat_binder_set_boost(p, 0, false);
+
 	if (!schedtune_compat_is_top_app(p))
 		return;
 	if (samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON)

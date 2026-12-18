@@ -5199,6 +5199,10 @@ int wake_up_state(struct task_struct *p, unsigned int state)
 static void __sched_fork(u64 clone_flags, struct task_struct *p)
 {
 	p->on_rq			= 0;
+#ifdef CONFIG_SCHEDTUNE_COMPAT
+	p->binder_uc_min		= 0;
+	p->binder_prefer_idle		= false;
+#endif
 
 	p->se.on_rq			= 0;
 	p->se.exec_start		= 0;
