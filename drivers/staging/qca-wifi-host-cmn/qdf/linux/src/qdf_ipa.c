@@ -220,19 +220,20 @@ disable_tx:
 
 int qdf_ipa_wdi_disable_pipes(void)
 {
-	int ret;
+	int ret, err;
 
 	ret = ipa_wdi2_suspend(wdi, IPA_WDI2_RX);
-	if (ret)
-		return ret;
-	ret = ipa_wdi2_suspend(wdi, IPA_WDI2_TX);
-	if (ret)
-		return ret;
-	ret = ipa_wdi2_disable(wdi, IPA_WDI2_RX);
-	if (ret)
-		return ret;
+	err = ipa_wdi2_suspend(wdi, IPA_WDI2_TX);
+	if (!ret)
+		ret = err;
+	err = ipa_wdi2_disable(wdi, IPA_WDI2_RX);
+	if (!ret)
+		ret = err;
+	err = ipa_wdi2_disable(wdi, IPA_WDI2_TX);
+	if (!ret)
+		ret = err;
 
-	return ipa_wdi2_disable(wdi, IPA_WDI2_TX);
+	return ret;
 }
 
 int qdf_ipa_wdi_set_bandwidth(u32 mbps)
