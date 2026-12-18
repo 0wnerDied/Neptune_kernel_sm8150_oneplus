@@ -886,6 +886,8 @@ static int ipa_wdi2_transition(struct ipa_wdi2 *wdi, enum ipa_wdi2_direction dir
 
 	guard(mutex)(&wdi->lock);
 	channel = &wdi->channels[direction];
+	if (to < from && channel->state <= to)
+		return 0;
 	if (channel->state != from)
 		return -EINVAL;
 
@@ -982,6 +984,15 @@ EXPORT_SYMBOL_GPL(ipa_wdi2_disable);
 
 int ipa_wdi2_disconnect(struct ipa_wdi2 *wdi, enum ipa_wdi2_direction direction)
 {
+	int ret;
+
+	ret = ipa_wdi2_suspend(wdi, direction);
+	if (ret)
+		return ret;
+	ret = ipa_wdi2_disable(wdi, direction);
+	if (ret)
+		return ret;
+
 	return ipa_wdi2_transition(wdi, direction, IPA_WDI2_CONNECTED,
 				   IPA_WDI2_DISCONNECTED, IPA_WDI2_TEARDOWN);
 }
