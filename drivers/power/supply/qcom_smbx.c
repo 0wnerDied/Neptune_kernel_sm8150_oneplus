@@ -429,8 +429,10 @@
 #define SMB5_USB_THERM_POLL_MS				1000
 #define SMB5_USB_THERM_HOT_POLL_MS			100
 #define SMB5_USB_THERM_COOL_TEMP_MC			33000
+#define SMB5_USB_THERM_COOL_SKIN_MC			38000
+#define SMB5_USB_THERM_COOL_DIE_MC			55000
 #define SMB5_USB_THERM_COOL_POLL_MS			5000
-#define SMB5_USB_THERM_IDLE_OFF_POLL_MS			10000
+#define SMB5_USB_THERM_IDLE_OFF_POLL_MS			15000
 #define SMB5_SKIN_FASTCHG_THD_DEFAULT			41000
 #define SMB5_SKIN_FASTCHG_LCDOFF_THD_DEFAULT		45000
 #define SMB5_SKIN_NORCHG_THD_DEFAULT			41000
@@ -556,6 +558,7 @@ struct smb5_therm_state {
 	unsigned int cooling_state;
 	unsigned int board_ua;
 	bool board_hot;
+	bool board_cool;
 	unsigned int stage;
 	unsigned int panel_ua;
 	int vbat_uv;
@@ -3824,6 +3827,9 @@ static int smb5_panel_changed(struct notifier_block *nb, unsigned long event, vo
 	struct smb_chip *chip = container_of(nb, struct smb_chip, panel_nb);
 
 	smb5_schedule_charge_guard(chip);
+	if (chip->is_guacamole && event == MSM_DPU_PANEL_ON &&
+	    delayed_work_pending(&chip->usb_therm_work))
+		smb5_kick_usb_therm_work(chip);
 	return NOTIFY_OK;
 }
 
@@ -4127,6 +4133,9 @@ static bool smb5_sample_board(struct smb_chip *chip)
 	else if (!ret && !err && skin > -40000 && die > -40000 &&
 		 skin < 45000 && die < 75000)
 		st->board_hot = false;
+	st->board_cool = !ret && !err && skin > -40000 && die > -40000 &&
+			 skin < SMB5_USB_THERM_COOL_SKIN_MC &&
+			 die < SMB5_USB_THERM_COOL_DIE_MC;
 
 	if (ret || err || skin <= -40000 || die <= -40000) {
 		ua = SDP_CURRENT_UA;
@@ -4251,21 +4260,20 @@ static void smb5_usb_therm_work(struct work_struct *work)
 			power_supply_changed(chip->batt_psy);
 	}
 
-	if (chip->usb_therm_hot || chip->usb_therm_fault) {
+	if (chip->usb_therm_hot || chip->usb_therm_fault ||
+	    chip->usb_therm_input_fault) {
 		delay = SMB5_USB_THERM_POLL_MS;
 	} else if (temp_mc >= SMB5_USB_CONN_INTERVAL_BASE_MC) {
 		delay = SMB5_USB_THERM_HOT_POLL_MS;
 	} else if (temp_mc >= SMB5_USB_THERM_COOL_TEMP_MC) {
 		delay = SMB5_USB_THERM_POLL_MS;
+	} else if (samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON &&
+		   !otg_active && chip->therm.board_cool &&
+		   !oneplus_dash_is_active() &&
+		   !READ_ONCE(chip->pd_icl.pps_active)) {
+		delay = SMB5_USB_THERM_IDLE_OFF_POLL_MS;
 	} else {
-		int status = POWER_SUPPLY_STATUS_UNKNOWN;
-
-		if (samsung_oneplus_panel_get_power_state() == MSM_DPU_PANEL_OFF &&
-		    !otg_active && !smb_get_prop_status(chip, &status) &&
-		    status != POWER_SUPPLY_STATUS_CHARGING)
-			delay = SMB5_USB_THERM_IDLE_OFF_POLL_MS;
-		else
-			delay = SMB5_USB_THERM_COOL_POLL_MS;
+		delay = SMB5_USB_THERM_COOL_POLL_MS;
 	}
 	queue_delayed_work(system_freezable_power_efficient_wq, &chip->usb_therm_work,
 			   msecs_to_jiffies(delay));
