@@ -292,6 +292,12 @@ static const struct ipa_gsi_endpoint_data ipa_gsi_endpoint_data[] = {
 		.endpoint_id	= 13,
 		.toward_ipa	= false,
 	},
+	[IPA_ENDPOINT_MODEM_DL_NLO_RX] = {
+		.ee_id		= GSI_EE_MODEM,
+		.channel_id	= 5,
+		.endpoint_id	= 16,
+		.toward_ipa	= false,
+	},
 };
 
 /* Source resource configuration data for an SoC having IPA v4.1 */
