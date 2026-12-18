@@ -4,6 +4,7 @@
  */
 
 #include <linux/devfreq-governor.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <soc/qcom/bwmon.h>
@@ -37,6 +38,7 @@ struct bw_policy {
 	u32 high;
 	u32 previous;
 	u32 average;
+	unsigned long last_jiffies;
 };
 
 static u32 bw_predict(struct bw_policy *p, u32 measured, u32 limit)
@@ -95,6 +97,37 @@ static u32 bw_predict(struct bw_policy *p, u32 measured, u32 limit)
 	return vote * 100 / p->io_percent;
 }
 
+static void bw_decay_idle(struct bw_policy *p, unsigned int polling_ms)
+{
+	unsigned long now = jiffies;
+	unsigned int elapsed_ms, step_ms, steps;
+
+	if (!p->last_jiffies) {
+		p->last_jiffies = now;
+		return;
+	}
+
+	step_ms = max(polling_ms, 10U);
+	elapsed_ms = jiffies_to_msecs(now - p->last_jiffies);
+	p->last_jiffies = now;
+
+	if (elapsed_ms < 2 * step_ms)
+		return;
+
+	steps = min_t(unsigned int, elapsed_ms / step_ms - 1, 8U);
+	while (steps--) {
+		if (p->history_left)
+			p->history_left--;
+		if (p->window)
+			p->window--;
+		if (p->hold)
+			p->hold--;
+		if (!p->window && !p->hold)
+			p->peak = 0;
+		p->average = p->average * (100 - p->decay_rate) / 100;
+	}
+}
+
 static int bw_get_target(struct devfreq *df, unsigned long *freq)
 {
 	struct bw_policy *p = df->data;
@@ -114,6 +147,7 @@ static int bw_get_target(struct devfreq *df, unsigned long *freq)
 	} else {
 		u32 eff;
 
+		bw_decay_idle(p, READ_ONCE(df->profile->polling_ms));
 		*freq = bw_predict(p, measured, df->scaling_max_freq);
 		if (measured < MIN_MBPS && *freq <= df->scaling_min_freq) {
 			p->average = 0;
@@ -135,6 +169,7 @@ static int bw_event(struct devfreq *df, unsigned int event, void *data)
 
 	switch (event) {
 	case DEVFREQ_GOV_START:
+		p->last_jiffies = jiffies;
 		devfreq_monitor_start(df);
 		break;
 	case DEVFREQ_GOV_STOP:
@@ -146,8 +181,10 @@ static int bw_event(struct devfreq *df, unsigned int event, void *data)
 			p->hw->arm(df->dev.parent, NULL, 0, 0);
 		break;
 	case DEVFREQ_GOV_RESUME:
-		scoped_guard(mutex, &df->lock)
+		scoped_guard(mutex, &df->lock) {
+			p->last_jiffies = jiffies;
 			p->hw->arm(df->dev.parent, &p->cfg, max(p->high, MIN_MBPS), 0);
+		}
 		devfreq_monitor_resume(df);
 		break;
 	case DEVFREQ_GOV_UPDATE_INTERVAL:
