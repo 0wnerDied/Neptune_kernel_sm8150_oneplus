@@ -73,7 +73,7 @@ enum geni_i2c_err_code {
 	GENI_TIMEOUT,
 };
 
-#define I2C_AUTO_SUSPEND_DELAY	250
+#define I2C_AUTO_SUSPEND_DELAY	25
 #define PACKING_BYTES_PW	4
 
 #define ABORT_TIMEOUT		HZ
