@@ -779,6 +779,8 @@ static int dsi_phy_runtime_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops dsi_phy_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				 pm_runtime_force_resume)
 	RUNTIME_PM_OPS(dsi_phy_runtime_suspend, dsi_phy_runtime_resume, NULL)
 };
 
