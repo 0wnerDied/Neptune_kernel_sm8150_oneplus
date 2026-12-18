@@ -160,7 +160,7 @@ void kgsl_pwrscale_update(struct kgsl_device *device)
 			KGSL_GOVERNOR_CALL_INTERVAL);
 
 	/* to call update_devfreq() from a kernel thread */
-	if (device->state != KGSL_STATE_SLUMBER)
+	if (device->state == KGSL_STATE_ACTIVE)
 		kthread_queue_work(pwrscale->devfreq_notify_worker,
 					&pwrscale->devfreq_notify_work);
 }
@@ -253,10 +253,20 @@ static int kgsl_devfreq_target(struct device *dev, unsigned long *freq, u32 flag
 		return -EPROTO;
 	}
 	pwr = &device->pwrctrl;
+	if (READ_ONCE(device->state) != KGSL_STATE_ACTIVE) {
+		*freq = kgsl_pwrctrl_active_freq(pwr);
+		return 0;
+	}
 
 	level = kgsl_pwrctrl_freq_to_level(pwr, *freq, flags);
 
 	kgsl_mutex_lock(&device->mutex);
+	if (device->state != KGSL_STATE_ACTIVE) {
+		*freq = kgsl_pwrctrl_active_freq(pwr);
+		kgsl_mutex_unlock(&device->mutex);
+		return 0;
+	}
+
 	if (level != pwr->active_pwrlevel)
 		kgsl_pwrctrl_pwrlevel_change(device, level);
 
@@ -304,7 +314,23 @@ static int kgsl_devfreq_get_dev_status(struct device *dev,
 		return -EPROTO;
 	}
 
+	if (READ_ONCE(device->state) != KGSL_STATE_ACTIVE) {
+		stat->total_time = 0;
+		stat->busy_time = 0;
+		stat->current_frequency = kgsl_pwrctrl_active_freq(pwrctrl);
+		stat->private_data = NULL;
+		return 0;
+	}
+
 	kgsl_mutex_lock(&device->mutex);
+	if (device->state != KGSL_STATE_ACTIVE) {
+		stat->total_time = 0;
+		stat->busy_time = 0;
+		stat->current_frequency = kgsl_pwrctrl_active_freq(pwrctrl);
+		stat->private_data = NULL;
+		kgsl_mutex_unlock(&device->mutex);
+		return 0;
+	}
 
 	tmp1 = ktime_get();
 	/*
@@ -472,8 +498,15 @@ static int kgsl_busmon_target(struct device *dev, unsigned long *freq, u32 flags
 
 	if (!pwr->bus_control)
 		return 0;
+	if (READ_ONCE(device->state) != KGSL_STATE_ACTIVE)
+		return 0;
 
 	kgsl_mutex_lock(&device->mutex);
+	if (device->state != KGSL_STATE_ACTIVE) {
+		kgsl_mutex_unlock(&device->mutex);
+		return 0;
+	}
+
 	level = pwr->active_pwrlevel;
 	pwr_level = &pwr->pwrlevels[level];
 	bus_flag = device->pwrscale.bus_profile.flag;
@@ -925,14 +958,22 @@ static void do_devfreq_notify(struct kthread_work *work)
 {
 	struct kgsl_pwrscale *pwrscale = container_of(work,
 			struct kgsl_pwrscale, devfreq_notify_work);
+	struct kgsl_device *device = container_of(pwrscale,
+			struct kgsl_device, pwrscale);
+
+	if (READ_ONCE(device->state) != KGSL_STATE_ACTIVE)
+		return;
 
 	mutex_lock(&pwrscale->devfreqptr->lock);
-	update_devfreq(pwrscale->devfreqptr);
+	if (READ_ONCE(device->state) == KGSL_STATE_ACTIVE)
+		update_devfreq(pwrscale->devfreqptr);
 	mutex_unlock(&pwrscale->devfreqptr->lock);
 
-	if (pwrscale->bus_devfreq) {
+	if (pwrscale->bus_devfreq &&
+	    READ_ONCE(device->state) == KGSL_STATE_ACTIVE) {
 		mutex_lock(&pwrscale->bus_devfreq->lock);
-		update_devfreq(pwrscale->bus_devfreq);
+		if (READ_ONCE(device->state) == KGSL_STATE_ACTIVE)
+			update_devfreq(pwrscale->bus_devfreq);
 		mutex_unlock(&pwrscale->bus_devfreq->lock);
 	}
 }
