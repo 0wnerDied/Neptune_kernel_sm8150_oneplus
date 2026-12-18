@@ -24,9 +24,13 @@ struct pmic_typec_port_resources {
 
 /* API */
 
+struct pmic_typec_port;
+
 extern const struct pmic_typec_port_resources pm8150b_port_res;
 
 int qcom_pmic_typec_port_set_wake(struct pmic_typec *tcpm, bool enable);
+void qcom_pmic_typec_port_set_hard_reset(struct pmic_typec_port *port, bool on);
+void qcom_pmic_typec_port_clear_hard_reset_if_vbus(struct pmic_typec_port *port);
 
 int qcom_pmic_typec_port_probe(struct platform_device *pdev,
 			       struct pmic_typec *tcpm,

@@ -16,6 +16,7 @@
 #include <linux/usb/tcpm.h>
 #include "qcom_pmic_typec.h"
 #include "qcom_pmic_typec_pdphy.h"
+#include "qcom_pmic_typec_port.h"
 
 /* PD PHY register offsets and bit fields */
 #define USB_PDPHY_MSG_CONFIG_REG	0x40
@@ -90,6 +91,7 @@ struct pmic_typec_pdphy_irq_data {
 
 struct pmic_typec_pdphy {
 	struct device			*dev;
+	struct pmic_typec		*tcpm;
 	struct tcpm_port		*tcpm_port;
 	struct regmap			*regmap;
 	u32				base;
@@ -194,6 +196,9 @@ static void qcom_pmic_typec_pdphy_sig_reset_work(struct work_struct *work)
 						     reset_work);
 	unsigned long flags;
 
+	qcom_pmic_typec_port_set_hard_reset(pmic_typec_pdphy->tcpm->pmic_typec_port,
+					    true);
+
 	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
 
 	if (pmic_typec_pdphy->started)
@@ -238,6 +243,10 @@ qcom_pmic_typec_pdphy_pd_transmit_signal(struct pmic_typec_pdphy *pmic_typec_pdp
 	unsigned int val;
 	unsigned long flags;
 	int ret;
+
+	if (type == TCPC_TX_HARD_RESET)
+		qcom_pmic_typec_port_set_hard_reset(pmic_typec_pdphy->tcpm->pmic_typec_port,
+						    true);
 
 	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
 
@@ -487,6 +496,9 @@ static int qcom_pmic_typec_pdphy_set_pd_rx(struct tcpc_dev *tcpc, bool on)
 unlock:
 	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
 
+	if (on && !ret)
+		qcom_pmic_typec_port_clear_hard_reset_if_vbus(tcpm->pmic_typec_port);
+
 	dev_dbg(pmic_typec_pdphy->dev, "set_pd_rx: %s\n", str_on_off(on));
 
 	return ret;
@@ -625,6 +637,7 @@ int qcom_pmic_typec_pdphy_probe(struct platform_device *pdev,
 		return PTR_ERR(pmic_typec_pdphy->vdd_pdphy);
 
 	pmic_typec_pdphy->dev = dev;
+	pmic_typec_pdphy->tcpm = tcpm;
 	pmic_typec_pdphy->base = base;
 	pmic_typec_pdphy->regmap = regmap;
 	pmic_typec_pdphy->nr_irqs = res->nr_irqs;
