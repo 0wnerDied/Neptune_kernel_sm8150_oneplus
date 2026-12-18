@@ -916,6 +916,12 @@ int msm_dsi_phy_pll_restore_state(struct msm_dsi_phy *phy)
 
 void msm_dsi_phy_snapshot(struct msm_disp_state *disp_state, struct msm_dsi_phy *phy)
 {
+	if (!phy)
+		return;
+
+	if (pm_runtime_get_if_active(&phy->pdev->dev) <= 0)
+		return;
+
 	msm_disp_snapshot_add_block(disp_state,
 			phy->base_size, phy->base,
 			"dsi%d_phy", phy->id);
@@ -935,4 +941,6 @@ void msm_dsi_phy_snapshot(struct msm_disp_state *disp_state, struct msm_dsi_phy 
 		msm_disp_snapshot_add_block(disp_state,
 			phy->reg_size, phy->reg_base,
 			"dsi%d_reg", phy->id);
+
+	pm_runtime_put(&phy->pdev->dev);
 }
