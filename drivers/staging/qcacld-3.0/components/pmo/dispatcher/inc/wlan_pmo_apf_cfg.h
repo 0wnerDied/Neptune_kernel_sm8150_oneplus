@@ -88,7 +88,7 @@
 	"gActiveMcBcBpfMode", \
 	ACTIVE_APF_DISABLED, \
 	ACTIVE_APF_ENABLED, \
-	ACTIVE_APF_DISABLED, \
+	ACTIVE_APF_ENABLED, \
 	CFG_VALUE_OR_DEFAULT, \
 	"Control MC/BC active APF mode")
 
