@@ -190,9 +190,13 @@ int backlight_device_set_brightness(struct backlight_device *bd,
 
 	mutex_lock(&bd->ops_lock);
 	if (bd->ops) {
-		if (brightness > bd->props.max_brightness)
+		if (brightness > bd->props.max_brightness) {
 			rc = -EINVAL;
-		else {
+		} else {
+			if (bd->props.brightness == brightness) {
+				mutex_unlock(&bd->ops_lock);
+				return 0;
+			}
 			pr_debug("set brightness to %lu\n", brightness);
 			bd->props.brightness = brightness;
 			rc = backlight_update_status(bd);
