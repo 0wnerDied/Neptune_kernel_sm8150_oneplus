@@ -8937,7 +8937,9 @@ static void ufshcd_rtc_work(struct work_struct *work)
 	 /* Update RTC only when there are no requests in progress and UFSHCI is operational */
 	if (!ufshcd_is_ufs_dev_busy(hba) &&
 	    hba->ufshcd_state == UFSHCD_STATE_OPERATIONAL &&
-	    !hba->clk_gating.active_reqs)
+	    !hba->clk_gating.active_reqs &&
+	    (!ufshcd_is_clkgating_allowed(hba) ||
+	     READ_ONCE(hba->clk_gating.state) == CLKS_ON))
 		ufshcd_update_rtc(hba);
 
 	if (ufshcd_is_ufs_dev_active(hba) && hba->dev_info.rtc_update_period)
