@@ -1996,6 +1996,7 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	}
 
 	pm_runtime_put_sync(crtc->dev->dev);
+	dpu_core_perf_crtc_reset_idle(crtc);
 }
 
 static void dpu_crtc_enable(struct drm_crtc *crtc,
@@ -2026,6 +2027,7 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 
 	trace_dpu_crtc_enable(DRMID(crtc), true, dpu_crtc);
 	dpu_crtc->enabled = true;
+	dpu_core_perf_crtc_reset_idle(crtc);
 	dpu_crtc->applied_dc_pcc = (struct msm_dpu_dc_dimming){};
 	dpu_crtc->applied_dc_gc = (struct msm_dpu_dc_dimming){};
 	dpu_crtc->applied_dc_dither = 0;

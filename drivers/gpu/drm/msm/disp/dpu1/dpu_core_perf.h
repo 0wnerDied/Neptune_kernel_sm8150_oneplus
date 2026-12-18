@@ -50,6 +50,7 @@ struct dpu_core_perf_tune {
  * @lock: serialize shared interconnect and clock requests across CRTCs
  * @perf_cfg: Platform-specific performance configuration
  * @core_clk_rate: current core clock rate
+ * @min_core_clk_rate: minimum allowable core clock rate
  * @max_core_clk_rate: maximum allowable core clock rate
  * @perf_tune: debug control for performance tuning
  * @enable_bw_release: debug control for bandwidth release
@@ -61,6 +62,7 @@ struct dpu_core_perf {
 	struct mutex lock; /* Nested inside per-CRTC commit locks. */
 	const struct dpu_perf_cfg *perf_cfg;
 	u64 core_clk_rate;
+	u64 min_core_clk_rate;
 	u64 max_core_clk_rate;
 	struct dpu_core_perf_tune perf_tune;
 	u32 enable_bw_release;
@@ -80,9 +82,14 @@ int dpu_core_perf_crtc_update(struct drm_crtc *crtc,
 
 void dpu_core_perf_crtc_release_bw(struct drm_crtc *crtc);
 
+int dpu_core_perf_crtc_set_idle(struct drm_crtc *crtc, bool idle);
+
+void dpu_core_perf_crtc_reset_idle(struct drm_crtc *crtc);
+
 int dpu_core_perf_init(struct dpu_core_perf *perf,
-		const struct dpu_perf_cfg *perf_cfg,
-		unsigned long max_core_clk_rate);
+		       struct device *dev,
+		       const struct dpu_perf_cfg *perf_cfg,
+		       unsigned long max_core_clk_rate);
 
 int dpu_core_perf_debugfs_init(struct dpu_kms *dpu_kms, struct dentry *parent);
 
