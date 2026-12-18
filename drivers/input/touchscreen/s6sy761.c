@@ -1039,8 +1039,9 @@ static void s6sy761_process_event(struct s6sy761_data *sdata, u8 *event,
 				s6sy761_cancel_single_tap(sdata);
 				sdata->doze_tap_valid = false;
 				sdata->has_last_tap = false;
-				pm_wakeup_event(&sdata->client->dev,
-						S6SY761_WAKEUP_MS);
+				if (READ_ONCE(sdata->panel_blanked))
+					pm_wakeup_event(&sdata->client->dev,
+							S6SY761_WAKEUP_MS);
 			}
 			if (sdata->fingerprint)
 				gf9508_report_touch(sdata->fingerprint,
