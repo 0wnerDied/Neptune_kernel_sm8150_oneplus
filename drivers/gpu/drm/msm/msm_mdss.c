@@ -59,7 +59,9 @@ struct msm_mdss {
 	struct mutex bw_lock;
 	unsigned int bus_users;
 	bool dpu_idle;
-	bool bw_voted;
+	bool mdp_data_idle;
+	bool mdp_bw_voted;
+	bool reg_bw_voted;
 };
 
 static int msm_mdss_parse_data_bus_icc_path(struct device *dev,
@@ -251,29 +253,57 @@ static void msm_mdss_6x_setup_ubwc(struct msm_mdss *msm_mdss)
 	 (((minor) & 0xfff) << 16) |	\
 	 ((step) & 0xffff))
 
-static int msm_mdss_vote_bw_locked(struct msm_mdss *msm_mdss)
+static int msm_mdss_apply_bw_locked(struct msm_mdss *msm_mdss,
+				    bool vote_mdp, bool vote_reg)
 {
+	bool voted_mdp = false;
 	int ret, i;
 
-	if (msm_mdss->bw_voted)
-		return 0;
-
-	/*
-	 * Several components have AXI clocks that can only be turned on if
-	 * the interconnect is enabled (non-zero bandwidth). Let's make sure
-	 * that the interconnects are at least at a minimum amount.
-	 */
-	for (i = 0; i < msm_mdss->num_mdp_paths; i++) {
-		ret = icc_set_bw(msm_mdss->mdp_path[i], 0, Bps_to_icc(MIN_IB_BW));
-		if (ret)
-			goto drop_mdp_votes;
+	if (vote_mdp && !msm_mdss->mdp_bw_voted) {
+		/*
+		 * Several components have AXI clocks that can only be turned on
+		 * if the interconnect is enabled (non-zero bandwidth). Let's
+		 * make sure that the interconnects are at least at a minimum
+		 * amount.
+		 */
+		for (i = 0; i < msm_mdss->num_mdp_paths; i++) {
+			ret = icc_set_bw(msm_mdss->mdp_path[i], 0,
+					 Bps_to_icc(MIN_IB_BW));
+			if (ret)
+				goto drop_mdp_votes;
+		}
+		msm_mdss->mdp_bw_voted = true;
+		voted_mdp = true;
 	}
 
-	ret = icc_set_bw(msm_mdss->reg_bus_path, 0, msm_mdss->reg_bus_bw);
-	if (ret)
-		goto drop_mdp_votes;
+	if (vote_reg && !msm_mdss->reg_bw_voted) {
+		if (msm_mdss->reg_bus_path) {
+			ret = icc_set_bw(msm_mdss->reg_bus_path, 0,
+					 msm_mdss->reg_bus_bw);
+			if (ret) {
+				if (voted_mdp) {
+					i = msm_mdss->num_mdp_paths;
+					msm_mdss->mdp_bw_voted = false;
+					goto drop_mdp_votes;
+				}
+				return ret;
+			}
+		}
+		msm_mdss->reg_bw_voted = true;
+	}
 
-	msm_mdss->bw_voted = true;
+	if (!vote_mdp && msm_mdss->mdp_bw_voted) {
+		for (i = 0; i < msm_mdss->num_mdp_paths; i++)
+			icc_set_bw(msm_mdss->mdp_path[i], 0, 0);
+		msm_mdss->mdp_bw_voted = false;
+	}
+
+	if (!vote_reg && msm_mdss->reg_bw_voted) {
+		if (msm_mdss->reg_bus_path)
+			icc_set_bw(msm_mdss->reg_bus_path, 0, 0);
+		msm_mdss->reg_bw_voted = false;
+	}
+
 	return 0;
 
 drop_mdp_votes:
@@ -282,20 +312,19 @@ drop_mdp_votes:
 	return ret;
 }
 
-static void msm_mdss_unvote_bw_locked(struct msm_mdss *msm_mdss)
+static int msm_mdss_reconcile_bw_locked(struct msm_mdss *msm_mdss)
 {
-	int i;
+	bool vote_mdp;
+	bool vote_reg;
 
-	if (!msm_mdss->bw_voted)
-		return;
+	if (!msm_mdss->enabled)
+		return 0;
 
-	for (i = 0; i < msm_mdss->num_mdp_paths; i++)
-		icc_set_bw(msm_mdss->mdp_path[i], 0, 0);
+	vote_mdp = (!msm_mdss->dpu_idle && !msm_mdss->mdp_data_idle) ||
+		   msm_mdss->bus_users > 0;
+	vote_reg = !msm_mdss->dpu_idle || msm_mdss->bus_users > 0;
 
-	if (msm_mdss->reg_bus_path)
-		icc_set_bw(msm_mdss->reg_bus_path, 0, 0);
-
-	msm_mdss->bw_voted = false;
+	return msm_mdss_apply_bw_locked(msm_mdss, vote_mdp, vote_reg);
 }
 
 static int msm_mdss_enable(struct msm_mdss *msm_mdss)
@@ -317,7 +346,7 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 			return ret;
 	}
 
-	ret = msm_mdss_vote_bw_locked(msm_mdss);
+	ret = msm_mdss_apply_bw_locked(msm_mdss, true, true);
 	if (ret)
 		return ret;
 
@@ -332,7 +361,7 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 	ret = clk_bulk_prepare_enable(msm_mdss->num_clocks, msm_mdss->clocks);
 	if (ret) {
 		dev_err(msm_mdss->dev, "clock enable failed, ret:%d\n", ret);
-		msm_mdss_unvote_bw_locked(msm_mdss);
+		msm_mdss_apply_bw_locked(msm_mdss, false, false);
 		return ret;
 	}
 
@@ -371,7 +400,7 @@ static int msm_mdss_disable(struct msm_mdss *msm_mdss)
 		disable_irq(msm_mdss->irq_controller.parent_irq);
 	clk_bulk_disable_unprepare(msm_mdss->num_clocks, msm_mdss->clocks);
 
-	msm_mdss_unvote_bw_locked(msm_mdss);
+	msm_mdss_apply_bw_locked(msm_mdss, false, false);
 
 	msm_mdss->enabled = false;
 	return 0;
@@ -693,39 +722,54 @@ static struct msm_mdss *msm_mdss_from_dev(struct device *dev)
 int msm_mdss_set_dpu_idle(struct device *dev, bool idle)
 {
 	struct msm_mdss *mdss = msm_mdss_from_dev(dev);
+	bool prev_idle;
+	int ret;
 
 	if (!mdss)
 		return 0;
 
 	guard(mutex)(&mdss->bw_lock);
+	prev_idle = mdss->dpu_idle;
 	mdss->dpu_idle = idle;
-	if (!mdss->enabled)
+	ret = msm_mdss_reconcile_bw_locked(mdss);
+	if (ret)
+		mdss->dpu_idle = prev_idle;
+	return ret;
+}
+
+int msm_mdss_set_mdp_data_idle(struct device *dev, bool idle)
+{
+	struct msm_mdss *mdss = msm_mdss_from_dev(dev);
+	bool prev_idle;
+	int ret;
+
+	if (!mdss)
 		return 0;
 
-	if (idle) {
-		if (!mdss->bus_users)
-			msm_mdss_unvote_bw_locked(mdss);
-		return 0;
-	}
-
-	return msm_mdss_vote_bw_locked(mdss);
+	guard(mutex)(&mdss->bw_lock);
+	prev_idle = mdss->mdp_data_idle;
+	mdss->mdp_data_idle = idle;
+	ret = msm_mdss_reconcile_bw_locked(mdss);
+	if (ret)
+		mdss->mdp_data_idle = prev_idle;
+	return ret;
 }
 
 int msm_mdss_bus_get(struct device *dev)
 {
 	struct msm_mdss *mdss = msm_mdss_from_dev(dev);
-	int ret = 0;
+	int ret;
 
 	if (!mdss)
 		return 0;
 
 	guard(mutex)(&mdss->bw_lock);
-	if (mdss->enabled) {
-		ret = msm_mdss_vote_bw_locked(mdss);
-		if (ret)
-			return ret;
-	}
 	mdss->bus_users++;
+	ret = msm_mdss_reconcile_bw_locked(mdss);
+	if (ret) {
+		mdss->bus_users--;
+		return ret;
+	}
 	return 0;
 }
 
@@ -740,8 +784,7 @@ void msm_mdss_bus_put(struct device *dev)
 	if (WARN_ON_ONCE(!mdss->bus_users))
 		return;
 	mdss->bus_users--;
-	if (mdss->enabled && mdss->dpu_idle && !mdss->bus_users)
-		msm_mdss_unvote_bw_locked(mdss);
+	msm_mdss_reconcile_bw_locked(mdss);
 }
 
 static void msm_mdss_free_cont_splash(void)
