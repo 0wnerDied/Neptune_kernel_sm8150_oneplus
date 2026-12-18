@@ -1209,8 +1209,10 @@ static void hdd_reset_panel_modulated_dtim(struct hdd_context *hdd_ctx,
 
 			vdev = hdd_objmgr_get_vdev(adapter);
 			if (vdev) {
-				if (ucfg_pmo_is_vdev_connected(vdev))
+				if (ucfg_pmo_is_vdev_connected(vdev)) {
 					ucfg_pmo_config_modulated_dtim(vdev, 1);
+					ucfg_pmo_config_sta_ps_inactivity_time(vdev, false);
+				}
 				hdd_objmgr_put_vdev(vdev);
 			}
 
@@ -2966,14 +2968,18 @@ static void wlan_hdd_panel_work(struct work_struct *work)
 				hdd_enable_default_pkt_filters(adapter);
 			hdd_enable_host_offloads(adapter, pmo_apps_suspend);
 			if (adapter->device_mode == QDF_STA_MODE &&
-			    ucfg_pmo_is_vdev_connected(vdev))
+			    ucfg_pmo_is_vdev_connected(vdev)) {
 				ucfg_pmo_config_modulated_dtim(vdev, mod_dtim);
+				ucfg_pmo_config_sta_ps_inactivity_time(vdev, true);
+			}
 		} else {
 			hdd_disable_host_offloads(adapter, pmo_apps_resume);
 			if (adapter->device_mode == QDF_STA_MODE) {
 				hdd_disable_default_pkt_filters(adapter);
-				if (ucfg_pmo_is_vdev_connected(vdev))
+				if (ucfg_pmo_is_vdev_connected(vdev)) {
 					ucfg_pmo_config_modulated_dtim(vdev, 1);
+					ucfg_pmo_config_sta_ps_inactivity_time(vdev, false);
+				}
 			}
 		}
 

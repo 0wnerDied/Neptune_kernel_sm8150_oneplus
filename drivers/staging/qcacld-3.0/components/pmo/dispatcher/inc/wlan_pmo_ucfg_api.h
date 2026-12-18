@@ -996,6 +996,17 @@ QDF_STATUS ucfg_pmo_config_listen_interval(struct wlan_objmgr_vdev *vdev,
 QDF_STATUS ucfg_pmo_config_modulated_dtim(struct wlan_objmgr_vdev *vdev,
 					  uint32_t mod_dtim);
 
+/**
+ * ucfg_pmo_config_sta_ps_inactivity_time() - set STA BMPS inactivity timeout
+ * @vdev: objmgr vdev handle
+ * @low_power: true to apply WoW inactivity timeout, false to restore normal
+ *
+ * Return: QDF_STATUS
+ */
+QDF_STATUS
+ucfg_pmo_config_sta_ps_inactivity_time(struct wlan_objmgr_vdev *vdev,
+				       bool low_power);
+
 #ifdef WLAN_FEATURE_WOW_PULSE
 /**
  * ucfg_pmo_is_wow_pulse_enabled() - to get wow pulse enable configuration
@@ -1627,6 +1638,13 @@ ucfg_pmo_config_listen_interval(struct wlan_objmgr_vdev *vdev,
 static inline QDF_STATUS
 ucfg_pmo_config_modulated_dtim(struct wlan_objmgr_vdev *vdev,
 			       uint32_t mod_dtim)
+{
+	return QDF_STATUS_SUCCESS;
+}
+
+static inline QDF_STATUS
+ucfg_pmo_config_sta_ps_inactivity_time(struct wlan_objmgr_vdev *vdev,
+				       bool low_power)
 {
 	return QDF_STATUS_SUCCESS;
 }

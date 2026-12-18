@@ -522,6 +522,13 @@ QDF_STATUS ucfg_pmo_config_modulated_dtim(struct wlan_objmgr_vdev *vdev,
 	return pmo_core_config_modulated_dtim(vdev, mod_dtim);
 }
 
+QDF_STATUS
+ucfg_pmo_config_sta_ps_inactivity_time(struct wlan_objmgr_vdev *vdev,
+				       bool low_power)
+{
+	return pmo_core_config_sta_ps_inactivity_time(vdev, low_power);
+}
+
 enum pmo_wow_enable_type
 ucfg_pmo_get_wow_enable(struct wlan_objmgr_psoc *psoc)
 {

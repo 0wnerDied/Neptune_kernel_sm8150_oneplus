@@ -1585,6 +1585,44 @@ out:
 	return status;
 }
 
+QDF_STATUS
+pmo_core_config_sta_ps_inactivity_time(struct wlan_objmgr_vdev *vdev,
+				       bool low_power)
+{
+	struct pmo_vdev_priv_obj *vdev_ctx;
+	struct pmo_psoc_cfg *psoc_cfg;
+	u32 timeout;
+	QDF_STATUS status;
+
+	if (!vdev)
+		return QDF_STATUS_E_INVAL;
+
+	status = pmo_vdev_get_ref(vdev);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+
+	if (!PMO_VDEV_IN_STA_MODE(pmo_core_get_vdev_op_mode(vdev))) {
+		pmo_vdev_put_ref(vdev);
+		return QDF_STATUS_SUCCESS;
+	}
+
+	vdev_ctx = pmo_vdev_get_priv(vdev);
+	if (!vdev_ctx || !vdev_ctx->pmo_psoc_ctx) {
+		pmo_vdev_put_ref(vdev);
+		return QDF_STATUS_E_INVAL;
+	}
+
+	psoc_cfg = &vdev_ctx->pmo_psoc_ctx->psoc_cfg;
+	timeout = low_power ? psoc_cfg->wow_data_inactivity_timeout :
+			      psoc_cfg->ps_data_inactivity_timeout;
+	status = pmo_tgt_send_vdev_sta_ps_param(vdev,
+						pmo_sta_ps_param_inactivity_time,
+						timeout);
+	pmo_vdev_put_ref(vdev);
+
+	return status;
+}
+
 QDF_STATUS pmo_core_config_modulated_dtim(struct wlan_objmgr_vdev *vdev,
 					  uint32_t mod_dtim)
 {
