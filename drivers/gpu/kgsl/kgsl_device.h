@@ -7,6 +7,7 @@
 #define __KGSL_DEVICE_H
 
 #include <linux/spinlock.h> /* Included before rtmutex.h to avoid a compile error */
+#include <linux/rbtree.h>
 #include <linux/rtmutex.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
@@ -577,6 +578,7 @@ struct kgsl_dcvs_profile_private {
  * @mem_lock: Spinlock to protect the process memory lists
  * @refcount: kref object for reference counting the process
  * @idr: Iterator for assigning IDs to memory allocations
+ * @mem_rb: rbtree indexing memory entries by GPU address
  * @pagetable: Pointer to the pagetable owned by this process
  * @kobj: Pointer to a kobj for the sysfs directory for this process
  * @debug_root: Pointer to the debugfs root for this process
@@ -597,6 +599,7 @@ struct kgsl_process_private {
 	spinlock_t mem_lock;
 	struct kref refcount;
 	struct idr mem_idr;
+	struct rb_root mem_rb;
 	struct kgsl_pagetable *pagetable;
 	struct list_head list;
 	struct list_head reclaim_list;
