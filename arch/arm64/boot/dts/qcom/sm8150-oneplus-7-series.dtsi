@@ -2679,6 +2679,7 @@
 		power-role = "dual";
 		data-role = "dual";
 		try-power-role = "sink";
+		self-powered;
 		accessory-mode-audio;
 		vbus-supply = <&pm8150b_vbus>;
 
