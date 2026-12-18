@@ -156,11 +156,13 @@
 		vreg_s5a_2p0: smps5 {
 			regulator-min-microvolt = <1904000>;
 			regulator-max-microvolt = <2040000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
 		};
 
 		vreg_s6a_0p9: smps6 {
 			regulator-min-microvolt = <920000>;
 			regulator-max-microvolt = <1128000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
 		};
 
 		vdda_wcss_pll:
