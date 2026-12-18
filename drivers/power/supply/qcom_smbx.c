@@ -23,6 +23,7 @@
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/of.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/oneplus/boot_mode.h>
@@ -427,7 +428,6 @@
 #define SMB5_CALL_ON_FCC_UA				1500000
 #define SMB5_USB_THERM_POLL_MS				1000
 #define SMB5_USB_THERM_HOT_POLL_MS			100
-#define SMB5_USB_THERM_WAKEUP_MS			150
 #define SMB5_USB_THERM_COOL_TEMP_MC			33000
 #define SMB5_USB_THERM_COOL_POLL_MS			5000
 #define SMB5_USB_THERM_IDLE_OFF_POLL_MS			10000
@@ -638,6 +638,7 @@ enum smb5_charge_guard_state {
  * @skin_chan:		PM8150 thermistor at the enclosure
  * @die_chan:		PM8150B die temperature
  * @usb_therm_work:	Periodic USB connector overtemp monitor
+ * @usb_therm_ws:	Wakeup source guarding USB thermal ADC sampling
  * @usb_conn_lock:	Serializes the OTG setting and thermal source restriction
  * @usb_vbus_cutoff:	Optional external VBUS cutoff GPIO
  * @usb_vbus_disconnected: External VBUS cutoff is asserted
@@ -703,6 +704,7 @@ struct smb_chip {
 	struct iio_channel *skin_chan;
 	struct iio_channel *die_chan;
 	struct delayed_work usb_therm_work;
+	struct wakeup_source *usb_therm_ws;
 	struct mutex usb_conn_lock; /* Serializes the connector policy. */
 	struct gpio_desc *usb_vbus_cutoff;
 	bool usb_vbus_disconnected;
@@ -4202,7 +4204,7 @@ static void smb5_usb_therm_work(struct work_struct *work)
 	struct smb_chip *chip = container_of(to_delayed_work(work),
 					     struct smb_chip, usb_therm_work);
 	unsigned int otg_reg, delay;
-	bool otg_active, changed, trip, cutoff_pending, input_fault;
+	bool otg_active, changed, trip, cutoff_pending, input_fault, wake_held;
 	int present, temp_mc, ret;
 
 	guard(mutex)(&chip->usb_conn_lock);
@@ -4218,9 +4220,10 @@ static void smb5_usb_therm_work(struct work_struct *work)
 		return;
 	}
 
-	/* Hold a brief wakeup window only across the ADC sample itself. */
-	if (present || otg_active)
-		pm_wakeup_event(chip->dev, SMB5_USB_THERM_WAKEUP_MS);
+	/* Hold a dedicated wakeup source only across the ADC sample and update. */
+	wake_held = (present || otg_active) && chip->usb_therm_ws;
+	if (wake_held)
+		__pm_stay_awake(chip->usb_therm_ws);
 	input_fault = chip->usb_therm_input_fault;
 	ret = smb5_connector_sample(chip, &temp_mc, &trip);
 	changed = smb5_connector_update(chip, temp_mc, ret, trip);
@@ -4266,6 +4269,13 @@ static void smb5_usb_therm_work(struct work_struct *work)
 	}
 	queue_delayed_work(system_freezable_power_efficient_wq, &chip->usb_therm_work,
 			   msecs_to_jiffies(delay));
+	if (wake_held)
+		__pm_relax(chip->usb_therm_ws);
+}
+
+static void smb5_unregister_wakeup_source(void *data)
+{
+	wakeup_source_unregister(data);
 }
 
 static void smb5_disable_delayed_work(void *data)
@@ -5289,6 +5299,16 @@ static int smb_probe(struct platform_device *pdev)
 						     "Failed to configure USB source detection\n");
 
 			/* IRQs and sysfs can queue work while probing. */
+			chip->usb_therm_ws = wakeup_source_register(chip->dev, "smb5-usb-therm");
+			if (IS_ENABLED(CONFIG_PM_SLEEP) && !chip->usb_therm_ws)
+				return -ENOMEM;
+			if (chip->usb_therm_ws) {
+				rc = devm_add_action_or_reset(chip->dev,
+							      smb5_unregister_wakeup_source,
+							      chip->usb_therm_ws);
+				if (rc)
+					return rc;
+			}
 			INIT_DELAYED_WORK(&chip->usb_therm_work, smb5_usb_therm_work);
 			disable_delayed_work(&chip->usb_therm_work);
 			INIT_DELAYED_WORK(&chip->pd_icl.pps_work, smb5_pps_work);
