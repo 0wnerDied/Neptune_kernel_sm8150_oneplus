@@ -37,6 +37,8 @@
  * allocate and free them so frequently
  */
 static struct kmem_cache *memobjs_cache;
+static struct kmem_cache *cmdobjs_cache;
+static struct kmem_cache *syncobjs_cache;
 
 static void syncobj_destroy_object(struct kgsl_drawobj *drawobj)
 {
@@ -63,12 +65,12 @@ static void syncobj_destroy_object(struct kgsl_drawobj *drawobj)
 
 	kfree(syncobj->hw_fences);
 	kfree(syncobj->synclist);
-	kfree(syncobj);
+	kmem_cache_free(syncobjs_cache, syncobj);
 }
 
 static void cmdobj_destroy_object(struct kgsl_drawobj *drawobj)
 {
-	kfree(CMDOBJ(drawobj));
+	kmem_cache_free(cmdobjs_cache, CMDOBJ(drawobj));
 }
 
 static void bindobj_destroy_object(struct kgsl_drawobj *drawobj)
@@ -1193,7 +1195,7 @@ struct kgsl_drawobj_sync *kgsl_drawobj_sync_create(struct kgsl_device *device,
 		struct kgsl_context *context)
 {
 	struct kgsl_drawobj_sync *syncobj =
-		kzalloc(sizeof(*syncobj), GFP_KERNEL);
+		kmem_cache_zalloc(syncobjs_cache, GFP_KERNEL);
 	int ret;
 
 	if (!syncobj)
@@ -1201,7 +1203,7 @@ struct kgsl_drawobj_sync *kgsl_drawobj_sync_create(struct kgsl_device *device,
 
 	ret = drawobj_init(device, context, &syncobj->base, SYNCOBJ_TYPE);
 	if (ret) {
-		kfree(syncobj);
+		kmem_cache_free(syncobjs_cache, syncobj);
 		return ERR_PTR(ret);
 	}
 
@@ -1227,7 +1229,8 @@ struct kgsl_drawobj_cmd *kgsl_drawobj_cmd_create(struct kgsl_device *device,
 		struct kgsl_context *context, unsigned int flags,
 		unsigned int type)
 {
-	struct kgsl_drawobj_cmd *cmdobj = kzalloc(sizeof(*cmdobj), GFP_KERNEL);
+	struct kgsl_drawobj_cmd *cmdobj =
+		kmem_cache_zalloc(cmdobjs_cache, GFP_KERNEL);
 	int ret;
 
 	if (!cmdobj)
@@ -1236,7 +1239,7 @@ struct kgsl_drawobj_cmd *kgsl_drawobj_cmd_create(struct kgsl_device *device,
 	ret = drawobj_init(device, context, &cmdobj->base,
 		(type & (CMDOBJ_TYPE | MARKEROBJ_TYPE)));
 	if (ret) {
-		kfree(cmdobj);
+		kmem_cache_free(cmdobjs_cache, cmdobj);
 		return ERR_PTR(ret);
 	}
 
@@ -1618,15 +1621,35 @@ int kgsl_drawobj_sync_add_synclist(struct kgsl_device *device,
 
 void kgsl_drawobjs_cache_exit(void)
 {
+	kmem_cache_destroy(syncobjs_cache);
+	syncobjs_cache = NULL;
+	kmem_cache_destroy(cmdobjs_cache);
+	cmdobjs_cache = NULL;
 	kmem_cache_destroy(memobjs_cache);
+	memobjs_cache = NULL;
 }
 
 int kgsl_drawobjs_cache_init(void)
 {
 	memobjs_cache = KMEM_CACHE(kgsl_memobj_node, 0);
-
 	if (!memobjs_cache)
 		return -ENOMEM;
 
+	cmdobjs_cache = KMEM_CACHE(kgsl_drawobj_cmd, 0);
+	if (!cmdobjs_cache)
+		goto err_cmdobjs;
+
+	syncobjs_cache = KMEM_CACHE(kgsl_drawobj_sync, 0);
+	if (!syncobjs_cache)
+		goto err_syncobjs;
+
 	return 0;
+
+err_syncobjs:
+	kmem_cache_destroy(cmdobjs_cache);
+	cmdobjs_cache = NULL;
+err_cmdobjs:
+	kmem_cache_destroy(memobjs_cache);
+	memobjs_cache = NULL;
+	return -ENOMEM;
 }

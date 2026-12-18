@@ -42,6 +42,7 @@
 #include "kgsl_reclaim.h"
 #include "kgsl_sync.h"
 #include "kgsl_sysfs.h"
+#include "kgsl_timeline.h"
 #include "kgsl_trace.h"
 #include "kgsl_util.h"
 /* Instantiate tracepoints */
@@ -5564,6 +5565,7 @@ void kgsl_core_exit(void)
 		kgsl_driver.class = NULL;
 	}
 
+	kgsl_timelines_exit();
 	kgsl_drawobjs_cache_exit();
 
 	kfree(memfree.list);
@@ -5688,6 +5690,10 @@ int __init kgsl_core_init(void)
 	kgsl_events_init();
 
 	result = kgsl_drawobjs_cache_init();
+	if (result)
+		goto err;
+
+	result = kgsl_timelines_init();
 	if (result)
 		goto err;
 
