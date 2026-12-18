@@ -1211,7 +1211,7 @@ cpufreq_governor_init(schedutil_gov);
 static int sugov_panel_notifier_cb(struct notifier_block *nb,
 				   unsigned long event, void *data)
 {
-	if (event == MSM_DPU_PANEL_OFF)
+	if (event != MSM_DPU_PANEL_ON)
 		static_branch_enable(&sugov_screen_off);
 	else
 		static_branch_disable(&sugov_screen_off);
@@ -1228,7 +1228,7 @@ static int __init sugov_panel_notifier_init(void)
 	if (!oneplus_sm8150_machine())
 		return 0;
 
-	if (samsung_oneplus_panel_get_power_state() == MSM_DPU_PANEL_OFF)
+	if (samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON)
 		static_branch_enable(&sugov_screen_off);
 
 	return samsung_oneplus_panel_register_notifier(&sugov_panel_nb);
