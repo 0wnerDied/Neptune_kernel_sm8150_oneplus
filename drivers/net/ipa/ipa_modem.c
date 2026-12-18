@@ -590,6 +590,7 @@ int ipa_modem_config(struct ipa *ipa)
 	void *notifier;
 
 	ipa->nb.notifier_call = ipa_modem_notify;
+	ipa->nb.priority = 1;
 
 	notifier = qcom_register_ssr_notifier("mpss", &ipa->nb);
 	if (IS_ERR(notifier))
