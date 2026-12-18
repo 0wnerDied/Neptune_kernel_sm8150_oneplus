@@ -45,18 +45,26 @@ __kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 	struct kgsl_pool_page_entry *new_page, *entry;
 	bool leftmost = true;
 
-	spin_lock(&pool->list_lock);
-	new_page = pool->mempool ? mempool_alloc(pool->mempool, GFP_ATOMIC) :
-			kmem_cache_alloc(addr_page_cache, GFP_ATOMIC);
-	if (new_page == NULL) {
-		spin_unlock(&pool->list_lock);
+	new_page = pool->mempool ?
+		mempool_alloc(pool->mempool, GFP_NOWAIT | __GFP_NOWARN) :
+		kmem_cache_alloc(addr_page_cache, GFP_NOWAIT | __GFP_NOWARN);
+	if (!new_page)
 		return -ENOMEM;
-	}
 
-	node = &pool->pool_rbtree.rb_root.rb_node;
 	new_page->physaddr = page_to_phys(p);
 	new_page->page = p;
 
+	spin_lock(&pool->list_lock);
+	if (pool->page_count >= pool->max_pages) {
+		spin_unlock(&pool->list_lock);
+		if (pool->mempool)
+			mempool_free(new_page, pool->mempool);
+		else
+			kmem_cache_free(addr_page_cache, new_page);
+		return -ENOSPC;
+	}
+
+	node = &pool->pool_rbtree.rb_root.rb_node;
 	while (*node != NULL) {
 		parent = *node;
 		entry = rb_entry(parent, struct kgsl_pool_page_entry, node);
@@ -84,23 +92,27 @@ __kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 }
 
 static struct page *
-__kgsl_pool_get_page(struct kgsl_page_pool *pool)
+__kgsl_pool_get_page(struct kgsl_page_pool *pool, bool nonreserved)
 {
 	struct rb_node *node;
 	struct kgsl_pool_page_entry *entry;
 	struct page *p;
 
-	node = rb_first_cached(&pool->pool_rbtree);
-	if (!node)
+	spin_lock(&pool->list_lock);
+	if (nonreserved && pool->page_count <= pool->reserved_pages) {
+		spin_unlock(&pool->list_lock);
 		return NULL;
+	}
+
+	node = rb_first_cached(&pool->pool_rbtree);
+	if (!node) {
+		spin_unlock(&pool->list_lock);
+		return NULL;
+	}
 
 	entry = rb_entry(node, struct kgsl_pool_page_entry, node);
 	p = entry->page;
 	rb_erase_cached(&entry->node, &pool->pool_rbtree);
-	if (pool->mempool)
-		mempool_free(entry, pool->mempool);
-	else
-		kmem_cache_free(addr_page_cache, entry);
 
 	/*
 	 * page_count may be read without the list_lock held. Use WRITE_ONCE
@@ -108,6 +120,13 @@ __kgsl_pool_get_page(struct kgsl_page_pool *pool)
 	 */
 	ASSERT_EXCLUSIVE_WRITER(pool->page_count);
 	WRITE_ONCE(pool->page_count, pool->page_count - 1);
+	spin_unlock(&pool->list_lock);
+
+	if (pool->mempool)
+		mempool_free(entry, pool->mempool);
+	else
+		kmem_cache_free(addr_page_cache, entry);
+
 	return p;
 }
 
@@ -151,9 +170,15 @@ __kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 }
 
 static struct page *
-__kgsl_pool_get_page(struct kgsl_page_pool *pool)
+__kgsl_pool_get_page(struct kgsl_page_pool *pool, bool nonreserved)
 {
 	struct page *p;
+
+	spin_lock(&pool->list_lock);
+	if (nonreserved && pool->page_count <= pool->reserved_pages) {
+		spin_unlock(&pool->list_lock);
+		return NULL;
+	}
 
 	p = list_first_entry_or_null(&pool->page_list, struct page, lru);
 	if (p) {
@@ -166,6 +191,7 @@ __kgsl_pool_get_page(struct kgsl_page_pool *pool)
 		WRITE_ONCE(pool->page_count, pool->page_count - 1);
 		list_del(&p->lru);
 	}
+	spin_unlock(&pool->list_lock);
 
 	return p;
 }
@@ -246,11 +272,7 @@ _kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 static struct page *
 _kgsl_pool_get_page(struct kgsl_page_pool *pool)
 {
-	struct page *p = NULL;
-
-	spin_lock(&pool->list_lock);
-	p = __kgsl_pool_get_page(pool);
-	spin_unlock(&pool->list_lock);
+	struct page *p = __kgsl_pool_get_page(pool, false);
 	if (p != NULL) {
 		/* Use READ_ONCE to read page_count without holding list_lock */
 		trace_kgsl_pool_get_page(pool->pool_order,
@@ -304,16 +326,7 @@ static unsigned long kgsl_pool_size_nonreserved(void)
 static struct page *
 _kgsl_pool_get_nonreserved_page(struct kgsl_page_pool *pool)
 {
-	struct page *p = NULL;
-
-	spin_lock(&pool->list_lock);
-	if (pool->page_count <= pool->reserved_pages) {
-		spin_unlock(&pool->list_lock);
-		return NULL;
-	}
-
-	p = __kgsl_pool_get_page(pool);
-	spin_unlock(&pool->list_lock);
+	struct page *p = __kgsl_pool_get_page(pool, true);
 	if (p != NULL) {
 		/* Use READ_ONCE to read page_count without holding list_lock */
 		trace_kgsl_pool_get_page(pool->pool_order,
