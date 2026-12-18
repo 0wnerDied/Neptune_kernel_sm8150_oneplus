@@ -602,6 +602,7 @@ static struct qcom_icc_node acm_apps = {
 	.name = "acm_apps",
 	.channels = 2,
 	.buswidth = 32,
+	.active_only = true,
 	.qosbox = &(const struct qcom_icc_qosbox) {
 		.num_ports = 4,
 		.port_offsets = { 0x2e000, 0x2e080, 0x2e100, 0x2e180 },
@@ -1091,6 +1092,7 @@ static struct qcom_icc_node qhs_camera_cfg = {
 	.name = "qhs_camera_cfg",
 	.channels = 1,
 	.buswidth = 4,
+	.active_only = true,
 };
 
 static struct qcom_icc_node qhs_clk_ctl = {
@@ -1141,6 +1143,7 @@ static struct qcom_icc_node qhs_display_cfg = {
 	.name = "qhs_display_cfg",
 	.channels = 1,
 	.buswidth = 4,
+	.active_only = true,
 };
 
 static struct qcom_icc_node qhs_emac_cfg = {
@@ -1159,6 +1162,7 @@ static struct qcom_icc_node qhs_gpuss_cfg = {
 	.name = "qhs_gpuss_cfg",
 	.channels = 1,
 	.buswidth = 8,
+	.active_only = true,
 };
 
 static struct qcom_icc_node qhs_imem_cfg = {
@@ -1171,6 +1175,7 @@ static struct qcom_icc_node qhs_ipa = {
 	.name = "qhs_ipa",
 	.channels = 1,
 	.buswidth = 4,
+	.active_only = true,
 };
 
 static struct qcom_icc_node qhs_mnoc_cfg = {
@@ -1185,6 +1190,7 @@ static struct qcom_icc_node qhs_npu_cfg = {
 	.name = "qhs_npu_cfg",
 	.channels = 1,
 	.buswidth = 4,
+	.active_only = true,
 };
 
 static struct qcom_icc_node qhs_pcie0_cfg = {
@@ -1233,18 +1239,21 @@ static struct qcom_icc_node qhs_qupv3_east = {
 	.name = "qhs_qupv3_east",
 	.channels = 1,
 	.buswidth = 4,
+	.active_only = true,
 };
 
 static struct qcom_icc_node qhs_qupv3_north = {
 	.name = "qhs_qupv3_north",
 	.channels = 1,
 	.buswidth = 4,
+	.active_only = true,
 };
 
 static struct qcom_icc_node qhs_qupv3_south = {
 	.name = "qhs_qupv3_south",
 	.channels = 1,
 	.buswidth = 4,
+	.active_only = true,
 };
 
 static struct qcom_icc_node qhs_sdc2 = {
@@ -1337,18 +1346,21 @@ static struct qcom_icc_node qhs_usb3_0 = {
 	.name = "qhs_usb3_0",
 	.channels = 1,
 	.buswidth = 4,
+	.active_only = true,
 };
 
 static struct qcom_icc_node qhs_usb3_1 = {
 	.name = "qhs_usb3_1",
 	.channels = 1,
 	.buswidth = 4,
+	.active_only = true,
 };
 
 static struct qcom_icc_node qhs_venus_cfg = {
 	.name = "qhs_venus_cfg",
 	.channels = 1,
 	.buswidth = 4,
+	.active_only = true,
 };
 
 static struct qcom_icc_node qhs_vsense_ctrl_cfg = {

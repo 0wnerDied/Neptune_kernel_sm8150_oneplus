@@ -81,6 +81,7 @@ struct qcom_icc_qosbox {
  * @bcms: list of bcms associated with this logical node
  * @num_bcms: num of @bcms
  * @qosbox: QoS config data associated with node
+ * @active_only: restrict default untagged requests to active-only buckets
  */
 struct qcom_icc_node {
 	const char *name;
@@ -93,6 +94,7 @@ struct qcom_icc_node {
 	struct qcom_icc_bcm *bcms[MAX_BCM_PER_NODE];
 	size_t num_bcms;
 	const struct qcom_icc_qosbox *qosbox;
+	bool active_only;
 	struct qcom_icc_node *link_nodes[];
 };
 

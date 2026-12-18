@@ -288,6 +288,24 @@ static int qcom_icc_rpmh_configure_qos(struct qcom_icc_provider *qp)
 	return ret;
 }
 
+static struct icc_node_data *
+qcom_icc_rpmh_xlate_extended(const struct of_phandle_args *spec, void *data)
+{
+	struct icc_node_data *ndata;
+	struct qcom_icc_node *qn;
+
+	ndata = qcom_icc_xlate_extended(spec, data);
+	if (IS_ERR(ndata))
+		return ndata;
+
+	qn = ndata->node->data;
+	if (qn && qn->active_only &&
+	    (!ndata->tag || ndata->tag == QCOM_ICC_TAG_ALWAYS))
+		ndata->tag = QCOM_ICC_TAG_ACTIVE_ONLY;
+
+	return ndata;
+}
+
 int qcom_icc_rpmh_probe(struct platform_device *pdev)
 {
 	const struct qcom_icc_desc *desc;
@@ -321,7 +339,7 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 	provider->set = qcom_icc_set;
 	provider->pre_aggregate = qcom_icc_pre_aggregate;
 	provider->aggregate = qcom_icc_aggregate;
-	provider->xlate_extended = qcom_icc_xlate_extended;
+	provider->xlate_extended = qcom_icc_rpmh_xlate_extended;
 	provider->data = data;
 
 	icc_provider_init(provider);
