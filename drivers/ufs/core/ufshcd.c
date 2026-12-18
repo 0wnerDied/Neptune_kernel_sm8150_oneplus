@@ -4618,11 +4618,18 @@ static int ufshcd_uic_pwr_ctrl(struct ufs_hba *hba, struct uic_command *cmd)
 check_upmcrs:
 	status = ufshcd_get_upmcrs(hba);
 	if (status != PWR_LOCAL) {
-		dev_err(hba->dev,
-			"pwr ctrl cmd 0x%x with (MIBattribute 0x%x, mode 0x%x) failed, host upmcrs:0x%x\n",
-			cmd->command, UIC_GET_ATTR_ID(cmd->argument1),
-			cmd->argument3, status);
-		ret = (status != PWR_OK) ? status : -1;
+		if (cmd->command == UIC_CMD_DME_HIBER_ENTER &&
+		    status == PWR_OK && READ_ONCE(hba->ahit) &&
+		    !ufshcd_readl(hba, REG_UIC_ERROR_CODE_PHY_ADAPTER_LAYER)) {
+			dev_dbg(hba->dev,
+				"hibern8 enter completed with PWR_OK while auto-hibern8 enabled\n");
+		} else {
+			dev_err(hba->dev,
+				"pwr ctrl cmd 0x%x with (MIBattribute 0x%x, mode 0x%x) failed, host upmcrs:0x%x\n",
+				cmd->command, UIC_GET_ATTR_ID(cmd->argument1),
+				cmd->argument3, status);
+			ret = (status != PWR_OK) ? status : -1;
+		}
 	}
 out:
 	if (ret) {
@@ -4769,16 +4776,33 @@ int ufshcd_uic_hibern8_enter(struct ufs_hba *hba)
 
 	ufshcd_vops_hibern8_notify(hba, UIC_CMD_DME_HIBER_ENTER, PRE_CHANGE);
 
+	if (ufshcd_is_auto_hibern8_supported(hba)) {
+		mutex_lock(&hba->ahit_mutex);
+		hba->sw_hibern8_ahit_disabled = true;
+		ufshcd_writel(hba, 0, REG_AUTO_HIBERNATE_IDLE_TIMER);
+		ufshcd_readl(hba, REG_AUTO_HIBERNATE_IDLE_TIMER);
+		mutex_unlock(&hba->ahit_mutex);
+	}
+
 	ret = ufshcd_uic_pwr_ctrl(hba, &uic_cmd);
 	trace_ufshcd_profile_hibern8(hba, "enter",
 			     ktime_to_us(ktime_sub(ktime_get(), start)), ret);
 
-	if (ret)
+	if (ret) {
 		dev_err(hba->dev, "%s: hibern8 enter failed. ret = %d\n",
 			__func__, ret);
-	else
+		if (ufshcd_is_auto_hibern8_supported(hba)) {
+			mutex_lock(&hba->ahit_mutex);
+			hba->sw_hibern8_ahit_disabled = false;
+			if (!hba->ahit_disable_depth && hba->ahit)
+				ufshcd_writel(hba, hba->ahit,
+					      REG_AUTO_HIBERNATE_IDLE_TIMER);
+			mutex_unlock(&hba->ahit_mutex);
+		}
+	} else {
 		ufshcd_vops_hibern8_notify(hba, UIC_CMD_DME_HIBER_ENTER,
-								POST_CHANGE);
+					   POST_CHANGE);
+	}
 
 	return ret;
 }
@@ -4802,8 +4826,16 @@ int ufshcd_uic_hibern8_exit(struct ufs_hba *hba)
 		dev_err(hba->dev, "%s: hibern8 exit failed. ret = %d\n",
 			__func__, ret);
 	} else {
+		if (ufshcd_is_auto_hibern8_supported(hba)) {
+			mutex_lock(&hba->ahit_mutex);
+			hba->sw_hibern8_ahit_disabled = false;
+			if (!hba->ahit_disable_depth && hba->ahit)
+				ufshcd_writel(hba, hba->ahit,
+					      REG_AUTO_HIBERNATE_IDLE_TIMER);
+			mutex_unlock(&hba->ahit_mutex);
+		}
 		ufshcd_vops_hibern8_notify(hba, UIC_CMD_DME_HIBER_EXIT,
-								POST_CHANGE);
+					   POST_CHANGE);
 		hba->ufs_stats.last_hibern8_exit_tstamp = local_clock();
 		hba->ufs_stats.hibern8_exit_cnt++;
 	}
@@ -4817,7 +4849,11 @@ static void ufshcd_configure_auto_hibern8(struct ufs_hba *hba)
 	if (!ufshcd_is_auto_hibern8_supported(hba))
 		return;
 
-	ufshcd_writel(hba, hba->ahit, REG_AUTO_HIBERNATE_IDLE_TIMER);
+	mutex_lock(&hba->ahit_mutex);
+	hba->sw_hibern8_ahit_disabled = false;
+	if (!hba->ahit_disable_depth)
+		ufshcd_writel(hba, hba->ahit, REG_AUTO_HIBERNATE_IDLE_TIMER);
+	mutex_unlock(&hba->ahit_mutex);
 }
 
 void ufshcd_auto_hibern8_update(struct ufs_hba *hba, u32 ahit)
@@ -4840,8 +4876,9 @@ void ufshcd_auto_hibern8_update(struct ufs_hba *hba, u32 ahit)
 		 * never blocks a resume that the driver's path may need.
 		 */
 		mutex_lock(&hba->ahit_mutex);
-		if (!hba->ahit_disable_depth)
-			ufshcd_configure_auto_hibern8(hba);
+		if (!hba->ahit_disable_depth && !hba->sw_hibern8_ahit_disabled)
+			ufshcd_writel(hba, hba->ahit,
+				      REG_AUTO_HIBERNATE_IDLE_TIMER);
 		mutex_unlock(&hba->ahit_mutex);
 		ufshcd_release(hba);
 		ufshcd_rpm_put_sync(hba);

@@ -1150,6 +1150,12 @@ struct ufs_hba {
 	 * the last disabler drops it back to zero. Guarded by ahit_mutex.
 	 */
 	int ahit_disable_depth;
+	/*
+	 * True while SW hibern8 enter has cleared REG_AUTO_HIBERNATE_IDLE_TIMER.
+	 * Blocks concurrent sysfs AHIT writes until hibern8 exit or error
+	 * rollback re-enables AH8. Guarded by ahit_mutex.
+	 */
+	bool sw_hibern8_ahit_disabled;
 	/* Last enabled timer saved by sysfs, guarded by host_sem. */
 	u32 ahit_before_disable;
 
