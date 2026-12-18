@@ -3068,6 +3068,8 @@ static ssize_t disksize_store(struct device *dev, struct device_attribute *attr,
 					    SZ_1G);
 
 		disksize = max(disksize, min_t(u64, min_disksize, SZ_8G));
+		if (!zram->limit_pages)
+			zram->limit_pages = mult_frac(totalram_pages(), 40, 100);
 	}
 
 	disksize = PAGE_ALIGN(disksize);
