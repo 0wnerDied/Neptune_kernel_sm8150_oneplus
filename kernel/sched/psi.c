@@ -213,7 +213,7 @@ static void group_init(struct psi_group *group)
 	/* Init avg trigger-related members */
 	INIT_LIST_HEAD(&group->avg_triggers);
 	memset(group->avg_nr_triggers, 0, sizeof(group->avg_nr_triggers));
-	INIT_DELAYED_WORK(&group->avgs_work, psi_avgs_work);
+	INIT_DEFERRABLE_WORK(&group->avgs_work, psi_avgs_work);
 
 	/* Init rtpoll trigger-related members */
 	atomic_set(&group->rtpoll_scheduled, 0);
