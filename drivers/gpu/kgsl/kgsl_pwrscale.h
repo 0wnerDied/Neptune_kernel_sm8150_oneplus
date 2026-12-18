@@ -30,9 +30,9 @@ struct kgsl_power_stats {
  * @enabled - Whether or not power scaling is enabled
  * @tz_governor - Whether the GPU uses firmware DCVS
  * @time - Last submitted sample timestamp
- * @devfreq_wq - Main devfreq workqueue
- * @devfreq_suspend_ws - Pass device suspension to devfreq
- * @devfreq_resume_ws - Pass device resume to devfreq
+ * @devfreq_state_work - Coalesced devfreq suspend/resume kthread work
+ * @devfreq_want_active - Desired devfreq active state (1=resumed, 0=suspended)
+ * @devfreq_is_active - Current devfreq active state owned by notify worker
  * @next_governor_call - Timestamp after which the governor may be notified of
  * a new sample
  * @ctxt_aware_enable - Whether or not ctxt aware DCVS feature is enabled
@@ -51,13 +51,13 @@ struct kgsl_pwrscale {
 	bool enabled;
 	bool tz_governor;
 	ktime_t time;
-	struct workqueue_struct *devfreq_wq;
-	struct work_struct devfreq_suspend_ws;
-	struct work_struct devfreq_resume_ws;
-	/** @devfreq_notify_worker: kthread worker to handle devfreq notify event */
+	/** @devfreq_notify_worker: kthread worker to handle devfreq events */
 	struct kthread_worker *devfreq_notify_worker;
 	/** @devfreq_notify_work: work struct to update devfreq as per request */
 	struct kthread_work devfreq_notify_work;
+	struct kthread_work devfreq_state_work;
+	atomic_t devfreq_want_active;
+	bool devfreq_is_active;
 	ktime_t next_governor_call;
 	bool ctxt_aware_enable;
 	unsigned int ctxt_aware_target_pwrlevel;
