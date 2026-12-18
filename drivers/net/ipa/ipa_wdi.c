@@ -858,11 +858,18 @@ static void ipa_wdi2_restore_flow(struct ipa_wdi2 *wdi, struct ipa_endpoint *end
 		return;
 
 	ret = ipa_qmi_wdi2_force_clear(wdi->ipa, endpoint->endpoint_id, false);
-	if (!ret || ret == -ENOTCONN)
+	if (!ret || ret == -ENOTCONN || !READ_ONCE(wdi->ipa->qmi.modem_ready) ||
+	    ret == -EPIPE || ret == -ECANCELED || ret == -ECONNRESET ||
+	    ret == -ETIMEDOUT) {
 		channel->force_clear = false;
-	else
+		if (ret && ret != -ENOTCONN)
+			dev_warn_ratelimited(wdi->ipa->dev,
+					     "clearing WDI2 flow control after modem error: %d\n",
+					     ret);
+	} else {
 		dev_warn_ratelimited(wdi->ipa->dev,
 				     "failed to restore WDI2 flow control: %d\n", ret);
+	}
 }
 
 static int ipa_wdi2_transition(struct ipa_wdi2 *wdi, enum ipa_wdi2_direction direction,
