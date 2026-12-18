@@ -695,20 +695,17 @@ static vm_fault_t kgsl_contiguous_vmfault(struct kgsl_memdesc *memdesc,
 	return vmf_insert_pfn(vma, vmf->address, pfn);
 }
 
-static void _dma_cache_op(struct device *dev, struct page *page,
-			  u64 index, u64 offset, u64 end, unsigned int op)
+static void _dma_cache_range_op(struct device *dev, struct page *page,
+				unsigned int offset, unsigned int len,
+				unsigned int op)
 {
-	u64 base = index << PAGE_SHIFT;
-	unsigned int start = max(offset, base) - base;
-	unsigned int stop = min_t(u64, end - base, PAGE_SIZE);
 	struct scatterlist sgl;
 
-	/* Skip cache maintenance for the shared zero page. */
-	if (is_zero_page(page))
+	if (!len)
 		return;
 
 	sg_init_table(&sgl, 1);
-	sg_set_page(&sgl, page, stop - start, start);
+	sg_set_page(&sgl, page, len, offset);
 	sg_dma_address(&sgl) = sg_phys(&sgl);
 
 	/*
@@ -719,7 +716,6 @@ static void _dma_cache_op(struct device *dev, struct page *page,
 	 * clean. Hence use dma_sync_sg_for_cpu() for cache invalidate
 	 * for kernel version 6.1 and above.
 	 */
-
 	switch (op) {
 	case KGSL_CACHE_OP_FLUSH:
 		dma_sync_sg_for_device(dev, &sgl, 1, DMA_TO_DEVICE);
@@ -744,7 +740,7 @@ static void _dma_cache_op(struct device *dev, struct page *page,
 int kgsl_cache_range_op(struct kgsl_memdesc *memdesc, uint64_t offset,
 		uint64_t size, unsigned int op)
 {
-	u64 first, last;
+	u64 end;
 
 	if (memdesc->flags & KGSL_MEMFLAGS_IOCOHERENT)
 		return 0;
@@ -756,26 +752,77 @@ int kgsl_cache_range_op(struct kgsl_memdesc *memdesc, uint64_t offset,
 	if ((offset + size < offset) || (offset + size < size))
 		return -ERANGE;
 
+	end = offset + size;
+
 	/* Check that offset+length does not exceed memdesc->size */
-	if (offset + size > memdesc->size)
+	if (end > memdesc->size)
 		return -ERANGE;
 
-	first = offset >> PAGE_SHIFT;
-	last = (offset + size - 1) >> PAGE_SHIFT;
-
 	if (memdesc->sgt) {
-		struct sg_page_iter iter;
+		struct scatterlist *sg;
+		u64 pos = 0;
+		unsigned int i;
 
-		for_each_sgtable_page(memdesc->sgt, &iter, first) {
-			_dma_cache_op(memdesc->dev, sg_page_iter_page(&iter),
-				      first, offset, offset + size, op);
-			if (first++ == last)
+		for_each_sgtable_sg(memdesc->sgt, sg, i) {
+			u64 seg_end, clip_start, clip_len, sg_off;
+			struct page *page;
+
+			if (pos >= end)
 				break;
+
+			seg_end = pos + sg->length;
+			if (seg_end <= offset) {
+				pos = seg_end;
+				continue;
+			}
+
+			clip_start = max(offset, pos) - pos;
+			clip_len = min(end, seg_end) - (pos + clip_start);
+			sg_off = (u64)sg->offset + clip_start;
+			page = sg_page(sg) + (sg_off >> PAGE_SHIFT);
+
+			if (!is_zero_page(page))
+				_dma_cache_range_op(memdesc->dev, page,
+						    sg_off & ~PAGE_MASK,
+						    clip_len, op);
+
+			pos = seg_end;
 		}
 	} else {
-		for (; first <= last && first < memdesc->page_count; first++)
-			_dma_cache_op(memdesc->dev, memdesc->pages[first],
-				      first, offset, offset + size, op);
+		u64 first = offset >> PAGE_SHIFT;
+		u64 last = (end - 1) >> PAGE_SHIFT;
+
+		while (first <= last && first < memdesc->page_count) {
+			struct page *run_page = memdesc->pages[first];
+			unsigned int run_off;
+			phys_addr_t run_phys;
+			u64 base, run_len;
+
+			if (is_zero_page(run_page)) {
+				first++;
+				continue;
+			}
+
+			base = first << PAGE_SHIFT;
+			run_off = max(offset, base) - base;
+			run_phys = page_to_phys(run_page);
+			run_len = min_t(u64, end - base, PAGE_SIZE) - run_off;
+
+			while (++first <= last && first < memdesc->page_count) {
+				struct page *next_page = memdesc->pages[first];
+
+				if (is_zero_page(next_page) ||
+				    page_to_phys(next_page) !=
+				    run_phys + (u64)run_off + run_len)
+					break;
+
+				base = first << PAGE_SHIFT;
+				run_len += min_t(u64, end - base, PAGE_SIZE);
+			}
+
+			_dma_cache_range_op(memdesc->dev, run_page, run_off,
+					    run_len, op);
+		}
 	}
 
 	return 0;
