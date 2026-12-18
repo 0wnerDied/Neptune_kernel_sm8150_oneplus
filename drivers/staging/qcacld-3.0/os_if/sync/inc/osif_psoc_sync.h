@@ -112,6 +112,15 @@ __osif_psoc_sync_trans_start_wait(struct device *dev,
 				  const char *desc);
 
 /**
+ * osif_psoc_sync_trans_detach_ssr() - mark an active transition as detached
+ *	for SSR shutdown
+ * @psoc_sync: the synchronization context tracking the transition
+ *
+ * Return: none
+ */
+void osif_psoc_sync_trans_detach_ssr(struct osif_psoc_sync *psoc_sync);
+
+/**
  * osif_psoc_sync_trans_resume() - resume a transition on @dev
  * @dev: the device under transition
  * @out_psoc_sync: out parameter for the synchronization context registered with
@@ -121,6 +130,24 @@ __osif_psoc_sync_trans_start_wait(struct device *dev,
  */
 int osif_psoc_sync_trans_resume(struct device *dev,
 				struct osif_psoc_sync **out_psoc_sync);
+
+/**
+ * osif_psoc_sync_trans_resume_or_start_wait() - resume a detached SSR shutdown
+ *	transition on @dev, or start a new waiting transition
+ * @dev: the device to transition
+ * @out_psoc_sync: out parameter for the synchronization context registered with
+ *	@dev, populated on success
+ *
+ * Return: Errno
+ */
+#define osif_psoc_sync_trans_resume_or_start_wait(dev, out_psoc_sync) \
+	__osif_psoc_sync_trans_resume_or_start_wait(dev, out_psoc_sync, \
+						    __func__)
+
+qdf_must_check int
+__osif_psoc_sync_trans_resume_or_start_wait(struct device *dev,
+					    struct osif_psoc_sync **out_psoc_sync,
+					    const char *desc);
 
 /**
  * osif_psoc_sync_trans_stop() - stop a transition associated with @psoc_sync

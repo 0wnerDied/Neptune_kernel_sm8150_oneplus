@@ -938,6 +938,9 @@ static int icnss_driver_event_unregister_driver(struct icnss_priv *priv)
 	__icnss_block_shutdown(priv, false);
 	clear_bit(ICNSS_DRIVER_UNLOADING, &priv->state);
 	clear_bit(ICNSS_DRIVER_PROBED, &priv->state);
+	clear_bit(ICNSS_SHUTDOWN_DONE, &priv->state);
+	if (test_and_clear_bit(ICNSS_PD_RESTART, &priv->state))
+		icnss_wake_put(&priv->wake, &priv->pdev->dev);
 	priv->ops = NULL;
 
 	icnss_hw_power_off(priv);
@@ -957,6 +960,9 @@ static void icnss_call_driver_remove(struct icnss_priv *priv)
 	priv->ops->remove(&priv->pdev->dev);
 	clear_bit(ICNSS_DRIVER_UNLOADING, &priv->state);
 	clear_bit(ICNSS_DRIVER_PROBED, &priv->state);
+	clear_bit(ICNSS_SHUTDOWN_DONE, &priv->state);
+	if (test_and_clear_bit(ICNSS_PD_RESTART, &priv->state))
+		icnss_wake_put(&priv->wake, &priv->pdev->dev);
 
 	icnss_hw_power_off(priv);
 }
@@ -992,8 +998,15 @@ static int icnss_driver_event_pd_service_down(struct icnss_priv *priv,
 		goto out_shutdown;
 	}
 
-	if (!test_bit(ICNSS_PD_RESTART, &priv->state))
-		icnss_fw_crashed(priv, data);
+	if (!test_bit(ICNSS_PD_RESTART, &priv->state)) {
+		if (data->crashed || data->fw_rejuvenate) {
+			icnss_fw_crashed(priv, data);
+		} else {
+			if (!test_and_set_bit(ICNSS_PD_RESTART, &priv->state))
+				icnss_wake_get(&priv->wake, &priv->pdev->dev);
+			clear_bit(ICNSS_FW_READY, &priv->state);
+		}
+	}
 
 out_shutdown:
 	if (test_bit(ICNSS_MODEM_SHUTDOWN, &priv->state))

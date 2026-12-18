@@ -750,6 +750,8 @@ static void __hdd_soc_remove(struct device *dev)
 	hdd_context_destroy(hdd_ctx);
 
 	cds_set_driver_in_bad_state(false);
+	cds_set_recovery_in_progress(false);
+	qdf_atomic_set(&is_recovery_cleanup_done, 0);
 	cds_set_unload_in_progress(false);
 
 	pr_info("%s: Driver De-initialized\n", WLAN_MODULE_NAME);
@@ -943,7 +945,8 @@ static void hdd_soc_recovery_shutdown(struct device *dev)
 
 	__hdd_soc_recovery_shutdown();
 
-	/* SSR transition is concluded at the end of soc re-init */
+	/* SSR transition is concluded at the end of soc re-init or remove */
+	osif_psoc_sync_trans_detach_ssr(psoc_sync);
 }
 
 /**

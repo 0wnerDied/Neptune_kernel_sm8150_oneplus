@@ -123,7 +123,7 @@ static void pld_snoc_remove(struct device *dev)
 	int errno;
 	struct osif_psoc_sync *psoc_sync;
 
-	errno = osif_psoc_sync_trans_start_wait(dev, &psoc_sync);
+	errno = osif_psoc_sync_trans_resume_or_start_wait(dev, &psoc_sync);
 	if (errno)
 		return;
 

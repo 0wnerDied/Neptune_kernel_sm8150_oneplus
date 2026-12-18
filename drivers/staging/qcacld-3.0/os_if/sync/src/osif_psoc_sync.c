@@ -31,11 +31,13 @@
  * @dev: the device used as a lookup key
  * @dsc_psoc: the dsc_psoc used for synchronization
  * @in_use: indicates if the context is being used
+ * @ssr_shutdown: indicates if an SSR shutdown transition is detached
  */
 struct osif_psoc_sync {
 	struct device *dev;
 	struct dsc_psoc *dsc_psoc;
 	bool in_use;
+	bool ssr_shutdown;
 };
 
 static struct osif_psoc_sync __osif_psoc_sync_arr[WLAN_MAX_PSOCS];
@@ -280,6 +282,17 @@ static QDF_STATUS __assert_trans_cb(struct dsc_psoc *dsc_psoc, const char *desc)
 	return QDF_STATUS_SUCCESS;
 }
 
+void osif_psoc_sync_trans_detach_ssr(struct osif_psoc_sync *psoc_sync)
+{
+	if (!psoc_sync)
+		return;
+
+	osif_psoc_sync_lock();
+	dsc_psoc_assert_trans_protected(psoc_sync->dsc_psoc);
+	psoc_sync->ssr_shutdown = true;
+	osif_psoc_sync_unlock();
+}
+
 int osif_psoc_sync_trans_resume(struct device *dev,
 				struct osif_psoc_sync **out_psoc_sync)
 {
@@ -288,9 +301,32 @@ int osif_psoc_sync_trans_resume(struct device *dev,
 	osif_psoc_sync_lock();
 	errno = __osif_psoc_sync_start_callback(dev, out_psoc_sync, NULL,
 						__assert_trans_cb);
+	if (!errno)
+		(*out_psoc_sync)->ssr_shutdown = false;
 	osif_psoc_sync_unlock();
 
 	return errno;
+}
+
+int
+__osif_psoc_sync_trans_resume_or_start_wait(struct device *dev,
+					    struct osif_psoc_sync **out_psoc_sync,
+					    const char *desc)
+{
+	struct osif_psoc_sync *psoc_sync;
+
+	osif_psoc_sync_lock();
+	psoc_sync = osif_psoc_sync_lookup(dev);
+	if (psoc_sync && psoc_sync->ssr_shutdown) {
+		psoc_sync->ssr_shutdown = false;
+		dsc_psoc_assert_trans_protected(psoc_sync->dsc_psoc);
+		*out_psoc_sync = psoc_sync;
+		osif_psoc_sync_unlock();
+		return 0;
+	}
+	osif_psoc_sync_unlock();
+
+	return __osif_psoc_sync_trans_start_wait(dev, out_psoc_sync, desc);
 }
 
 void osif_psoc_sync_trans_stop(struct osif_psoc_sync *psoc_sync)
