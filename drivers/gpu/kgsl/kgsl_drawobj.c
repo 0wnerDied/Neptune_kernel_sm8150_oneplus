@@ -64,7 +64,8 @@ static void syncobj_destroy_object(struct kgsl_drawobj *drawobj)
 	}
 
 	kfree(syncobj->hw_fences);
-	kfree(syncobj->synclist);
+	if (syncobj->synclist != syncobj->inline_synclist)
+		kfree(syncobj->synclist);
 	kmem_cache_free(syncobjs_cache, syncobj);
 }
 
@@ -1408,6 +1409,20 @@ int kgsl_drawobj_cmd_add_ibdesc_list(struct kgsl_device *device,
 	return 0;
 }
 
+static int drawobj_sync_alloc_synclist(struct kgsl_drawobj_sync *syncobj,
+				       unsigned int count)
+{
+	if (count <= ARRAY_SIZE(syncobj->inline_synclist)) {
+		syncobj->synclist = syncobj->inline_synclist;
+		return 0;
+	}
+
+	syncobj->synclist = kcalloc(count,
+				    sizeof(struct kgsl_drawobj_sync_event),
+				    GFP_KERNEL);
+	return syncobj->synclist ? 0 : -ENOMEM;
+}
+
 int kgsl_drawobj_sync_add_syncpoints(struct kgsl_device *device,
 		struct kgsl_drawobj_sync *syncobj, void __user *ptr, int count)
 {
@@ -1417,11 +1432,9 @@ int kgsl_drawobj_sync_add_syncpoints(struct kgsl_device *device,
 	if (count == 0)
 		return 0;
 
-	syncobj->synclist = kcalloc(count,
-		sizeof(struct kgsl_drawobj_sync_event), GFP_KERNEL);
-
-	if (syncobj->synclist == NULL)
-		return -ENOMEM;
+	ret = drawobj_sync_alloc_synclist(syncobj, count);
+	if (ret)
+		return ret;
 
 	if (is_compat_task())
 		return add_syncpoints_compat(device, syncobj, ptr, count);
@@ -1564,11 +1577,7 @@ kgsl_drawobj_create_timestamp_syncobj(struct kgsl_device *device,
 	if (IS_ERR(syncobj))
 		return syncobj;
 
-	syncobj->synclist = kzalloc(sizeof(*syncobj->synclist), GFP_KERNEL);
-	if (!syncobj->synclist) {
-		kgsl_drawobj_destroy(DRAWOBJ(syncobj));
-		return ERR_PTR(-ENOMEM);
-	}
+	syncobj->synclist = syncobj->inline_synclist;
 
 	priv.timestamp = timestamp;
 	priv.context_id = context->id;
@@ -1595,11 +1604,9 @@ int kgsl_drawobj_sync_add_synclist(struct kgsl_device *device,
 	if (ret <= 0)
 		return -EINVAL;
 
-	syncobj->synclist = kcalloc(count,
-		sizeof(struct kgsl_drawobj_sync_event), GFP_KERNEL);
-
-	if (syncobj->synclist == NULL)
-		return -ENOMEM;
+	ret = drawobj_sync_alloc_synclist(syncobj, count);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < count; i++) {
 		if (copy_struct_from_user(&syncpoint, sizeof(syncpoint), ptr, size))
