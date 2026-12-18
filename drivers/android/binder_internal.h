@@ -345,6 +345,8 @@ struct binder_ref {
  * struct binder_priority - scheduler policy and priority
  * @sched_policy:           scheduler policy
  * @prio:                   [100..139] for SCHED_NORMAL, [0..99] for FIFO/RT
+ * @uc_min:                 inherited minimum utilization clamp
+ * @prefer_idle:            inherited prefer_idle placement hint
  *
  * The binder driver supports inheriting the following scheduler policies:
  * SCHED_NORMAL
@@ -355,6 +357,10 @@ struct binder_ref {
 struct binder_priority {
 	unsigned int sched_policy;
 	int prio;
+#ifdef CONFIG_SCHEDTUNE_COMPAT
+	u16 uc_min;
+	bool prefer_idle;
+#endif
 };
 
 enum binder_prio_state {

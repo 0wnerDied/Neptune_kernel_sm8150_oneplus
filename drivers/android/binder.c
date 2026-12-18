@@ -740,6 +740,15 @@ static int to_kernel_prio(int policy, int user_priority)
 		return MAX_RT_PRIO - 1 - user_priority;
 }
 
+static void binder_apply_uclamp_boost(struct task_struct *task,
+				      const struct binder_priority *desired)
+{
+#ifdef CONFIG_SCHEDTUNE_COMPAT
+	schedtune_compat_binder_set_boost(task, desired->uc_min,
+					  desired->prefer_idle);
+#endif
+}
+
 static void binder_do_set_priority(struct binder_thread *thread,
 				   const struct binder_priority *desired,
 				   bool verify)
@@ -751,6 +760,14 @@ static void binder_do_set_priority(struct binder_thread *thread,
 
 	if (task->policy == policy && task->prio == desired->prio) {
 		spin_lock(&thread->prio_lock);
+		if (!verify && thread->prio_state == BINDER_PRIO_ABORT) {
+			spin_unlock(&thread->prio_lock);
+			binder_debug(BINDER_DEBUG_PRIORITY_CAP,
+				     "%d: %s: aborting priority restore\n",
+				     thread->pid, __func__);
+			return;
+		}
+		binder_apply_uclamp_boost(task, desired);
 		if (thread->prio_state == BINDER_PRIO_PENDING)
 			thread->prio_state = BINDER_PRIO_SET;
 		spin_unlock(&thread->prio_lock);
@@ -822,6 +839,7 @@ static void binder_do_set_priority(struct binder_thread *thread,
 	if (is_fair_policy(policy))
 		set_user_nice(task, priority);
 
+	binder_apply_uclamp_boost(task, desired);
 	thread->prio_state = BINDER_PRIO_SET;
 	spin_unlock(&thread->prio_lock);
 }
@@ -869,7 +887,8 @@ static void binder_transaction_priority(struct binder_thread *thread,
 		 * SCHED_FIFO, prefer SCHED_FIFO, since it can
 		 * run unbounded, unlike SCHED_RR.
 		 */
-		desired = node_prio;
+		desired.sched_policy = node_prio.sched_policy;
+		desired.prio = node_prio.prio;
 	}
 
 	spin_lock(&thread->prio_lock);
@@ -888,6 +907,11 @@ static void binder_transaction_priority(struct binder_thread *thread,
 	} else {
 		t->saved_priority.sched_policy = task->policy;
 		t->saved_priority.prio = task->normal_prio;
+#ifdef CONFIG_SCHEDTUNE_COMPAT
+		t->saved_priority.uc_min = READ_ONCE(task->binder_uc_min);
+		t->saved_priority.prefer_idle =
+			READ_ONCE(task->binder_prefer_idle);
+#endif
 	}
 	spin_unlock(&thread->prio_lock);
 
@@ -3584,6 +3608,16 @@ static void binder_transaction(struct binder_proc *proc,
 		/* Otherwise, fall back to the default priority */
 		t->priority = target_proc->default_priority;
 	}
+#ifdef CONFIG_SCHEDTUNE_COMPAT
+	if (!reply && !(t->flags & TF_ONE_WAY)) {
+		t->priority.uc_min = schedtune_compat_binder_uc_min(current);
+		t->priority.prefer_idle =
+			schedtune_compat_binder_prefer_idle(current);
+	} else {
+		t->priority.uc_min = 0;
+		t->priority.prefer_idle = false;
+	}
+#endif
 
 	if (target_node && target_node->txn_security_ctx) {
 		u32 secid;
@@ -5296,6 +5330,8 @@ retry:
 			if (t_from)
 				binder_thread_dec_tmpref(t_from);
 			buffer->transaction = NULL;
+			if (t->set_priority_called)
+				binder_restore_priority(thread, &t->saved_priority);
 			binder_cleanup_transaction(t, "fd fixups failed",
 						   BR_FAILED_REPLY);
 			binder_free_buf(proc, thread, buffer, true);
@@ -5331,6 +5367,8 @@ retry:
 			if (t_from)
 				binder_thread_dec_tmpref(t_from);
 
+			if (t->set_priority_called)
+				binder_restore_priority(thread, &t->saved_priority);
 			binder_cleanup_transaction(t, "put_user failed",
 						   BR_FAILED_REPLY);
 
@@ -5341,6 +5379,8 @@ retry:
 			if (t_from)
 				binder_thread_dec_tmpref(t_from);
 
+			if (t->set_priority_called)
+				binder_restore_priority(thread, &t->saved_priority);
 			binder_cleanup_transaction(t, "copy_to_user failed",
 						   BR_FAILED_REPLY);
 
@@ -5637,6 +5677,12 @@ static int binder_thread_release(struct binder_proc *proc,
 		wake_up_pollfree(&thread->wait);
 
 	binder_inner_proc_unlock(thread->proc);
+
+#ifdef CONFIG_SCHEDTUNE_COMPAT
+	spin_lock(&thread->prio_lock);
+	schedtune_compat_binder_set_boost(thread->task, 0, false);
+	spin_unlock(&thread->prio_lock);
+#endif
 
 	/*
 	 * This is needed to avoid races between wake_up_pollfree() above and
