@@ -649,10 +649,27 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 
 	for_each_cpu(j, policy->cpus) {
 		struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
+		struct rq *j_rq = cpu_rq(j);
 		unsigned long boost;
 
-		boost = sugov_iowait_apply(j_sg_cpu, time, max_cap);
-		sugov_get_util(j_sg_cpu, boost);
+		if (!guacamole_interaction_active() && !scx_switched_all() &&
+		    j != sg_cpu->cpu && idle_cpu(j) &&
+		    !READ_ONCE(j_rq->nr_running) &&
+		    (s64)(time - j_sg_cpu->last_update) > TICK_NSEC) {
+			unsigned long min = max(cpu_bw_dl(j_rq),
+						uclamp_rq_get(j_rq, UCLAMP_MIN));
+			unsigned long max_util = arch_scale_cpu_capacity(j);
+
+			j_sg_cpu->iowait_boost = 0;
+			j_sg_cpu->iowait_boost_pending = false;
+			j_sg_cpu->bw_min = min;
+			j_sg_cpu->bw_max = max_util;
+			j_sg_cpu->util = sugov_effective_cpu_perf(j, 0, min,
+								  max_util);
+		} else {
+			boost = sugov_iowait_apply(j_sg_cpu, time, max_cap);
+			sugov_get_util(j_sg_cpu, boost);
+		}
 
 		util = max(j_sg_cpu->util, util);
 	}
