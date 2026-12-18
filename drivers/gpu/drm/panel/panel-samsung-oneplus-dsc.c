@@ -407,9 +407,9 @@ static void samsung_oneplus_dsc_reset(struct samsung_oneplus_dsc *ctx)
 	else
 		usleep_range(8000, 9000);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	usleep_range(1000, 2000);
-	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
 	usleep_range(5000, 6000);
+	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+	usleep_range(10000, 11000);
 }
 
 static u8 samsung_oneplus_dsc_control_display(struct samsung_oneplus_dsc *ctx);
@@ -4112,6 +4112,7 @@ static int samsung_oneplus_dsc_unprepare(struct drm_panel *panel)
 
 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 		samsung_oneplus_dsc_release_supplies(ctx);
+		msleep(20);
 		ctx->hbm_state = SAMSUNG_ONEPLUS_HBM_OFF;
 		ctx->hbm_level = 0;
 		WRITE_ONCE(ctx->force_screenfp, false);
