@@ -97,6 +97,19 @@ static void sugov_update_rate_limit_us_sync(struct sugov_policy *sg_policy)
 	sugov_update_rate_limit_us(sg_policy);
 }
 
+static bool sugov_policy_is_idle(struct sugov_policy *sg_policy)
+{
+	unsigned int j;
+
+	for_each_cpu(j, sg_policy->policy->cpus) {
+		if (READ_ONCE(cpu_rq(j)->nr_running) ||
+		    READ_ONCE(per_cpu(sugov_cpu, j).iowait_boost_pending))
+			return false;
+	}
+
+	return true;
+}
+
 static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 {
 	s64 delta_ns;
@@ -148,6 +161,13 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 
 	delta_ns = time - sg_policy->last_freq_update_time;
 
+	if (!sm8150_interaction_active() && sugov_policy_is_idle(sg_policy)) {
+		s64 idle_delay = sugov_is_screen_off() ? 0 : NSEC_PER_MSEC;
+
+		if (delta_ns >= idle_delay)
+			return true;
+	}
+
 	if (sugov_is_screen_off())
 		return delta_ns >= SUGOV_SCREEN_OFF_DELAY_NS;
 
@@ -159,7 +179,10 @@ static bool sugov_rate_limited(struct sugov_policy *sg_policy, u64 time, bool up
 {
 	s64 delay;
 
-	if (sugov_is_screen_off())
+	if (!up && !sm8150_interaction_active() &&
+	    sugov_policy_is_idle(sg_policy))
+		delay = sugov_is_screen_off() ? 0 : NSEC_PER_MSEC;
+	else if (sugov_is_screen_off())
 		delay = SUGOV_SCREEN_OFF_DELAY_NS;
 	else
 		delay = up ? READ_ONCE(sg_policy->up_delay_ns) :
@@ -477,6 +500,13 @@ static bool sugov_hold_freq(struct sugov_cpu *sg_cpu)
 
 	if (oneplus_sm8150_machine())
 		return false;
+
+	if (!sm8150_interaction_active() &&
+	    !READ_ONCE(cpu_rq(sg_cpu->cpu)->nr_running)) {
+		sg_cpu->saved_idle_calls =
+			tick_nohz_get_idle_calls_cpu(sg_cpu->cpu);
+		return false;
+	}
 
 	/*
 	 * The heuristics in this function is for the fair class. For SCX, the
