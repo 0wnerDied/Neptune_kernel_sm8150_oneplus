@@ -112,8 +112,16 @@ static int bw_get_target(struct devfreq *df, unsigned long *freq)
 	} else if (ret) {
 		return ret;
 	} else {
+		u32 eff;
+
 		*freq = bw_predict(p, measured, df->scaling_max_freq);
-		low = measured < MIN_MBPS ? 0 : measured * p->down_thres / 100;
+		if (measured < MIN_MBPS && *freq <= df->scaling_min_freq) {
+			p->average = 0;
+			low = 0;
+		} else {
+			eff = max(measured, p->average);
+			low = max(1U, eff * p->down_thres / 100);
+		}
 		p->hw->arm(df->dev.parent, &p->cfg, p->high, low);
 	}
 	p->hw->average_mbps = p->use_ab ? roundup(p->average, p->bw_step) : 0;
