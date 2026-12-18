@@ -119,8 +119,10 @@ struct tfa9874 {
 	enum tfa9874_selection selection;
 	enum tfa9874_playback_state playback_state;
 	bool playback_enabled;
+	bool base_boost_requested;
 	bool boost_requested;
 	bool reset_held;
+	int configured_slot;
 	int probe_error;
 };
 
@@ -229,17 +231,20 @@ static int tfa9874_set_clocked(struct snd_soc_dai *dai, bool clocked)
 
 	if (!clocked) {
 		ret = tfa9874_powerdown(client);
-		if (!ret)
+		if (!ret) {
 			tfa->playback_state = TFA9874_CONFIGURED;
-		else if (tfa->reset) {
-			int reset = gpiod_set_value_cansleep(tfa->reset, 1);
+		} else {
+			tfa->configured_slot = -1;
+			if (tfa->reset) {
+				int reset = gpiod_set_value_cansleep(tfa->reset, 1);
 
-			if (reset) {
-				dev_err(dev, "Failed to hold amplifier reset: %pe\n",
-					ERR_PTR(reset));
-			} else {
-				tfa->reset_held = true;
-				tfa->playback_state = TFA9874_IDLE;
+				if (reset) {
+					dev_err(dev, "Failed to hold amplifier reset: %pe\n",
+						ERR_PTR(reset));
+				} else {
+					tfa->reset_held = true;
+					tfa->playback_state = TFA9874_IDLE;
+				}
 			}
 		}
 		return ret;
@@ -469,7 +474,8 @@ static int tfa9874_setup_revision(struct i2c_client *client,
 }
 
 static int tfa9874_configure_down(struct i2c_client *client, struct tfa9874 *tfa,
-				   const struct tfa9874_pm3_profile *profile)
+				   const struct tfa9874_pm3_profile *profile,
+				   unsigned int slot)
 {
 	const struct tfa9874_regval *settings;
 	struct device *dev = &client->dev;
@@ -490,6 +496,62 @@ static int tfa9874_configure_down(struct i2c_client *client, struct tfa9874 *tfa
 			return ret;
 		fsleep(1000);
 		tfa->reset_held = false;
+		tfa->configured_slot = -1;
+	} else if (tfa->configured_slot >= 0) {
+		int ctrl0, ctrl1;
+
+		ctrl0 = i2c_smbus_read_word_swapped(client, TFA9874_SYS_CTRL0_REG);
+		if (ctrl0 < 0) {
+			tfa->configured_slot = -1;
+			return ctrl0;
+		}
+		ctrl1 = i2c_smbus_read_word_swapped(client, TFA9874_SYS_CTRL1_REG);
+		if (ctrl1 < 0) {
+			tfa->configured_slot = -1;
+			return ctrl1;
+		}
+
+		if (!(ctrl0 & TFA9874_I2CR) && (ctrl1 & TFA9874_MANSCONF)) {
+			if ((ctrl0 & TFA9874_POWER_MASK) != TFA9874_PWDN) {
+				ret = tfa9874_powerdown(client);
+				if (ret) {
+					tfa->configured_slot = -1;
+					return ret;
+				}
+			}
+
+			ret = i2c_smbus_read_word_swapped(client, TFA9874_STATUS1_REG);
+			if (ret < 0) {
+				tfa->configured_slot = -1;
+				return ret;
+			}
+			if (ret & TFA9874_MTP_BUSY)
+				return -EBUSY;
+
+			if (tfa->configured_slot == (int)slot)
+				return 0;
+
+			bool boost = tfa->base_boost_requested;
+
+			ret = tfa9874_set_key2(client, true);
+			if (!ret)
+				ret = tfa9874_setup_registers(client, tfa->firmware,
+							      profile->items,
+							      profile->count - 1,
+							      &boost);
+			lock_ret = tfa9874_set_key2(client, false);
+			if (lock_ret)
+				dev_err(dev, "Failed to lock amplifier configuration: %d\n",
+					lock_ret);
+			if (!ret && !lock_ret) {
+				tfa->boost_requested = boost;
+				tfa->configured_slot = slot;
+				return 0;
+			}
+			tfa->configured_slot = -1;
+			return ret ?: lock_ret;
+		}
+		tfa->configured_slot = -1;
 	}
 
 	switch (tfa->revision) {
@@ -510,25 +572,37 @@ static int tfa9874_configure_down(struct i2c_client *client, struct tfa9874 *tfa
 	}
 
 	ret = tfa9874_powerdown(client);
-	if (ret)
+	if (ret) {
+		tfa->configured_slot = -1;
 		return ret;
+	}
 	ret = i2c_smbus_read_word_swapped(client, TFA9874_STATUS1_REG);
-	if (ret < 0)
+	if (ret < 0) {
+		tfa->configured_slot = -1;
 		return ret;
+	}
 	if (ret & TFA9874_MTP_BUSY)
 		return -EBUSY;
 
+	tfa->configured_slot = -1;
+	tfa->base_boost_requested = false;
 	tfa->boost_requested = false;
 	ret = tfa9874_setup_revision(client, settings, count);
 	if (!ret)
 		ret = tfa9874_setup_registers(client, tfa->firmware, tfa->part->items,
-					      tfa->part->count, &tfa->boost_requested);
-	if (!ret)
+					      tfa->part->count,
+					      &tfa->base_boost_requested);
+	if (!ret) {
+		tfa->boost_requested = tfa->base_boost_requested;
 		ret = tfa9874_setup_registers(client, tfa->firmware, profile->items,
-					      profile->count - 1, &tfa->boost_requested);
+					      profile->count - 1,
+					      &tfa->boost_requested);
+	}
 	lock_ret = tfa9874_set_key2(client, false);
 	if (lock_ret)
 		dev_err(dev, "Failed to lock amplifier configuration: %d\n", lock_ret);
+	if (!ret && !lock_ret)
+		tfa->configured_slot = slot;
 	return ret ?: lock_ret;
 }
 
@@ -543,7 +617,7 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 	struct snd_soc_dai *receiver, *speaker;
 	struct tfa9874 *primary;
 	const char *expected, *name;
-	unsigned int i, slot;
+	unsigned int i, profile_slot, slot;
 	bool receive, ultrasound;
 	u8 selected;
 	size_t length;
@@ -585,8 +659,9 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 	if (receive && dai != receiver)
 		return 0;
 
-	slot = receive ? 0 : 1;
-	expected = slot ? "speaker" : "receiver";
+	profile_slot = receive ? 0 : 1;
+	slot = profile_slot;
+	expected = profile_slot ? "speaker" : "receiver";
 	length = strlen(expected) + 1;
 	for (i = 0; i < tfa->part->count; i++) {
 		const struct tfa9874_pm3_ref *ref = &tfa->part->items[i];
@@ -607,7 +682,7 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 		if (!name || memcmp(name, expected, length))
 			return -EINVAL;
 
-		ret = tfa9874_configure_down(client, tfa, profile);
+		ret = tfa9874_configure_down(client, tfa, profile, profile_slot);
 		if (ret)
 			return ret;
 
@@ -1162,6 +1237,7 @@ static int tfa9874_probe(struct i2c_client *client)
 	tfa->revision = revision;
 	tfa->reset = IS_ERR(reset) ? NULL : reset;
 	tfa->playback_enabled = true;
+	tfa->configured_slot = -1;
 	mutex_init(&tfa->fw_lock);
 	ret = devm_add_action_or_reset(dev, tfa9874_release_firmware, tfa);
 	if (ret)
