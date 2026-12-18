@@ -822,8 +822,13 @@ static void _dpu_encoder_update_vsync_source(struct dpu_encoder_virt *dpu_enc,
 		return;
 	}
 
+	if (!dpu_enc->cur_master) {
+		DPU_ERROR("invalid encoder master\n");
+		return;
+	}
+
 	vsync_cfg.vsync_source = disp_info->vsync_source;
-	vsync_cfg.frame_rate = drm_mode_vrefresh(&dpu_enc->base.crtc->state->adjusted_mode);
+	vsync_cfg.frame_rate = drm_mode_vrefresh(&dpu_enc->cur_master->cached_mode);
 
 	if (hw_mdptop->ops.setup_vsync_source) {
 		for (i = 0; i < dpu_enc->num_phys_encs; i++)
