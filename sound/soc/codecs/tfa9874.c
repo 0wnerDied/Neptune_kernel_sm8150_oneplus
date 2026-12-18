@@ -287,7 +287,7 @@ static int tfa9874_set_clocked(struct snd_soc_dai *dai, bool clocked)
 
 	ret = read_poll_timeout(i2c_smbus_read_word_swapped, status,
 				status < 0 || (status & TFA9874_CLKS),
-				1000, 50000, false, client, TFA9874_STATUS1_REG);
+				500, 50000, true, client, TFA9874_STATUS1_REG);
 	return ret ?: min(status, 0);
 }
 
