@@ -19,6 +19,7 @@
 #include <linux/of_platform.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_opp.h>
 #include <linux/regmap.h>
 #include <linux/sizes.h>
@@ -1202,12 +1203,62 @@ static const struct of_device_id bwmon_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, bwmon_of_match);
 
+static int bwmon_pm_suspend(struct device *dev)
+{
+	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
+	int ret;
+
+	if (!bwmon->df || bwmon->power_gated)
+		return 0;
+
+	disable_irq(bwmon->irq);
+	ret = devfreq_suspend_device(bwmon->df);
+	if (ret) {
+		enable_irq(bwmon->irq);
+		return ret;
+	}
+
+	guard(mutex)(&bwmon->df->lock);
+	ret = icc_set_bw(bwmon->path, 0, 0);
+	if (!ret) {
+		bwmon->current_kbps = 0;
+		bwmon->average_kbps = 0;
+	} else {
+		dev_warn(dev, "failed to clear bandwidth on suspend: %d\n", ret);
+	}
+
+	return 0;
+}
+
+static int bwmon_pm_resume(struct device *dev)
+{
+	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
+	int ret;
+
+	if (!bwmon->df || bwmon->power_gated)
+		return 0;
+
+	scoped_guard(mutex, &bwmon->df->lock) {
+		bwmon_disable(bwmon);
+		bwmon_clear_irq(bwmon);
+		bwmon_clear_counters(bwmon, true);
+		bwmon_init_zones(bwmon);
+	}
+	ret = devfreq_resume_device(bwmon->df);
+	enable_irq(bwmon->irq);
+
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(bwmon_pm_ops, bwmon_pm_suspend, bwmon_pm_resume);
+
 static struct platform_driver bwmon_driver = {
 	.probe = bwmon_probe,
 	.remove = bwmon_remove,
 	.driver = {
 		.name = "qcom-bwmon",
 		.of_match_table = bwmon_of_match,
+		.pm = pm_sleep_ptr(&bwmon_pm_ops),
 	},
 };
 
