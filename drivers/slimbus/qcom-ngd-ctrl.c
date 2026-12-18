@@ -1350,7 +1350,7 @@ static void qcom_slim_ngd_master_worker(struct work_struct *work)
 	txn.msg->num_bytes = 4;
 	txn.rl = 8;
 
-	dev_info(ctrl->dev, "SLIM SAT: Rcvd master capability\n");
+	dev_dbg(ctrl->dev, "SLIM SAT: Rcvd master capability\n");
 
 capability_retry:
 	ret = qcom_slim_ngd_xfer_msg(&ctrl->ctrl, &txn);
