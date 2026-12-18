@@ -364,8 +364,11 @@ static bool _sptp_pc_show(struct adreno_device *adreno_dev)
 
 static int _lm_store(struct adreno_device *adreno_dev, bool val)
 {
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+
 	if (!ADRENO_FEATURE(adreno_dev, ADRENO_LM) ||
-		adreno_dev->lm_enabled == val)
+	    (adreno_is_a640(adreno_dev) && !device->speed_bin) ||
+	    adreno_dev->lm_enabled == val)
 		return 0;
 
 	return adreno_power_cycle_bool(adreno_dev, &adreno_dev->lm_enabled,

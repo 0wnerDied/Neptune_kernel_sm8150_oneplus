@@ -1157,8 +1157,10 @@ static void adreno_of_get_limits(struct adreno_device *adreno_dev,
 	struct kgsl_pwrctrl *pwrctrl = &device->pwrctrl;
 	unsigned int throttle_level;
 
-	if (!ADRENO_FEATURE(adreno_dev, ADRENO_LM) || of_property_read_u32(node,
-				"qcom,throttle-pwrlevel", &throttle_level))
+	if (!ADRENO_FEATURE(adreno_dev, ADRENO_LM) ||
+	    (adreno_is_a640(adreno_dev) && !device->speed_bin) ||
+	    of_property_read_u32(node, "qcom,throttle-pwrlevel",
+				 &throttle_level))
 		return;
 
 	throttle_level = min(throttle_level, pwrctrl->num_pwrlevels - 1);
