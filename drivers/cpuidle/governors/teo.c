@@ -315,6 +315,7 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	int intercept_max_idx = -1;
 	int constraint_idx = 0;
 	int idx0 = 0, idx = -1;
+	bool capped_state0;
 	s64 duration_ns;
 	int i;
 
@@ -442,6 +443,9 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	if (idx > constraint_idx)
 		idx = constraint_idx;
 
+	capped_state0 = !idx && !idx0 && !constraint_idx &&
+			drv->state_count > 1;
+
 	/*
 	 * If the tick has not been stopped and either the candidate state is
 	 * state 0 or its target residency is low enough, there is basically
@@ -468,7 +472,7 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	if (!tick_nohz_tick_stopped() && (!idx ||
 	     drv->states[idx].target_residency_ns < RESIDENCY_THRESHOLD_NS) &&
 	    (2 * cpu_data->short_idles >= cpu_data->total ||
-	     latency_req < LATENCY_THRESHOLD_NS))
+	     (!capped_state0 && latency_req < LATENCY_THRESHOLD_NS)))
 		goto out_tick;
 
 	duration_ns = tick_nohz_get_sleep_length(&delta_tick);
@@ -498,8 +502,12 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 		return idx;
 	}
 
-	if (!idx)
+	if (!idx) {
+		if (capped_state0 &&
+		    3 * cpu_data->tick_intercepts < 2 * cpu_data->total)
+			goto end;
 		goto out_tick;
+	}
 
 	/*
 	 * If the closest expected timer is before the target residency of the
