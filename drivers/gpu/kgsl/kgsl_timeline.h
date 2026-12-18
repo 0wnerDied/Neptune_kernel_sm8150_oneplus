@@ -152,4 +152,7 @@ static inline void kgsl_timeline_put(struct kgsl_timeline *timeline)
 struct dma_fence *kgsl_timelines_to_fence_array(struct kgsl_device *device,
 		u64 timelines, u32 count, u64 usize);
 
+int kgsl_timelines_init(void);
+void kgsl_timelines_exit(void);
+
 #endif

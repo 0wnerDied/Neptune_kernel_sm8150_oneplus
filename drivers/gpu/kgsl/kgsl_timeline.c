@@ -24,6 +24,8 @@ struct kgsl_timeline_fence {
 	struct list_head node;
 };
 
+static struct kmem_cache *timeline_fence_cache;
+
 /*
  * kgsl_timelines_collect_fences - Collect timeline fences from userspace
  * @device: A KGSL device handle
@@ -422,13 +424,13 @@ struct dma_fence *kgsl_timeline_fence_alloc(struct kgsl_timeline *timeline,
 {
 	struct kgsl_timeline_fence *fence;
 
-	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
+	fence = kmem_cache_zalloc(timeline_fence_cache, GFP_KERNEL);
 	if (!fence)
 		return ERR_PTR(-ENOMEM);
 
 	fence->timeline = kgsl_timeline_get(timeline);
 	if (!fence->timeline) {
-		kfree(fence);
+		kmem_cache_free(timeline_fence_cache, fence);
 		return ERR_PTR(-ENOENT);
 	}
 
@@ -727,4 +729,19 @@ long kgsl_ioctl_timeline_destroy(struct kgsl_device_private *dev_priv,
 	kgsl_timeline_put(timeline);
 
 	return 0;
+}
+
+int kgsl_timelines_init(void)
+{
+	timeline_fence_cache = KMEM_CACHE(kgsl_timeline_fence, 0);
+	if (!timeline_fence_cache)
+		return -ENOMEM;
+
+	return 0;
+}
+
+void kgsl_timelines_exit(void)
+{
+	kmem_cache_destroy(timeline_fence_cache);
+	timeline_fence_cache = NULL;
 }
