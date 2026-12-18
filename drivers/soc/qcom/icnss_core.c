@@ -1216,6 +1216,9 @@ static int icnss_modem_notifier_nb(struct notifier_block *nb,
 			pr_err("failed to send modem shutdown msg: %d\n", ret);
 	}
 
+	if (priv->fw_early_crash_irq)
+		synchronize_irq(priv->fw_early_crash_irq);
+
 	set_bit(ICNSS_FW_DOWN, &priv->state);
 	fw_down.crashed = !!notif->crashed;
 	if (test_bit(ICNSS_FW_READY, &priv->state) &&
