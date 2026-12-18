@@ -161,6 +161,7 @@ enum dpu_enc_rc_states {
  * @frame_done_timeout_ms:	frame done timeout in ms
  * @frame_done_timeout_cnt:	atomic counter tracking the number of frame
  * 				done timeouts
+ * @reset_snapshot_taken:	flag throttling hw_reset snapshots per episode
  * @frame_done_timer:		watchdog timer for frame done event
  * @disp_info:			local copy of msm_display_info struct
  * @idle_pc_supported:		indicate if idle power collaps is supported
@@ -204,6 +205,7 @@ struct dpu_encoder_virt {
 
 	atomic_t frame_done_timeout_ms;
 	atomic_t frame_done_timeout_cnt;
+	atomic_t reset_snapshot_taken;
 	struct timer_list frame_done_timer;
 
 	struct msm_display_info disp_info;
@@ -1482,6 +1484,7 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 	dpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);
 
 	atomic_set(&dpu_enc->frame_done_timeout_cnt, 0);
+	atomic_set(&dpu_enc->reset_snapshot_taken, 0);
 
 	mutex_lock(&dpu_enc->enc_lock);
 
@@ -1734,6 +1737,10 @@ void dpu_encoder_frame_done_callback(
 		if (!dpu_enc->frame_busy_mask[0]) {
 			atomic_set(&dpu_enc->frame_done_timeout_ms, 0);
 			timer_delete(&dpu_enc->frame_done_timer);
+			if ((event & DPU_ENCODER_FRAME_EVENT_DONE) &&
+			    !(event & (DPU_ENCODER_FRAME_EVENT_ERROR |
+				       DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)))
+				atomic_set(&dpu_enc->reset_snapshot_taken, 0);
 
 			dpu_encoder_resource_control(drm_enc,
 					DPU_ENC_RC_EVENT_FRAME_DONE);
@@ -1904,8 +1911,9 @@ static void dpu_encoder_helper_hw_reset(struct dpu_encoder_phys *phys_enc)
 
 	rc = ctl->ops.reset(ctl);
 	if (rc) {
-		DPU_ERROR_ENC(dpu_enc, "ctl %d reset failure\n",  ctl->idx);
-		msm_disp_snapshot_state(drm_enc->dev);
+		DPU_ERROR_ENC(dpu_enc, "ctl %d reset failure\n", ctl->idx);
+		if (!atomic_xchg(&dpu_enc->reset_snapshot_taken, 1))
+			msm_disp_snapshot_state(drm_enc->dev);
 	}
 
 	phys_enc->enable_state = DPU_ENC_ENABLED;
@@ -2999,6 +3007,7 @@ struct drm_encoder *dpu_encoder_init(struct drm_device *dev,
 
 	atomic_set(&dpu_enc->frame_done_timeout_ms, 0);
 	atomic_set(&dpu_enc->frame_done_timeout_cnt, 0);
+	atomic_set(&dpu_enc->reset_snapshot_taken, 0);
 	timer_setup(&dpu_enc->frame_done_timer,
 			dpu_encoder_frame_done_timeout, 0);
 
