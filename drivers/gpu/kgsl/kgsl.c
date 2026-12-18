@@ -287,6 +287,7 @@ static struct kgsl_mem_entry *kgsl_mem_entry_create(void)
 		kref_init(&entry->refcount);
 		/* put this ref in userspace memory alloc and map ioctls */
 		kref_get(&entry->refcount);
+		RB_CLEAR_NODE(&entry->node);
 		atomic_set(&entry->map_count, 0);
 		atomic_set(&entry->vbo_count, 0);
 	}
@@ -489,6 +490,35 @@ void kgsl_context_destroy_deferred(struct kref *kref)
 	queue_work(kgsl_driver.lockless_workqueue, &context->deferred_destroy_ws);
 }
 
+static void kgsl_mem_entry_rb_insert_locked(struct kgsl_process_private *private,
+					    struct kgsl_mem_entry *entry)
+{
+	struct rb_node **link = &private->mem_rb.rb_node;
+	struct rb_node *parent = NULL;
+	u64 gpuaddr = entry->memdesc.gpuaddr;
+
+	if (!entry->id || !gpuaddr || !RB_EMPTY_NODE(&entry->node))
+		return;
+
+	while (*link) {
+		struct kgsl_mem_entry *cur =
+			rb_entry(*link, struct kgsl_mem_entry, node);
+
+		parent = *link;
+		if (gpuaddr < cur->memdesc.gpuaddr) {
+			link = &parent->rb_left;
+		} else if (gpuaddr > cur->memdesc.gpuaddr) {
+			link = &parent->rb_right;
+		} else {
+			WARN_ON_ONCE(1);
+			return;
+		}
+	}
+
+	rb_link_node(&entry->node, parent, link);
+	rb_insert_color(&entry->node, &private->mem_rb);
+}
+
 /* Commit the entry to the process so it can be accessed by other operations */
 static void kgsl_mem_entry_commit_process(struct kgsl_mem_entry *entry)
 {
@@ -497,6 +527,7 @@ static void kgsl_mem_entry_commit_process(struct kgsl_mem_entry *entry)
 
 	spin_lock(&entry->priv->mem_lock);
 	idr_replace(&entry->priv->mem_idr, entry, entry->id);
+	kgsl_mem_entry_rb_insert_locked(entry->priv, entry);
 	spin_unlock(&entry->priv->mem_lock);
 }
 
@@ -594,6 +625,10 @@ static void kgsl_mem_entry_detach_process(struct kgsl_mem_entry *entry)
 	spin_lock(&entry->priv->mem_lock);
 	if (entry->id != 0)
 		idr_remove(&entry->priv->mem_idr, entry->id);
+	if (!RB_EMPTY_NODE(&entry->node)) {
+		rb_erase(&entry->node, &entry->priv->mem_rb);
+		RB_CLEAR_NODE(&entry->node);
+	}
 	entry->id = 0;
 
 	spin_unlock(&entry->priv->mem_lock);
@@ -1252,6 +1287,7 @@ static struct kgsl_process_private *kgsl_process_private_new(
 	mutex_init(&private->private_mutex);
 
 	idr_init(&private->mem_idr);
+	private->mem_rb = RB_ROOT;
 	idr_init(&private->syncsource_idr);
 
 	kgsl_reclaim_proc_private_init(private);
@@ -1589,8 +1625,8 @@ err:
 struct kgsl_mem_entry * __must_check
 kgsl_sharedmem_find(struct kgsl_process_private *private, uint64_t gpuaddr)
 {
-	int id;
-	struct kgsl_mem_entry *entry, *ret = NULL;
+	struct rb_node *node;
+	struct kgsl_mem_entry *ret = NULL;
 
 	if (!private)
 		return NULL;
@@ -1601,12 +1637,21 @@ kgsl_sharedmem_find(struct kgsl_process_private *private, uint64_t gpuaddr)
 		return NULL;
 
 	spin_lock(&private->mem_lock);
-	idr_for_each_entry(&private->mem_idr, entry, id) {
+	node = private->mem_rb.rb_node;
+	while (node) {
+		struct kgsl_mem_entry *entry =
+			rb_entry(node, struct kgsl_mem_entry, node);
+
 		if (GPUADDR_IN_MEMDESC(gpuaddr, &entry->memdesc)) {
 			if (!entry->pending_free)
 				ret = kgsl_mem_entry_get(entry);
 			break;
 		}
+
+		if (gpuaddr < entry->memdesc.gpuaddr)
+			node = node->rb_left;
+		else
+			node = node->rb_right;
 	}
 	spin_unlock(&private->mem_lock);
 
@@ -4827,6 +4872,10 @@ static unsigned long _gpu_set_svm_region(struct kgsl_process_private *private,
 		kgsl_mmu_put_gpuaddr(private->pagetable, &entry->memdesc);
 		return (unsigned long) ret;
 	}
+
+	spin_lock(&private->mem_lock);
+	kgsl_mem_entry_rb_insert_locked(private, entry);
+	spin_unlock(&private->mem_lock);
 
 	kgsl_memfree_purge(private->pagetable, entry->memdesc.gpuaddr,
 		entry->memdesc.size);
