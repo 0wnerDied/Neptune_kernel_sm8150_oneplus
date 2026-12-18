@@ -557,12 +557,26 @@ static const struct regmap_range_cfg wcd934x_ifc_ranges[] = {
 	},
 };
 
+static bool wcd934x_ifc_is_volatile_reg(struct device *dev, unsigned int reg)
+{
+	switch (reg) {
+	case WCD934X_SLIM_PGD_PORT_INT_STATUS_RX_0 ... WCD934X_SLIM_PGD_PORT_INT_CLR_TX_1:
+	case WCD934X_SLIM_PGD_PORT_INT_RX_SOURCE0 ... (WCD934X_SLIM_PGD_PORT_INT_TX_SOURCE0 + 15):
+	case WCD934X_SLIM_PGD_PORT_INT_STATUS(0) ... WCD934X_SLIM_PGD_PORT_INT_STATUS(31):
+		return true;
+	default:
+		return false;
+	}
+}
+
 static const struct regmap_config wcd934x_ifc_regmap_config = {
 	.reg_bits = 16,
 	.val_bits = 8,
+	.cache_type = REGCACHE_MAPLE,
 	.max_register = 0xffff,
 	.ranges = wcd934x_ifc_ranges,
 	.num_ranges = ARRAY_SIZE(wcd934x_ifc_ranges),
+	.volatile_reg = wcd934x_ifc_is_volatile_reg,
 };
 
 enum wcd934x_headset_impedance {
@@ -7084,6 +7098,10 @@ static int wcd934x_ssr_notify(struct notifier_block *nb, unsigned long action,
 
 	switch (action) {
 	case WCD934X_SSR_DOWN:
+		if (wcd->if_regmap) {
+			regcache_cache_only(wcd->if_regmap, true);
+			regcache_mark_dirty(wcd->if_regmap);
+		}
 		scoped_guard(mutex, &wcd->sysclk_mutex)
 			wcd->sido_input_src = SIDO_SOURCE_INTERNAL;
 		if (wcd->ssr_mclk_held) {
@@ -7093,8 +7111,17 @@ static int wcd934x_ssr_notify(struct notifier_block *nb, unsigned long action,
 		break;
 	case WCD934X_SSR_PRE_SYNC:
 		ret = slim_get_logical_addr(wcd->sidev);
-		if (ret)
+		if (ret) {
 			dev_warn(wcd->dev, "Failed to re-acquire interface laddr: %d\n", ret);
+		} else if (wcd->if_regmap) {
+			regcache_cache_only(wcd->if_regmap, false);
+			ret = regmap_write(wcd->if_regmap, WCD934X_SEL_REGISTER, 0);
+			if (!ret)
+				ret = regcache_sync(wcd->if_regmap);
+			if (ret)
+				dev_warn(wcd->dev,
+					 "Failed to sync WCD934X interface regcache: %d\n", ret);
+		}
 		if (wcd->rate == WCD934X_MCLK_CLK_12P288MHZ)
 			val = WCD934X_CODEC_RPM_CLK_MCLK_CFG_12P288MHZ;
 		/*
