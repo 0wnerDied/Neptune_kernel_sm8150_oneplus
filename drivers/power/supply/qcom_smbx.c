@@ -420,6 +420,7 @@
 #define SMB5_USB_DEFAULT_VOLTAGE_UV			(SMB5_PD_MAX_MV * 1000)
 #define SMB5_PD_RESTORE_DELAY_MS				100
 #define SMB5_CHARGE_GUARD_INTERVAL_MS			6000
+#define SMB5_CHARGE_GUARD_IDLE_OFF_MS			15000
 #define SMB5_PD_RESTORE_RETRIES				4
 #define SMB5_USB_CONN_TEMP_MIN_C			35
 #define SMB5_USB_INTERVAL_MIN_C				8
@@ -637,6 +638,7 @@ enum smb5_charge_guard_state {
  * @usb_temp_mc:	Hottest available connector reading in millicelsius
  * @charge_guard_work:	Validate battery and input during ordinary charging
  * @charge_guard_state: Charger enable ownership serialized by the Dash ICL lock
+ * @charge_guard_interval_ms: Active charge guard polling interval in milliseconds
  * @usb_conn_chan:	Calibrated USB connector temperature
  * @skin_chan:		PM8150 thermistor at the enclosure
  * @die_chan:		PM8150B die temperature
@@ -703,6 +705,7 @@ struct smb_chip {
 	ktime_t usb_measured;
 	struct delayed_work charge_guard_work;
 	enum smb5_charge_guard_state charge_guard_state;
+	unsigned int charge_guard_interval_ms;
 	struct iio_channel *usb_conn_chan;
 	struct iio_channel *skin_chan;
 	struct iio_channel *die_chan;
@@ -2360,6 +2363,8 @@ static bool smb5_pps_ready(struct smb_chip *chip)
 {
 	const struct smb5_pd_icl *pd = &chip->pd_icl;
 	const struct smb5_therm_state *st = &chip->therm;
+	unsigned int guard_ms = READ_ONCE(chip->charge_guard_interval_ms) ?:
+				SMB5_CHARGE_GUARD_INTERVAL_MS;
 	ktime_t now = ktime_get_boottime();
 
 	lockdep_assert_held(&chip->dash_icl.lock);
@@ -2369,7 +2374,7 @@ static bool smb5_pps_ready(struct smb_chip *chip)
 	       smb5_charge_allowed_locked(chip) && st->band == SMB5_THERM_NORMAL &&
 	       st->temp_decic < 400 && st->stage < 2 && st->vbat_uv >= 3450000 &&
 	       st->vbus_uv >= SMB5_USBIN_RECOVER_MIN_UV &&
-	       ktime_ms_delta(now, st->measured) < 2 * SMB5_CHARGE_GUARD_INTERVAL_MS &&
+	       ktime_ms_delta(now, st->measured) < 2 * guard_ms &&
 	       ktime_ms_delta(now, chip->usb_measured) < 3000 &&
 	       smb5_limit_input_ua(chip, SMB5_RP3P0_ICL_UA) >= 2100000 &&
 	       smb5_effective_fcc_ua_locked(chip, chip->max_fcc_ua) >= 2100000;
@@ -3730,6 +3735,7 @@ static void smb5_charge_guard_work(struct work_struct *work)
 					     charge_guard_work);
 	enum smb5_charge_guard_state old_state;
 	struct bq27541_charge_sample sample;
+	unsigned int interval_ms = SMB5_CHARGE_GUARD_INTERVAL_MS;
 	int present, ret;
 	bool allow, sampled = false;
 
@@ -3805,14 +3811,24 @@ static void smb5_charge_guard_work(struct work_struct *work)
 			dev_warn_ratelimited(chip->dev, "VPH tracking failed: %d\n", ret);
 	}
 
+	if (allow && !ret && sampled &&
+	    samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON &&
+	    !chip->pd_icl.pps_active && !oneplus_dash_is_active() &&
+	    chip->charge_guard_state == SMB5_CHARGE_GUARD_IDLE &&
+	    chip->therm.band == SMB5_THERM_NORMAL &&
+	    sample.temperature_decic >= 180 && sample.temperature_decic <= 370)
+		interval_ms = SMB5_CHARGE_GUARD_IDLE_OFF_MS;
+
 recheck:
+	if (chip->pd_icl.pps_active)
+		interval_ms = 2000;
+	WRITE_ONCE(chip->charge_guard_interval_ms, interval_ms);
 	if (chip->pd_icl.state == SMB5_PD_ICL_ACTIVE &&
 	    (chip->pd_icl.pps_active || smb5_pps_ready(chip)))
 		queue_delayed_work(system_freezable_power_efficient_wq, &chip->pd_icl.pps_work,
 				   msecs_to_jiffies(1000));
 	queue_delayed_work(system_freezable_power_efficient_wq, &chip->charge_guard_work,
-			   msecs_to_jiffies(chip->pd_icl.pps_active ? 2000 :
-					    SMB5_CHARGE_GUARD_INTERVAL_MS));
+			   msecs_to_jiffies(interval_ms));
 }
 
 static void smb5_put_guard_info(void *data)
