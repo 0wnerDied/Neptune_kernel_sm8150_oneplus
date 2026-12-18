@@ -18,6 +18,8 @@
 
 #define MEMLAT_MIN_MISSES		32ULL
 #define MEMLAT_MIN_MISSES_PER_MS	4ULL
+#define MEMLAT_IDLE_MIN_MISSES_PER_MS	24ULL
+#define MEMLAT_IDLE_RATIO_CEIL_MAX	800U
 #define MEMLAT_POLL_INTERACTIVE_MS	16U
 #define MEMLAT_POLL_NORMAL_MS		32U
 #define MEMLAT_POLL_DOZE_MS		60U
@@ -93,6 +95,13 @@ static int memlat_get_freq(struct devfreq *df, unsigned long *freq)
 	int cpu;
 
 	if (!df->stop_polling && !panel_off) {
+		bool interactive = guacamole_interaction_active();
+		u64 min_misses_per_ms = interactive ? MEMLAT_MIN_MISSES_PER_MS :
+						      MEMLAT_IDLE_MIN_MISSES_PER_MS;
+		unsigned int ratio_ceil = interactive ? mon->ratio_ceil :
+					  min(mon->ratio_ceil,
+					      MEMLAT_IDLE_RATIO_CEIL_MAX);
+
 		guard(cpus_read_lock)();
 		for_each_cpu_and(cpu, &mon->cpus, cpu_online_mask) {
 			struct memlat_sample s = {};
@@ -103,8 +112,8 @@ static int memlat_get_freq(struct devfreq *df, unsigned long *freq)
 			if (!mon->compute &&
 			    (s.misses < MEMLAT_MIN_MISSES ||
 			     s.misses * USEC_PER_MSEC <
-			     (u64)s.usec * MEMLAT_MIN_MISSES_PER_MS ||
-			     div64_u64(s.instructions, s.misses) > mon->ratio_ceil))
+			     (u64)s.usec * min_misses_per_ms ||
+			     div64_u64(s.instructions, s.misses) > ratio_ceil))
 				continue;
 			mhz = max(mhz, div64_u64(s.cycles, s.usec));
 		}
