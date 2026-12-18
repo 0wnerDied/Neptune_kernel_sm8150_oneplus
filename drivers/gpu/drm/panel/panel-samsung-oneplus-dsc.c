@@ -3321,10 +3321,24 @@ static int samsung_oneplus_esd_poll(struct samsung_oneplus_dsc *ctx,
 	ret = drm_atomic_commit(state);
 	if (!ret) {
 		guard(mutex)(&ctx->io_lock);
-		if (ctx->prepared)
+		if (ctx->prepared) {
+			u8 mode = 0;
+			ssize_t dcs_ret;
+
+			dcs_ret = mipi_dsi_dcs_read(ctx->dsi,
+						    MIPI_DCS_GET_POWER_MODE,
+						    &mode, sizeof(mode));
 			ctx->esd_state = SAMSUNG_ONEPLUS_ESD_ATTEMPTED;
-		else
+			if (dcs_ret != 1 ||
+			    mode != SAMSUNG_ONEPLUS_ESD_POWER_MODE) {
+				dev_warn_ratelimited(&ctx->dsi->dev,
+						     "ESD recovery failed: power mode 0x%02x (%zd)\n",
+						     mode, dcs_ret);
+				samsung_oneplus_esd_report(ctx, connector);
+			}
+		} else {
 			samsung_oneplus_esd_report(ctx, connector);
+		}
 	}
 
 put_commit:
@@ -4073,7 +4087,8 @@ static int samsung_oneplus_dsc_prepare(struct drm_panel *panel)
 			samsung_oneplus_esd_report(ctx, ctx->connector);
 			return ret;
 		}
-		if (ctx->esd_state == SAMSUNG_ONEPLUS_ESD_REPORTED)
+		if (ctx->esd_state == SAMSUNG_ONEPLUS_ESD_ATTEMPTED ||
+		    ctx->esd_state == SAMSUNG_ONEPLUS_ESD_REPORTED)
 			ctx->esd_state = SAMSUNG_ONEPLUS_ESD_CHECK;
 		pwr = samsung_oneplus_aod_power_state(ctx, READ_ONCE(ctx->aod_requested_mode));
 	}
