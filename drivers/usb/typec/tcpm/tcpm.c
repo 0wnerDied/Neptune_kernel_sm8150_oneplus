@@ -7182,6 +7182,18 @@ static void _tcpm_cc_change(struct tcpm_port *port, enum typec_cc_status cc1,
 		/* Do nothing, CC change expected */
 		break;
 
+	case HARD_RESET_SEND:
+	case HARD_RESET_START:
+	case SNK_HARD_RESET_SINK_OFF:
+	case SNK_HARD_RESET_WAIT_VBUS:
+		/*
+		 * VBUS drops to vSafe0V during Sink Hard Reset and partner PD
+		 * controllers or TCPCs may transiently glitch CC while cycling
+		 * VBUS. Rely on the bounded SNK_HARD_RESET_WAIT_VBUS timer
+		 * (tSrcRecoverMax + tSrcTurnOn) to transition to SNK_UNATTACHED
+		 * on genuine physical unplug.
+		 */
+		break;
 	case PORT_RESET:
 	case PORT_RESET_WAIT_OFF:
 		/*
