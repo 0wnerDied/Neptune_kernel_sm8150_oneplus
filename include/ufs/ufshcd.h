@@ -1246,6 +1246,10 @@ struct ufs_hba {
 	struct devfreq *devfreq;
 	struct ufs_clk_scaling clk_scaling;
 	bool is_sys_suspended;
+	bool wl_spm_suspended;
+	bool sys_spm_suspended;
+	bool in_suspend_transition;
+	struct completion sys_resume_comp;
 
 	enum bkops_status urgent_bkops_lvl;
 	bool is_urgent_bkops_lvl_checked;

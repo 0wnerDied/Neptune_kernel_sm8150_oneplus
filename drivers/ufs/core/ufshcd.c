@@ -10975,10 +10975,20 @@ static int ufshcd_wl_runtime_resume(struct device *dev)
 
 	hba = shost_priv(sdev->host);
 
+	if (READ_ONCE(hba->is_sys_suspended) &&
+	    !READ_ONCE(hba->in_suspend_transition)) {
+		wait_for_completion(&hba->sys_resume_comp);
+		if (READ_ONCE(hba->sys_spm_suspended)) {
+			ret = -EIO;
+			goto out;
+		}
+	}
+
 	ret = __ufshcd_wl_resume(hba, UFS_RUNTIME_PM);
 	if (ret)
 		dev_err(&sdev->sdev_gendev, "%s failed: %d\n", __func__, ret);
 
+out:
 	trace_ufshcd_wl_runtime_resume(hba, ret,
 		ktime_to_us(ktime_sub(ktime_get(), start)),
 		hba->curr_dev_pwr_mode, hba->uic_link_state);
@@ -10996,25 +11006,48 @@ static int ufshcd_wl_suspend(struct device *dev)
 	ktime_t start = ktime_get();
 
 	hba = shost_priv(sdev->host);
+	pm_runtime_barrier(dev);
 	down(&hba->host_sem);
 
-	if (pm_runtime_suspended(dev))
+	reinit_completion(&hba->sys_resume_comp);
+	WRITE_ONCE(hba->in_suspend_transition, true);
+
+	if (pm_runtime_suspended(dev)) {
+		hba->wl_spm_suspended = false;
+		WRITE_ONCE(hba->is_sys_suspended, true);
 		goto out;
+	}
 
 	ret = __ufshcd_wl_suspend(hba, UFS_SYSTEM_PM);
 	if (ret) {
-		dev_err(&sdev->sdev_gendev, "%s failed: %d\n", __func__,  ret);
+		dev_err(&sdev->sdev_gendev, "%s failed: %d\n", __func__, ret);
+		WRITE_ONCE(hba->in_suspend_transition, false);
+		complete_all(&hba->sys_resume_comp);
 		up(&hba->host_sem);
+		goto out;
 	}
 
+	hba->wl_spm_suspended = true;
+	WRITE_ONCE(hba->is_sys_suspended, true);
+
 out:
-	if (!ret)
-		hba->is_sys_suspended = true;
 	trace_ufshcd_wl_suspend(hba, ret,
 		ktime_to_us(ktime_sub(ktime_get(), start)),
 		hba->curr_dev_pwr_mode, hba->uic_link_state);
 
 	return ret;
+}
+
+static int ufshcd_wl_suspend_late(struct device *dev)
+{
+	struct ufs_hba *hba = shost_priv(to_scsi_device(dev)->host);
+
+	WRITE_ONCE(hba->in_suspend_transition, false);
+	if (READ_ONCE(hba->is_sys_suspended) && !hba->wl_spm_suspended &&
+	    !pm_runtime_status_suspended(dev))
+		return -EBUSY;
+
+	return 0;
 }
 
 static int ufshcd_wl_resume(struct device *dev)
@@ -11026,9 +11059,10 @@ static int ufshcd_wl_resume(struct device *dev)
 
 	hba = shost_priv(sdev->host);
 
-	if (pm_runtime_suspended(dev))
+	if (!hba->wl_spm_suspended)
 		goto out;
 
+	hba->wl_spm_suspended = false;
 	ret = __ufshcd_wl_resume(hba, UFS_SYSTEM_PM);
 	if (ret)
 		dev_err(&sdev->sdev_gendev, "%s failed: %d\n", __func__, ret);
@@ -11036,9 +11070,11 @@ out:
 	trace_ufshcd_wl_resume(hba, ret,
 		ktime_to_us(ktime_sub(ktime_get(), start)),
 		hba->curr_dev_pwr_mode, hba->uic_link_state);
+	WRITE_ONCE(hba->in_suspend_transition, false);
 	if (!ret)
-		hba->is_sys_suspended = false;
+		WRITE_ONCE(hba->is_sys_suspended, false);
 	up(&hba->host_sem);
+	complete_all(&hba->sys_resume_comp);
 	return ret;
 }
 #endif
@@ -11141,10 +11177,14 @@ int ufshcd_system_suspend(struct device *dev)
 	int ret = 0;
 	ktime_t start = ktime_get();
 
-	if (pm_runtime_suspended(hba->dev))
+	if (pm_runtime_suspended(hba->dev)) {
+		WRITE_ONCE(hba->sys_spm_suspended, false);
 		goto out;
+	}
 
 	ret = ufshcd_suspend(hba);
+	if (!ret)
+		WRITE_ONCE(hba->sys_spm_suspended, true);
 out:
 	trace_ufshcd_system_suspend(hba, ret,
 		ktime_to_us(ktime_sub(ktime_get(), start)),
@@ -11168,10 +11208,12 @@ int ufshcd_system_resume(struct device *dev)
 	ktime_t start = ktime_get();
 	int ret = 0;
 
-	if (pm_runtime_suspended(hba->dev))
+	if (!READ_ONCE(hba->sys_spm_suspended))
 		goto out;
 
 	ret = ufshcd_resume(hba);
+	if (!ret)
+		WRITE_ONCE(hba->sys_spm_suspended, false);
 
 out:
 	trace_ufshcd_system_resume(hba, ret,
@@ -11650,6 +11692,8 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	mutex_init(&hba->wb_mutex);
 
 	mutex_init(&hba->ahit_mutex);
+	init_completion(&hba->sys_resume_comp);
+	complete_all(&hba->sys_resume_comp);
 
 	init_rwsem(&hba->clk_scaling_lock);
 
@@ -11847,6 +11891,7 @@ int __ufshcd_suspend_prepare(struct device *dev, bool rpm_ok_for_spm)
 	if (hba->ufs_device_wlun) {
 		/* Prevent runtime suspend */
 		ufshcd_rpm_get_noresume(hba);
+		pm_runtime_barrier(&hba->ufs_device_wlun->sdev_gendev);
 		/*
 		 * Check if already runtime suspended in same state as system
 		 * suspend would be.
@@ -11906,8 +11951,10 @@ static void ufshcd_wl_remove(struct scsi_device *sdev)
 static const struct dev_pm_ops ufshcd_wl_pm_ops = {
 #ifdef CONFIG_PM_SLEEP
 	.suspend = ufshcd_wl_suspend,
+	.suspend_late = ufshcd_wl_suspend_late,
 	.resume = ufshcd_wl_resume,
 	.freeze = ufshcd_wl_suspend,
+	.freeze_late = ufshcd_wl_suspend_late,
 	.thaw = ufshcd_wl_resume,
 	.poweroff = ufshcd_wl_poweroff,
 	.restore = ufshcd_wl_resume,
