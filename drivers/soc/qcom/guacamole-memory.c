@@ -10,15 +10,18 @@
 
 #include <linux/atomic.h>
 #include <linux/cred.h>
+#include <linux/fs.h>
 #include <linux/jiffies.h>
 #include <linux/kernel_read_file.h>
 #include <linux/mm.h>
+#include <linux/mount.h>
 #include <linux/mutex.h>
 #include <linux/namei.h>
 #include <linux/oneplus/boot_mode.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/path.h>
 #include <linux/printk.h>
+#include <linux/sched/task.h>
 #include <linux/security.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -26,10 +29,23 @@
 #include <linux/umh.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
+#include <linux/xattr.h>
+#include <uapi/linux/mount.h>
 
 #define ICE_BUILD_PROP_PATH		"/system/build.prop"
 #define ICE_PERF_XML_PATH		"/vendor/etc/perf/perfconfigstore.xml"
+#define ICE_SYSTEM_DLKM_DIR		"/system_dlkm"
+#define ICE_SYSTEM_DLKM_PROP_PATH	"/system_dlkm/etc/build.prop"
+#define ICE_STAGE_DIR			"/dev/.neptune_mem"
+#define ICE_STAGE_DLKM_DIR		"/dev/.neptune_mem/dlkm"
+#define ICE_STAGE_DLKM_ETC_DIR		"/dev/.neptune_mem/dlkm/etc"
+#define ICE_STAGE_DLKM_PROP_PATH	"/dev/.neptune_mem/dlkm/etc/build.prop"
+#define ICE_STAGE_PERF_XML_PATH		"/dev/.neptune_mem/perfconfigstore.xml"
 #define ICE_HELPER_CTX			"u:r:neptune_mem_helper:s0"
+#define ICE_SYSTEM_DLKM_CTX		"u:object_r:system_dlkm_file:s0"
+#define ICE_VENDOR_CONFIGS_CTX		"u:object_r:vendor_configs_file:s0"
+#define ICE_STAGE_RO_BIND_FLAGS		(MS_BIND | MS_REMOUNT | MS_RDONLY | \
+					 MS_NOSUID | MS_NODEV | MS_NOEXEC)
 #define ICE_STAGE2_POLL_MS		1000
 #define ICE_STAGE2_MAX_TRIES		120
 
@@ -46,39 +62,12 @@ static const struct ice_memory_profile ice_profiles[] = {
 	{ 192, 250, 400, 500 },
 };
 
-static const char ice_stage1_script_fmt[] =
-	"d=/mnt/.neptune_mem\n"
-	"if ! mkdir -p \"$d\" 2>/dev/null; then\n"
-	"  d=/dev/.neptune_mem\n"
-	"  mkdir -p \"$d\" || exit 1\n"
-	"fi\n"
-	"mount -t tmpfs -o size=256k,mode=0755 tmpfs \"$d\" || { rmdir \"$d\" 2>/dev/null; exit 1; }\n"
-	"rc=0\n"
-	"if [ -d /system_dlkm ] && [ ! -e /system_dlkm/etc/build.prop ]; then\n"
-	"  mkdir -p \"$d/dlkm/etc\" &&\n"
-	"  printf 'ro.vendor.qti.sys.fw.bg_apps_limit=%u\\n' > \"$d/dlkm/etc/build.prop\" &&\n"
-	"  chmod 0755 \"$d/dlkm\" \"$d/dlkm/etc\" &&\n"
-	"  chmod 0644 \"$d/dlkm/etc/build.prop\" &&\n"
-	"  chcon -R u:object_r:system_dlkm_file:s0 \"$d/dlkm\" &&\n"
-	"  mount -o bind \"$d/dlkm\" /system_dlkm &&\n"
-	"  mount -o remount,bind,ro,nosuid,nodev,noexec /system_dlkm || rc=$?\n"
-	"fi\n"
-	"if [ -f " ICE_PERF_XML_PATH " ]; then\n"
-	"  printf '%%s' \"$NEPTUNE_PERF_XML\" > \"$d/perfconfigstore.xml\" &&\n"
-	"  chmod 0644 \"$d/perfconfigstore.xml\" &&\n"
-	"  chcon u:object_r:vendor_configs_file:s0 \"$d/perfconfigstore.xml\" &&\n"
-	"  mount -o bind \"$d/perfconfigstore.xml\" " ICE_PERF_XML_PATH " &&\n"
-	"  mount -o remount,bind,ro,nosuid,nodev,noexec " ICE_PERF_XML_PATH " || rc=$?\n"
-	"fi\n"
-	"umount -l \"$d\" || rc=$?\n"
-	"rmdir \"$d\" 2>/dev/null || true\n"
-	"exit \"$rc\"\n";
-
 static const char ice_stage2_script_fmt[] =
 	"[ \"$(/system/bin/getprop sys.boot_completed)\" = 1 ] || exit 11\n"
 	"/system/bin/setprop persist.sys.fflag.override.settings_enable_monitor_phantom_procs false &&\n"
 	"/system/bin/cmd device_config set_sync_disabled_for_tests persistent &&\n"
 	"/system/bin/cmd device_config put activity_manager kill_bg_restricted_cached_idle false &&\n"
+	"(/system/bin/cmd device_config delete activity_manager max_cached_processes || true) &&\n"
 	"/system/bin/cmd device_config put activity_manager max_cached_processes %u &&\n"
 	"/system/bin/cmd device_config put activity_manager max_phantom_processes %u &&\n"
 	"/system/bin/cmd device_config put activity_manager use_compaction false &&\n"
@@ -105,7 +94,7 @@ static const char ice_stage2_script_fmt[] =
 	"/system/bin/setprop lmkd.reinit 1\n";
 
 static const struct ice_memory_profile *ice_profile;
-static char *ice_perf_xml_env;
+static char *ice_perf_xml;
 static unsigned int ice_stage2_tries;
 static DEFINE_MUTEX(ice_probe_lock);
 static bool ice_probed;
@@ -198,8 +187,8 @@ static char *ice_xml_set_prop(char *xml, const char *name, const char *val)
 			 (int)prefix_len, xml, name, val, insert_at);
 }
 
-static char *ice_build_perf_xml_env(const char *raw, size_t len,
-				    const struct ice_memory_profile *prof)
+static char *ice_build_perf_xml(const char *raw, size_t len,
+				const struct ice_memory_profile *prof)
 {
 	char cached_str[16], scrit_str[16];
 	const struct {
@@ -211,7 +200,7 @@ static char *ice_build_perf_xml_env(const char *raw, size_t len,
 		{ "ro.lmk.thrashing_threshold", "100" },
 		{ "ro.lmk.nstrat_low_swap", "5" },
 	};
-	char *cur, *next, *env;
+	char *cur, *next;
 	int i;
 
 	if (!len || memchr(raw, '\0', len))
@@ -232,9 +221,300 @@ static char *ice_build_perf_xml_env(const char *raw, size_t len,
 		cur = next;
 	}
 
-	env = kasprintf(GFP_KERNEL, "NEPTUNE_PERF_XML=%s", cur);
-	kfree(cur);
-	return env;
+	return cur;
+}
+
+static int ice_prepare_helper_cred(struct cred **cred_out)
+{
+	struct cred *cred;
+	u32 sid;
+	int ret;
+
+	ret = security_secctx_to_secid(ICE_HELPER_CTX, strlen(ICE_HELPER_CTX),
+				       &sid);
+	if (ret)
+		return ret;
+
+	cred = prepare_kernel_cred(&init_task);
+	if (!cred)
+		return -ENOMEM;
+
+	selinux_guacamole_set_cred_sid(cred, sid);
+	*cred_out = cred;
+	return 0;
+}
+
+static int ice_mount(const char *dev, const char *dir, const char *type,
+		     unsigned long flags, void *data)
+{
+	struct path path;
+	int ret;
+
+	ret = kern_path(dir, LOOKUP_FOLLOW, &path);
+	if (ret)
+		return ret;
+
+	ret = path_mount(dev, &path, type, flags, data);
+	path_put(&path);
+	return ret;
+}
+
+static int ice_umount(const char *dir, int flags)
+{
+	struct path path;
+	int ret;
+
+	ret = kern_path(dir, LOOKUP_MOUNTPOINT | LOOKUP_FOLLOW, &path);
+	if (ret)
+		return ret;
+
+	/* path_umount() consumes path on both success and failure. */
+	return path_umount(&path, flags);
+}
+
+static int ice_set_mode_and_ctx(const struct path *path, umode_t mode,
+				const char *ctx)
+{
+	struct inode *inode = d_inode(path->dentry);
+	struct iattr attr = {
+		.ia_valid = ATTR_MODE | ATTR_CTIME,
+		.ia_mode = (mode & S_IALLUGO) | (inode->i_mode & ~S_IALLUGO),
+	};
+	u32 sid;
+	int ret;
+
+	ret = security_secctx_to_secid(ctx, strlen(ctx), &sid);
+	if (ret)
+		return ret;
+
+	ret = mnt_want_write(path->mnt);
+	if (ret)
+		return ret;
+
+	inode_lock(inode);
+	ret = notify_change(mnt_idmap(path->mnt), path->dentry, &attr, NULL);
+	if (!ret)
+		ret = __vfs_setxattr_noperm(mnt_idmap(path->mnt), path->dentry,
+					    XATTR_NAME_SELINUX, ctx,
+					    strlen(ctx) + 1, 0);
+	inode_unlock(inode);
+	mnt_drop_write(path->mnt);
+	return ret;
+}
+
+static int ice_mkdir(const char *dir, umode_t mode, const char *ctx)
+{
+	struct path parent, path;
+	struct dentry *dentry;
+	int ret = 0;
+
+	dentry = start_creating_path(AT_FDCWD, dir, &parent, LOOKUP_DIRECTORY);
+	if (IS_ERR(dentry))
+		return PTR_ERR(dentry);
+
+	dentry = vfs_mkdir(mnt_idmap(parent.mnt), d_inode(parent.dentry),
+			   dentry, mode, NULL);
+	if (IS_ERR(dentry))
+		ret = PTR_ERR(dentry);
+	end_creating_path(&parent, dentry);
+	if (ret)
+		return ret;
+
+	if (!ctx)
+		return 0;
+
+	ret = kern_path(dir, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &path);
+	if (ret)
+		return ret;
+
+	ret = ice_set_mode_and_ctx(&path, mode, ctx);
+	path_put(&path);
+	return ret;
+}
+
+static int ice_rmdir(const char *dir)
+{
+	struct path path;
+	struct dentry *dentry;
+	int ret;
+
+	dentry = start_removing_path(dir, &path);
+	if (IS_ERR(dentry))
+		return PTR_ERR(dentry);
+
+	ret = vfs_rmdir(mnt_idmap(path.mnt), d_inode(path.dentry), dentry,
+			NULL);
+	end_removing_path(&path, dentry);
+	return ret;
+}
+
+static int ice_write_file(const char *path, const void *buf, size_t len,
+			  umode_t mode, const char *ctx)
+{
+	struct file *file;
+	loff_t pos = 0;
+	int ret;
+
+	file = filp_open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+
+	while (pos < len) {
+		ssize_t written;
+
+		written = kernel_write(file, buf + pos, len - pos, &pos);
+		if (written <= 0) {
+			ret = written < 0 ? written : -EIO;
+			goto out_close;
+		}
+	}
+
+	ret = ice_set_mode_and_ctx(&file->f_path, mode, ctx);
+out_close:
+	filp_close(file, NULL);
+	return ret;
+}
+
+static int ice_bind_mount_ro(const char *src, const char *dst)
+{
+	int ret;
+
+	ret = ice_mount(src, dst, NULL, MS_BIND, NULL);
+	if (ret)
+		return ret;
+
+	ret = ice_mount("none", dst, NULL, ICE_STAGE_RO_BIND_FLAGS, NULL);
+	if (ret)
+		ice_umount(dst, MNT_DETACH);
+
+	return ret;
+}
+
+static int ice_stage_dlkm(unsigned int cached)
+{
+	struct path path;
+	char prop[64];
+	int len, ret;
+
+	if (kern_path(ICE_SYSTEM_DLKM_DIR, LOOKUP_FOLLOW | LOOKUP_DIRECTORY,
+		      &path))
+		return 0;
+	path_put(&path);
+
+	if (!kern_path(ICE_SYSTEM_DLKM_PROP_PATH, LOOKUP_FOLLOW, &path)) {
+		path_put(&path);
+		return 0;
+	}
+
+	len = snprintf(prop, sizeof(prop),
+		       "ro.vendor.qti.sys.fw.bg_apps_limit=%u\n", cached);
+	if (len <= 0 || len >= sizeof(prop))
+		return -EINVAL;
+
+	ret = ice_mkdir(ICE_STAGE_DLKM_DIR, 0755, ICE_SYSTEM_DLKM_CTX);
+	if (ret)
+		return ret;
+
+	ret = ice_mkdir(ICE_STAGE_DLKM_ETC_DIR, 0755, ICE_SYSTEM_DLKM_CTX);
+	if (ret)
+		return ret;
+
+	ret = ice_write_file(ICE_STAGE_DLKM_PROP_PATH, prop, len, 0644,
+			     ICE_SYSTEM_DLKM_CTX);
+	if (ret)
+		return ret;
+
+	return ice_bind_mount_ro(ICE_STAGE_DLKM_DIR, ICE_SYSTEM_DLKM_DIR);
+}
+
+static int ice_stage_perf_xml(const char *xml)
+{
+	struct path path;
+	bool is_reg;
+	int ret;
+
+	if (kern_path(ICE_PERF_XML_PATH, LOOKUP_FOLLOW, &path))
+		return 0;
+	is_reg = d_is_reg(path.dentry);
+	path_put(&path);
+	if (!is_reg)
+		return 0;
+
+	ret = ice_write_file(ICE_STAGE_PERF_XML_PATH, xml, strlen(xml), 0644,
+			     ICE_VENDOR_CONFIGS_CTX);
+	if (ret)
+		return ret;
+
+	return ice_bind_mount_ro(ICE_STAGE_PERF_XML_PATH, ICE_PERF_XML_PATH);
+}
+
+static int ice_stage1_mount(const struct ice_memory_profile *prof,
+			    const char *xml)
+{
+	const struct cred *old_cred;
+	struct cred *cred;
+	char *opts;
+	int ret, stage_ret = 0, umount_ret;
+	bool mounted = false;
+
+	ret = ice_prepare_helper_cred(&cred);
+	if (ret)
+		return ret;
+
+	/* path_mount() NUL-terminates data_page[PAGE_SIZE - 1]. */
+	opts = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!opts) {
+		put_cred(cred);
+		return -ENOMEM;
+	}
+	strscpy(opts, "size=256k,mode=0755", PAGE_SIZE);
+
+	old_cred = override_creds(cred);
+
+	ret = ice_mkdir(ICE_STAGE_DIR, 0755, NULL);
+	if (ret)
+		goto out_revert;
+
+	ret = ice_mount("tmpfs", ICE_STAGE_DIR, "tmpfs",
+			MS_NOSUID | MS_NODEV | MS_NOEXEC, opts);
+	if (ret)
+		goto out_rmdir;
+	mounted = true;
+
+	ret = ice_mount("none", ICE_STAGE_DIR, NULL, MS_PRIVATE, NULL);
+	if (ret)
+		goto out_umount;
+
+	ret = ice_stage_dlkm(prof->cached);
+	if (ret) {
+		pr_warn("guacamole-memory: failed to stage %s (%d)\n",
+			ICE_SYSTEM_DLKM_PROP_PATH, ret);
+		stage_ret = ret;
+	}
+
+	ret = ice_stage_perf_xml(xml);
+	if (ret) {
+		pr_warn("guacamole-memory: failed to stage %s (%d)\n",
+			ICE_PERF_XML_PATH, ret);
+		if (!stage_ret)
+			stage_ret = ret;
+	}
+
+	ret = stage_ret;
+
+out_umount:
+	if (mounted) {
+		umount_ret = ice_umount(ICE_STAGE_DIR, MNT_DETACH);
+		if (umount_ret && !ret)
+			ret = umount_ret;
+	}
+out_rmdir:
+	ice_rmdir(ICE_STAGE_DIR);
+out_revert:
+	revert_creds(old_cred);
+	kfree(opts);
+	put_cred(cred);
+	return ret;
 }
 
 static int ice_umh_init(struct subprocess_info *info, struct cred *new)
@@ -251,11 +531,11 @@ static int ice_umh_init(struct subprocess_info *info, struct cred *new)
 	return 0;
 }
 
-static int ice_run_umh(const char *script, char *extra_env)
+static int ice_run_umh(const char *script)
 {
 	struct subprocess_info *sub_info;
 	char *argv[4];
-	char *envp[4];
+	char *envp[3];
 
 	argv[0] = "/system/bin/sh";
 	argv[1] = "-c";
@@ -264,8 +544,7 @@ static int ice_run_umh(const char *script, char *extra_env)
 
 	envp[0] = "HOME=/";
 	envp[1] = "PATH=/system/bin:/vendor/bin:/system_ext/bin:/product/bin";
-	envp[2] = extra_env;
-	envp[3] = NULL;
+	envp[2] = NULL;
 
 	sub_info = call_usermodehelper_setup(argv[0], argv, envp, GFP_KERNEL,
 					     ice_umh_init, NULL, NULL);
@@ -288,7 +567,7 @@ static void ice_stage2_work_fn(struct work_struct *work)
 	if (!script)
 		goto retry;
 
-	ret = ice_run_umh(script, NULL);
+	ret = ice_run_umh(script);
 	kfree(script);
 	if (!ret) {
 		pr_info("guacamole-memory: applied ICE retention policy (cached=%u)\n",
@@ -358,9 +637,9 @@ void guacamole_ice_memory_probe_rom(void)
 	if (len <= 0)
 		goto out_done;
 
-	ice_perf_xml_env = ice_build_perf_xml_env(buf, len, prof);
+	ice_perf_xml = ice_build_perf_xml(buf, len, prof);
 	vfree(buf);
-	if (!ice_perf_xml_env)
+	if (!ice_perf_xml)
 		goto out_done;
 
 	WRITE_ONCE(ice_profile, prof);
@@ -374,28 +653,23 @@ out_unlock:
 
 void guacamole_ice_memory_on_initial_policy_load(void)
 {
-	char *script;
 	int ret;
 
-	if (!READ_ONCE(ice_profile) || !ice_perf_xml_env ||
+	if (!READ_ONCE(ice_profile) || !ice_perf_xml ||
 	    atomic_xchg(&ice_started, 1))
 		return;
 
-	script = kasprintf(GFP_KERNEL, ice_stage1_script_fmt,
-			   ice_profile->cached);
-	if (!script)
-		goto out_free;
-
-	ret = ice_run_umh(script, ice_perf_xml_env);
-	kfree(script);
+	ret = ice_stage1_mount(ice_profile, ice_perf_xml);
 	if (ret)
-		pr_warn("guacamole-memory: stage-1 staging helper returned %d\n",
+		pr_warn("guacamole-memory: stage-1 VFS staging returned %d\n",
 			ret);
+	else
+		pr_info("guacamole-memory: staged ICE overlay mounts (cached=%u)\n",
+			ice_profile->cached);
 
 	queue_delayed_work(system_long_wq, &ice_stage2_work,
 			   msecs_to_jiffies(ICE_STAGE2_POLL_MS));
 
-out_free:
-	kfree(ice_perf_xml_env);
-	ice_perf_xml_env = NULL;
+	kfree(ice_perf_xml);
+	ice_perf_xml = NULL;
 }

@@ -103,6 +103,9 @@ extern int may_umount_tree(struct vfsmount *);
 extern int may_umount(struct vfsmount *);
 int do_mount(const char *, const char __user *,
 		     const char *, unsigned long, void *);
+int path_mount(const char *dev_name, const struct path *path,
+	       const char *type_page, unsigned long flags, void *data_page);
+int path_umount(const struct path *path, int flags);
 extern const struct path *collect_paths(const struct path *, struct path *, unsigned);
 extern void drop_collected_paths(const struct path *, const struct path *);
 extern void kern_unmount_array(struct vfsmount *mnt[], unsigned int num);
