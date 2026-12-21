@@ -2,6 +2,7 @@
 CFLAGS_rpmh-rsc.o := -I$(src)
 CFLAGS_qcom_aoss.o := -I$(src)
 obj-$(CONFIG_ARCH_QCOM) += guacamole.o guacamole-rq-stats.o guacamole-touch-boost.o
+obj-$(CONFIG_GUACAMOLE_ICE_MEMORY_PROFILE) += guacamole-memory.o
 obj-$(CONFIG_QCOM_AOSS_QMP) +=	qcom_aoss.o
 obj-$(CONFIG_QCOM_GENI_SE) +=	qcom-geni-se.o
 obj-$(CONFIG_QCOM_COMMAND_DB) += cmd-db.o

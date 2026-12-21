@@ -39,6 +39,27 @@ static inline struct input_dev *guacamole_pon_input(struct device *parent)
 }
 #endif
 
+#ifdef CONFIG_GUACAMOLE_ICE_MEMORY_PROFILE
+struct cred;
+void guacamole_ice_memory_probe_rom(void);
+bool guacamole_ice_memory_active(void);
+void guacamole_ice_memory_on_initial_policy_load(void);
+void selinux_guacamole_set_cred_sid(struct cred *cred, u32 sid);
+#else
+static inline void guacamole_ice_memory_probe_rom(void)
+{
+}
+
+static inline bool guacamole_ice_memory_active(void)
+{
+	return false;
+}
+
+static inline void guacamole_ice_memory_on_initial_policy_load(void)
+{
+}
+#endif
+
 #ifdef CONFIG_ZRAM_GUACAMOLE_VBSWAP
 bool guacamole_vbswap_reclaim_ok(void);
 #else

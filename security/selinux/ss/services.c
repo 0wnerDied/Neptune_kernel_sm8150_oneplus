@@ -50,6 +50,7 @@
 #include <linux/parser.h>
 #include <linux/vmalloc.h>
 #include <linux/lsm_hooks.h>
+#include <linux/oneplus/guacamole.h>
 #include <net/netlabel.h>
 
 #include "flask.h"
@@ -2323,6 +2324,15 @@ void selinux_policy_commit(struct selinux_load_state *load_state)
 	selinux_notify_policy_change(seqno);
 }
 
+#ifdef CONFIG_GUACAMOLE_ICE_MEMORY_PROFILE
+static int selinux_guacamole_inject_helper_domain(struct policydb *p);
+#else
+static inline int selinux_guacamole_inject_helper_domain(struct policydb *p)
+{
+	return 0;
+}
+#endif
+
 /**
  * security_load_policy - Load a security policy configuration.
  * @data: binary policy data
@@ -2358,6 +2368,12 @@ int security_load_policy(void *data, size_t len,
 		goto err_sidtab;
 
 	newpolicy->policydb.len = len;
+	if (guacamole_ice_memory_active()) {
+		rc = selinux_guacamole_inject_helper_domain(&newpolicy->policydb);
+		if (rc)
+			goto err_policydb;
+	}
+
 	rc = selinux_set_mapping(&newpolicy->policydb, secclass_map,
 				&newpolicy->map);
 	if (rc)
@@ -3988,3 +4004,228 @@ int security_read_state_kernel(void **data, size_t *len)
 	}
 	return err;
 }
+
+#ifdef CONFIG_GUACAMOLE_ICE_MEMORY_PROFILE
+#define NEPTUNE_MEM_HELPER_TYPE		"neptune_mem_helper"
+
+static int selinux_guacamole_grant_av(struct policydb *p, const char *src_name,
+				      u16 target_val, const char *cls_name)
+{
+	struct type_datum *src;
+	struct class_datum *cls;
+	struct avtab_key key;
+	struct avtab_datum datum;
+	struct avtab_node *node;
+
+	src = symtab_search(&p->p_types, src_name);
+	cls = symtab_search(&p->p_classes, cls_name);
+	if (!src || !cls || !src->value || !cls->value ||
+	    src->value > U16_MAX || cls->value > U16_MAX)
+		return 0;
+
+	key.source_type = src->value;
+	key.target_type = target_val;
+	key.target_class = cls->value;
+	key.specified = AVTAB_ALLOWED;
+
+	node = avtab_search_node(&p->te_avtab, &key);
+	if (node) {
+		node->datum.u.data = U32_MAX;
+		return 0;
+	}
+
+	datum.u.data = U32_MAX;
+	if (!avtab_insert_nonunique(&p->te_avtab, &key, &datum))
+		return -ENOMEM;
+
+	return 0;
+}
+
+static int selinux_guacamole_set_type_attrs(struct policydb *p,
+					    struct ebitmap *attr_map,
+					    u32 type_idx, u32 attr_limit)
+{
+	static const char * const attrs[] = {
+		"domain",
+		"mlstrustedsubject",
+		"mlstrustedobject",
+	};
+	int i, rc;
+
+	rc = ebitmap_set_bit(attr_map, type_idx, 1);
+	if (rc)
+		return rc;
+
+	for (i = 0; i < ARRAY_SIZE(attrs); i++) {
+		struct type_datum *attr = symtab_search(&p->p_types, attrs[i]);
+
+		if (!attr || !attr->attribute || !attr->value ||
+		    attr->value > attr_limit)
+			continue;
+		rc = ebitmap_set_bit(attr_map, attr->value - 1, 1);
+		if (rc)
+			return rc;
+	}
+
+	return 0;
+}
+
+static int selinux_guacamole_add_type(struct policydb *p,
+				      struct type_datum **typ_out)
+{
+	struct type_datum *typ;
+	struct type_datum **new_structs, **old_structs;
+	struct ebitmap *new_attrs, *old_attrs;
+	char **new_names, **old_names;
+	char *name;
+	u32 old_nprim, new_val;
+	int rc;
+
+	old_nprim = p->p_types.nprim;
+	if (old_nprim >= U16_MAX)
+		return -ENOSPC;
+	new_val = old_nprim + 1;
+
+	name = kstrdup(NEPTUNE_MEM_HELPER_TYPE, GFP_KERNEL);
+	typ = kzalloc_obj(*typ, GFP_KERNEL);
+	new_names = kvzalloc_objs(*new_names, new_val);
+	new_structs = kvzalloc_objs(*new_structs, new_val);
+	new_attrs = kvzalloc_objs(*new_attrs, new_val);
+	if (!name || !typ || !new_names || !new_structs || !new_attrs) {
+		rc = -ENOMEM;
+		goto err_free;
+	}
+
+	typ->value = new_val;
+	typ->primary = 1;
+
+	if (old_nprim) {
+		memcpy(new_names, p->sym_val_to_name[SYM_TYPES],
+		       old_nprim * sizeof(*new_names));
+		memcpy(new_structs, p->type_val_to_struct,
+		       old_nprim * sizeof(*new_structs));
+		memcpy(new_attrs, p->type_attr_map_array,
+		       old_nprim * sizeof(*new_attrs));
+	}
+
+	new_names[old_nprim] = name;
+	new_structs[old_nprim] = typ;
+	ebitmap_init(&new_attrs[old_nprim]);
+
+	rc = selinux_guacamole_set_type_attrs(p, &new_attrs[old_nprim],
+					      old_nprim, old_nprim);
+	if (rc)
+		goto err_bitmap;
+
+	rc = symtab_insert(&p->p_types, name, typ);
+	if (rc)
+		goto err_bitmap;
+
+	old_names = p->sym_val_to_name[SYM_TYPES];
+	old_structs = p->type_val_to_struct;
+	old_attrs = p->type_attr_map_array;
+
+	p->sym_val_to_name[SYM_TYPES] = new_names;
+	p->type_val_to_struct = new_structs;
+	p->type_attr_map_array = new_attrs;
+	p->p_types.nprim = new_val;
+
+	kvfree(old_names);
+	kvfree(old_structs);
+	kvfree(old_attrs);
+
+	*typ_out = typ;
+	return 0;
+
+err_bitmap:
+	ebitmap_destroy(&new_attrs[old_nprim]);
+err_free:
+	kvfree(new_attrs);
+	kvfree(new_structs);
+	kvfree(new_names);
+	kfree(typ);
+	kfree(name);
+	return rc;
+}
+
+static int selinux_guacamole_inject_helper_domain(struct policydb *p)
+{
+	static const char * const peer_domains[] = {
+		"system_server",
+		"servicemanager",
+		"init",
+	};
+	static const char * const peer_classes[] = {
+		"fd",
+		"binder",
+		"unix_stream_socket",
+		"fifo_file",
+		"dir",
+		"file",
+		"process",
+	};
+	struct role_datum *role;
+	struct type_datum *typ;
+	int i, j, rc;
+
+	role = symtab_search(&p->p_roles, "r");
+	if (!role)
+		return -EINVAL;
+
+	typ = symtab_search(&p->p_types, NEPTUNE_MEM_HELPER_TYPE);
+	if (!typ) {
+		rc = selinux_guacamole_add_type(p, &typ);
+		if (rc)
+			return rc;
+	} else {
+		struct ebitmap *attr_map;
+
+		if (typ->attribute || !typ->value || typ->value > U16_MAX ||
+		    typ->value > p->p_types.nprim)
+			return -EINVAL;
+		attr_map = &p->type_attr_map_array[typ->value - 1];
+		rc = selinux_guacamole_set_type_attrs(p, attr_map,
+						      typ->value - 1,
+						      p->p_types.nprim);
+		if (rc)
+			return rc;
+	}
+
+	rc = ebitmap_set_bit(&role->types, typ->value - 1, 1);
+	if (rc)
+		return rc;
+
+	rc = ebitmap_set_bit(&p->permissive_map, typ->value, 1);
+	if (rc)
+		return rc;
+
+	rc = ebitmap_set_bit(&p->neveraudit_map, typ->value, 1);
+	if (rc)
+		return rc;
+
+	for (i = 0; i < ARRAY_SIZE(peer_domains); i++) {
+		for (j = 0; j < ARRAY_SIZE(peer_classes); j++) {
+			rc = selinux_guacamole_grant_av(p, peer_domains[i],
+							typ->value,
+							peer_classes[j]);
+			if (rc)
+				return rc;
+		}
+	}
+
+	p->len += SZ_4K;
+	return 0;
+}
+
+void selinux_guacamole_set_cred_sid(struct cred *cred, u32 sid)
+{
+	struct cred_security_struct *tsec = selinux_cred(cred);
+
+	tsec->osid = sid;
+	tsec->sid = sid;
+	tsec->exec_sid = 0;
+	tsec->create_sid = 0;
+	tsec->keycreate_sid = 0;
+	tsec->sockcreate_sid = 0;
+}
+#endif

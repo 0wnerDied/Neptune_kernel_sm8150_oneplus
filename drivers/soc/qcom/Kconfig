@@ -67,6 +67,23 @@ config QCOM_LLCC
 	  SDM845. This provides interfaces to clients that use the LLCC.
 	  Say yes here to enable LLCC slice driver.
 
+config GUACAMOLE_ICE_MEMORY_PROFILE
+	bool "Apply OnePlus SM8150 Project ICE memory retention policy"
+	depends on ARM64 && ARCH_QCOM && ONEPLUS_BOOT_MODE && SECURITY_SELINUX
+	help
+	  Automatically detect Project ICE Android 14 on normal OnePlus SM8150
+	  boots and apply its RAM-scaled memory retention policy entirely from
+	  the kernel without external build blobs or DT fstab overrides.
+
+	  Before PID 1 enters second-stage init, dynamically rewrite
+	  /vendor/etc/perf/perfconfigstore.xml in memory, stage it alongside a
+	  read-only /system_dlkm/etc/build.prop bind mount via a dedicated
+	  per-cred SELinux helper domain, and apply the matching DeviceConfig
+	  retention keys once sys.boot_completed=1. Inactive on OxygenOS 12,
+	  recovery, charger, and non-ICE ROMs.
+
+	  If unsure, say N.
+
 config QCOM_MEMSHARE
 	bool "Qualcomm SM8150 modem diagnostic heap"
 	depends on OF && NET && QRTR=y

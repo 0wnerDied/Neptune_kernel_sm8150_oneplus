@@ -32,6 +32,7 @@
 #include <linux/uaccess.h>
 #include <linux/kobject.h>
 #include <linux/ctype.h>
+#include <linux/oneplus/guacamole.h>
 
 /* selinuxfs pseudo filesystem for exporting the security policy API.
    Based on the proc code and the fs/nfsd/nfsctl.c code. */
@@ -541,6 +542,7 @@ static ssize_t sel_write_load(struct file *file, const char __user *buf,
 {
 	struct selinux_fs_info *fsi;
 	struct selinux_load_state load_state;
+	bool first_load = false;
 	ssize_t length;
 	void *data = NULL;
 
@@ -564,7 +566,11 @@ static ssize_t sel_write_load(struct file *file, const char __user *buf,
 		goto out;
 	}
 
+	if (!selinux_initialized())
+		guacamole_ice_memory_probe_rom();
+
 	mutex_lock(&selinux_state.policy_mutex);
+	first_load = !selinux_initialized();
 	length = security_load_policy(data, count, &load_state);
 	if (length) {
 		pr_warn_ratelimited("SELinux: failed to load policy\n");
@@ -589,6 +595,8 @@ out_unlock:
 	mutex_unlock(&selinux_state.policy_mutex);
 out:
 	vfree(data);
+	if (first_load && length > 0)
+		guacamole_ice_memory_on_initial_policy_load();
 	return length;
 }
 
