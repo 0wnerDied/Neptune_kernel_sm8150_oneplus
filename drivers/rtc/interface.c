@@ -980,8 +980,8 @@ void rtc_timer_do_work(struct work_struct *work)
 again:
 	err = __rtc_read_time(rtc, &tm);
 	if (err) {
-		mutex_unlock(&rtc->ops_lock);
-		return;
+		dev_err_ratelimited(&rtc->dev, "Cannot read RTC for timer work: %d\n", err);
+		goto out;
 	}
 	now = rtc_tm_to_ktime(tm);
 	while ((next = timerqueue_getnext(&rtc->timerqueue))) {
@@ -1034,6 +1034,7 @@ reprogram:
 		rtc_alarm_disable(rtc);
 	}
 
+out:
 	pm_relax(rtc->dev.parent);
 	mutex_unlock(&rtc->ops_lock);
 }
