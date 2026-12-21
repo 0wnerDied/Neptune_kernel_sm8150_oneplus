@@ -368,22 +368,80 @@ static const struct qmi_elem_info dfc_indication_register_req_msg_v01_ei[] = {
 	{},
 };
 
-static const struct qmi_elem_info dfc_flow_status_ind_v01_ei[] = {
+static const struct qmi_elem_info dfc_get_flow_status_resp_v01_ei[] = {
 	{
 		.data_type = QMI_OPT_FLAG,
 		.elem_len = 1,
 		.elem_size = sizeof(u8),
-		.tlv_type = 2,
-		.offset = offsetof(struct dfc_flow_status_ind_msg_v01, response_valid),
+		.tlv_type = 0x02,
+		.offset = offsetof(struct dfc_flow_status_ind_msg_v01,
+				   response_valid),
 	},
 	{
 		.data_type = QMI_STRUCT,
 		.elem_len = 1,
 		.elem_size = sizeof(struct qmi_response_type_v01),
-		.tlv_type = 2,
-		.offset = offsetof(struct dfc_flow_status_ind_msg_v01, response),
+		.tlv_type = 0x02,
+		.offset = offsetof(struct dfc_flow_status_ind_msg_v01,
+				   response),
 		.ei_array = qmi_response_type_v01_ei,
 	},
+	{
+		.data_type = QMI_OPT_FLAG,
+		.elem_len = 1,
+		.elem_size = sizeof(u8),
+		.tlv_type = 0x10,
+		.offset = offsetof(struct dfc_flow_status_ind_msg_v01,
+				   flow_status_valid),
+	},
+	{
+		.data_type = QMI_DATA_LEN,
+		.elem_len = 1,
+		.elem_size = sizeof(u8),
+		.tlv_type = 0x10,
+		.offset = offsetof(struct dfc_flow_status_ind_msg_v01,
+				   flow_status_len),
+	},
+	{
+		.data_type = QMI_STRUCT,
+		.elem_len = DFC_MAX_BEARERS_V01,
+		.elem_size = sizeof(struct dfc_flow_status_info_type_v01),
+		.array_type = VAR_LEN_ARRAY,
+		.tlv_type = 0x10,
+		.offset = offsetof(struct dfc_flow_status_ind_msg_v01,
+				   flow_status),
+		.ei_array = dfc_flow_status_info_type_v01_ei,
+	},
+	{
+		.data_type = QMI_OPT_FLAG,
+		.elem_len = 1,
+		.elem_size = sizeof(u8),
+		.tlv_type = 0x11,
+		.offset = offsetof(struct dfc_flow_status_ind_msg_v01,
+				   ancillary_info_valid),
+	},
+	{
+		.data_type = QMI_DATA_LEN,
+		.elem_len = 1,
+		.elem_size = sizeof(u8),
+		.tlv_type = 0x11,
+		.offset = offsetof(struct dfc_flow_status_ind_msg_v01,
+				   ancillary_info_len),
+	},
+	{
+		.data_type = QMI_STRUCT,
+		.elem_len = DFC_MAX_BEARERS_V01,
+		.elem_size = sizeof(struct dfc_ancillary_info_type_v01),
+		.array_type = VAR_LEN_ARRAY,
+		.tlv_type = 0x11,
+		.offset = offsetof(struct dfc_flow_status_ind_msg_v01,
+				   ancillary_info),
+		.ei_array = dfc_ancillary_info_type_v01_ei,
+	},
+	{},
+};
+
+static const struct qmi_elem_info dfc_flow_status_ind_v01_ei[] = {
 	{
 		.data_type	= QMI_OPT_FLAG,
 		.elem_len	= 1,
@@ -760,7 +818,7 @@ static const struct qmi_msg_handler dfc_qmi_handlers[] = {
 	{
 		.type = QMI_RESPONSE,
 		.msg_id = DFC_GET_FLOW_STATUS,
-		.ei = dfc_flow_status_ind_v01_ei,
+		.ei = dfc_get_flow_status_resp_v01_ei,
 		.decoded_size = sizeof(struct dfc_flow_status_ind_msg_v01),
 		.fn = dfc_query_response,
 	},
