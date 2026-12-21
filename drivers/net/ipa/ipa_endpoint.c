@@ -1918,6 +1918,23 @@ void ipa_endpoint_wdi2_clear_secondary_delay(struct ipa_endpoint *endpoint)
 	iowrite32(ioread32(addr) & ~reg_bit(reg, ENDP_DELAY), addr);
 }
 
+void ipa_endpoint_clear_secondary_delay_all(struct ipa *ipa)
+{
+	u32 endpoint_id;
+
+	if (ipa->version != IPA_VERSION_4_1)
+		return;
+
+	for_each_set_bit(endpoint_id, ipa->defined, ipa->endpoint_count) {
+		struct ipa_endpoint *endpoint = &ipa->endpoint[endpoint_id];
+
+		if (!endpoint->toward_ipa || endpoint->ee_id == GSI_EE_MODEM)
+			continue;
+
+		ipa_endpoint_wdi2_clear_secondary_delay(endpoint);
+	}
+}
+
 int ipa_endpoint_enable_one(struct ipa_endpoint *endpoint)
 {
 	u32 endpoint_id = endpoint->endpoint_id;

@@ -159,7 +159,7 @@ ipa_start_xmit(struct sk_buff *skb, struct net_device *netdev)
 	struct device *dev;
 	int ret;
 
-	if (!skb_len)
+	if (!skb_len || !READ_ONCE(ipa->qmi.modem_ready))
 		goto err_drop_skb;
 
 	endpoint = ipa->name_map[IPA_ENDPOINT_AP_MODEM_TX];
@@ -190,14 +190,23 @@ ipa_start_xmit(struct sk_buff *skb, struct net_device *netdev)
 	if (ret < 1) {
 		/* If a resume won't happen, just drop the packet */
 		if (ret < 0 && ret != -EINPROGRESS) {
-			netif_wake_queue(netdev);
+			if (READ_ONCE(ipa->qmi.modem_ready))
+				netif_wake_queue(netdev);
 			pm_runtime_put_noidle(dev);
 			goto err_drop_skb;
 		}
 
 		pm_runtime_put_noidle(dev);
 
+		if (!READ_ONCE(ipa->qmi.modem_ready))
+			goto err_drop_skb;
+
 		return NETDEV_TX_BUSY;
+	}
+
+	if (!READ_ONCE(ipa->qmi.modem_ready)) {
+		(void)pm_runtime_put_autosuspend(dev);
+		goto err_drop_skb;
 	}
 
 	netif_wake_queue(netdev);
@@ -357,7 +366,8 @@ void ipa_modem_suspend(struct net_device *netdev)
 static void ipa_modem_wake_queue_work(struct work_struct *work)
 {
 	struct ipa_priv *priv = container_of(work, struct ipa_priv, work);
-	struct device *dev = priv->ipa->dev;
+	struct ipa *ipa = priv->ipa;
+	struct device *dev = ipa->dev;
 	int ret;
 
 	ret = pm_runtime_get_sync(dev);
@@ -366,7 +376,8 @@ static void ipa_modem_wake_queue_work(struct work_struct *work)
 	 * that pending packets are dropped by the transmit path rather
 	 * than stranded behind a stopped queue.
 	 */
-	netif_wake_queue(priv->tx->netdev);
+	if (READ_ONCE(ipa->qmi.modem_ready))
+		netif_wake_queue(priv->tx->netdev);
 
 	if (ret < 0)
 		pm_runtime_put_noidle(dev);
@@ -391,7 +402,8 @@ void ipa_modem_resume(struct net_device *netdev)
 	ipa_endpoint_resume_one(priv->rx);
 
 	/* Arrange for the TX queue to be restarted */
-	(void)queue_pm_work(&priv->work);
+	if (READ_ONCE(priv->ipa->qmi.modem_ready))
+		(void)queue_pm_work(&priv->work);
 }
 
 int ipa_modem_start(struct ipa *ipa)
@@ -429,11 +441,13 @@ int ipa_modem_start(struct ipa *ipa)
 	priv->tx->netdev = netdev;
 	priv->rx->netdev = netdev;
 
-	ipa->modem_netdev = netdev;
+	scoped_guard(spinlock, &ipa->qmi.modem_lock)
+		WRITE_ONCE(ipa->modem_netdev, netdev);
 
 	ret = register_netdev(netdev);
 	if (ret) {
-		ipa->modem_netdev = NULL;
+		scoped_guard(spinlock, &ipa->qmi.modem_lock)
+			WRITE_ONCE(ipa->modem_netdev, NULL);
 		priv->rx->netdev = NULL;
 		priv->tx->netdev = NULL;
 
@@ -455,8 +469,8 @@ out_set_state:
 
 int ipa_modem_stop(struct ipa *ipa)
 {
-	struct net_device *netdev = ipa->modem_netdev;
 	enum ipa_modem_state state;
+	struct net_device *netdev;
 
 	/* Only attempt to stop the modem if it's running */
 	state = atomic_cmpxchg(&ipa->modem_state, IPA_MODEM_STATE_RUNNING,
@@ -474,6 +488,7 @@ int ipa_modem_stop(struct ipa *ipa)
 	ipa_odl_modem(ipa, false);
 
 	/* Clean up the netdev and endpoints if it was started */
+	netdev = READ_ONCE(ipa->modem_netdev);
 	if (netdev) {
 		struct ipa_priv *priv = netdev_priv(netdev);
 
@@ -483,7 +498,8 @@ int ipa_modem_stop(struct ipa *ipa)
 			(void)ipa_stop(netdev);
 		unregister_netdev(netdev);
 
-		ipa->modem_netdev = NULL;
+		scoped_guard(spinlock, &ipa->qmi.modem_lock)
+			WRITE_ONCE(ipa->modem_netdev, NULL);
 		priv->rx->netdev = NULL;
 		priv->tx->netdev = NULL;
 
@@ -505,9 +521,12 @@ static void ipa_modem_crashed(struct ipa *ipa)
 	/* Prevent the modem from triggering a call to ipa_setup() */
 	ipa_smp2p_irq_disable_setup(ipa);
 
-	/* Stop new modem QMI requests before tearing down endpoints */
-	scoped_guard(spinlock, &ipa->qmi.modem_lock)
+	/* Stop new modem QMI requests and TX before tearing down endpoints */
+	scoped_guard(spinlock_bh, &ipa->qmi.modem_lock) {
 		WRITE_ONCE(ipa->qmi.modem_ready, false);
+		if (ipa->modem_netdev)
+			netif_tx_disable(ipa->modem_netdev);
+	}
 
 	ret = pm_runtime_get_sync(dev);
 	if (ret < 0) {
@@ -518,6 +537,8 @@ static void ipa_modem_crashed(struct ipa *ipa)
 	ipa_endpoint_modem_pause_all(ipa, true);
 
 	ipa_endpoint_modem_hol_block_clear_all(ipa);
+
+	ipa_endpoint_clear_secondary_delay_all(ipa);
 
 	ipa_table_reset(ipa, true);
 

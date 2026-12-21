@@ -215,6 +215,7 @@ void ipa_endpoint_default_route_clear(struct ipa *ipa);
 void ipa_endpoint_wdi2_configure(struct ipa_endpoint *endpoint, u8 header_length);
 void ipa_endpoint_wdi2_gate(struct ipa_endpoint *endpoint, bool gate);
 void ipa_endpoint_wdi2_clear_secondary_delay(struct ipa_endpoint *endpoint);
+void ipa_endpoint_clear_secondary_delay_all(struct ipa *ipa);
 
 int ipa_endpoint_init(struct ipa *ipa, u32 count,
 		      const struct ipa_gsi_endpoint_data *data);
