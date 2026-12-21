@@ -289,11 +289,37 @@ unsigned long get_capacity_ref_freq(struct cpufreq_policy *policy)
  * next_freq (as calculated above) is returned, subject to policy min/max and
  * cpufreq driver limitations.
  */
+static unsigned int sugov_resolve_idle_min_freq(struct cpufreq_policy *policy)
+{
+	unsigned int min = READ_ONCE(policy->min);
+	unsigned int max = READ_ONCE(policy->max);
+	int idx;
+
+	if (unlikely(min > max))
+		min = max;
+
+	idx = cpufreq_frequency_table_target(policy, min, min, max,
+					     CPUFREQ_RELATION_L);
+	if (idx < 0)
+		return cpufreq_driver_resolve_freq(policy, min);
+
+	policy->cached_resolved_idx = idx;
+	policy->cached_target_freq = policy->freq_table[idx].frequency;
+	return policy->cached_target_freq;
+}
+
 static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 				  unsigned long util, unsigned long max)
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned int freq;
+
+	if (oneplus_sm8150_machine() && policy->freq_table &&
+	    !guacamole_interaction_active() &&
+	    sugov_policy_is_idle(sg_policy)) {
+		sg_policy->cached_raw_freq = UINT_MAX;
+		return sugov_resolve_idle_min_freq(policy);
+	}
 
 	freq = get_capacity_ref_freq(policy);
 	freq = map_util_freq(util, freq, max);
