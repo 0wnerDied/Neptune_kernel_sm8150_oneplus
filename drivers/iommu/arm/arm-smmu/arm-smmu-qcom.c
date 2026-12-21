@@ -182,6 +182,21 @@ static void qcom_adreno_smmu_write_sctlr(struct arm_smmu_device *smmu, int idx,
 	arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_SCTLR, reg);
 }
 
+static void qcom_smmu_500_write_sctlr(struct arm_smmu_device *smmu, int idx,
+				      u32 reg)
+{
+	/*
+	 * Process subsequent transactions after a context fault on SM8150
+	 * apps_smmu so ANOC2 TBU2 cannot stall behind an uncleared fault while
+	 * EL3 TrustZone masks HLOS IRQs during PAS shutdown.
+	 */
+	if (of_device_is_compatible(smmu->dev->of_node,
+				    "qcom,sm8150-smmu-500"))
+		reg |= ARM_SMMU_SCTLR_HUPCF;
+
+	arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_SCTLR, reg);
+}
+
 static void qcom_adreno_smmu_get_fault_info(const void *cookie,
 		struct adreno_smmu_fault_info *info)
 {
@@ -767,6 +782,7 @@ static const struct arm_smmu_impl qcom_smmu_500_impl = {
 	.def_domain_type = qcom_smmu_def_domain_type,
 	.reset = arm_mmu500_reset,
 	.write_s2cr = qcom_smmu_write_s2cr,
+	.write_sctlr = qcom_smmu_500_write_sctlr,
 	.tlb_sync = qcom_smmu_tlb_sync,
 #ifdef CONFIG_ARM_SMMU_QCOM_DEBUG
 	.context_fault = qcom_smmu_context_fault,
