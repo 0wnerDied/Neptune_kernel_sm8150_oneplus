@@ -3712,21 +3712,20 @@ static int smb5_update_charge_guard(struct smb_chip *chip, bool allow)
 static int smb5_track_panel_load(struct smb_chip *chip)
 {
 	unsigned int state;
-	bool on;
+	bool terminated;
 	int ret;
 
-	if (!IS_REACHABLE(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC) ||
-	    !of_machine_is_compatible("oneplus,guacamole"))
+	if (!oneplus_sm8150_machine())
 		return 0;
 
 	/* INHIBIT also reports FULL to Android but does not signal termination. */
 	ret = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_1, &state);
-	if (ret || (state & BATTERY_CHARGER_STATUS_MASK) != SMB5_TERMINATE_CHARGE)
+	if (ret)
 		return ret;
 
-	on = samsung_oneplus_panel_get_power_state() == MSM_DPU_PANEL_ON;
+	terminated = (state & BATTERY_CHARGER_STATUS_MASK) == SMB5_TERMINATE_CHARGE;
 	return smb5_write_charge_reg(chip, SMB5_DCDC_VPH_TRACK_SEL, SMB5_VPH_TRACK_MASK,
-				     on ? SMB5_VPH_TRACK_300MV : 0);
+				     terminated ? SMB5_VPH_TRACK_300MV : 0);
 }
 
 static void smb5_charge_guard_work(struct work_struct *work)
@@ -3742,6 +3741,14 @@ static void smb5_charge_guard_work(struct work_struct *work)
 	guard(mutex)(&chip->dash_icl.lock);
 	ret = smb5_get_usb_present(chip, &present);
 	if (!ret && !present) {
+		if (oneplus_sm8150_machine()) {
+			ret = smb5_write_charge_reg(chip, SMB5_DCDC_VPH_TRACK_SEL,
+						    SMB5_VPH_TRACK_MASK, 0);
+			if (ret)
+				dev_warn_ratelimited(chip->dev,
+						     "VPH tracking reset failed: %d\n",
+						     ret);
+		}
 		chip->therm.sampled = false;
 		chip->therm.stage = 0;
 		chip->therm.fcc_ua = SDP_CURRENT_UA;
