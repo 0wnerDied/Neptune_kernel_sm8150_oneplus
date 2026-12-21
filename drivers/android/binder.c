@@ -129,6 +129,12 @@ static u32 binder_frozen_sync_wait_ms = 250;
 module_param_named(frozen_sync_wait_ms, binder_frozen_sync_wait_ms,
 		   uint, 0644);
 
+static bool binder_frozen_sync_intra_uid_reject = true;
+module_param_named(frozen_sync_intra_uid_reject,
+		   binder_frozen_sync_intra_uid_reject, bool, 0644);
+MODULE_PARM_DESC(frozen_sync_intra_uid_reject,
+		 "Reject timed-out intra-UID sync calls to frozen targets without marking sync_recv");
+
 static struct task_struct *binder_freezer_mgr_tsk;
 
 static DECLARE_WAIT_QUEUE_HEAD(binder_user_error_wait);
@@ -3111,6 +3117,19 @@ static void binder_wait_for_thaw(struct binder_proc *proc,
  *		BR_TRANSACTION_PENDING_FROZEN if the target process is frozen
  *		and the async transaction was successfully queued
  */
+static bool binder_skip_frozen_sync_recv(struct binder_transaction *t,
+					 struct binder_proc *proc)
+{
+	struct binder_proc *from = t->from ? t->from->proc : NULL;
+
+	return READ_ONCE(binder_frozen_sync_intra_uid_reject) &&
+	       from && from->cred && proc->cred &&
+	       __kuid_val(from->cred->euid) >= 10000 &&
+	       uid_eq(from->cred->euid, proc->cred->euid) &&
+	       proc->context && proc->context->name &&
+	       !strcmp(proc->context->name, "binder");
+}
+
 static int binder_proc_transaction(struct binder_transaction *t,
 				    struct binder_proc *proc,
 				    struct binder_thread *thread)
@@ -3135,7 +3154,8 @@ static int binder_proc_transaction(struct binder_transaction *t,
 	binder_inner_proc_lock(proc);
 	if (proc->is_frozen) {
 		frozen = true;
-		proc->sync_recv |= !oneway;
+		if (!oneway && !binder_skip_frozen_sync_recv(t, proc))
+			proc->sync_recv = true;
 		proc->async_recv |= oneway;
 	}
 
