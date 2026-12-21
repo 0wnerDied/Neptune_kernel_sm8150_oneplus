@@ -153,6 +153,8 @@ struct rpmh_vreg_hw_data {
  *				if it corresponds to a strictly lower power
  *				state (e.g. enabled --> disabled).
  * @pwm_load_threshold_uA:	Minimum active BOB load that requires forced PWM
+ * @sleep_pfm_uA:		Minimum sleep load for PFM, zero for a single vote
+ * @bob_load_uA:		Last accepted aggregate load on a split-vote BOB
  * @enabled:			Flag indicating if the regulator is enabled or
  *				not
  * @bypassed:			Boolean indicating if the regulator is in
@@ -169,6 +171,8 @@ struct rpmh_vreg {
 	const struct rpmh_vreg_hw_data	*hw_data;
 	bool				always_wait_for_ack;
 	int				pwm_load_threshold_uA;
+	int				sleep_pfm_uA;
+	int				bob_load_uA;
 
 	int				enabled;
 	bool				bypassed;
@@ -343,7 +347,7 @@ static int rpmh_regulator_vrm_set_mode_bypass(struct rpmh_vreg *vreg,
 	struct tcs_cmd cmd = {
 		.addr = vreg->addr + RPMH_REGULATOR_REG_VRM_MODE,
 	};
-	int pmic_mode;
+	int pmic_mode, ret;
 
 	if (mode > REGULATOR_MODE_STANDBY)
 		return -EINVAL;
@@ -360,7 +364,20 @@ static int rpmh_regulator_vrm_set_mode_bypass(struct rpmh_vreg *vreg,
 	else
 		cmd.data = pmic_mode;
 
-	return rpmh_regulator_send_request(vreg, &cmd, true);
+	ret = rpmh_regulator_send_request(vreg, &cmd, true);
+	if (ret || !vreg->sleep_pfm_uA)
+		return ret;
+
+	/*
+	 * The active command already cached the wake value. Drop the
+	 * active-only AUTO floor for sleep. Equal votes (PWM or bypass)
+	 * retire any earlier pair on the next RPMh flush.
+	 */
+	if (!bypassed && mode == REGULATOR_MODE_NORMAL)
+		cmd.data = vreg->bob_load_uA >= vreg->sleep_pfm_uA ?
+			   PMIC5_BOB_MODE_PFM : PMIC5_BOB_MODE_PASS;
+
+	return rpmh_write(vreg->dev, RPMH_SLEEP_STATE, &cmd, 1);
 }
 
 static int rpmh_regulator_vrm_set_mode(struct regulator_dev *rdev,
@@ -369,7 +386,7 @@ static int rpmh_regulator_vrm_set_mode(struct regulator_dev *rdev,
 	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
 	int ret;
 
-	if (mode == vreg->mode)
+	if (mode == vreg->mode && !vreg->sleep_pfm_uA)
 		return 0;
 
 	ret = rpmh_regulator_vrm_set_mode_bypass(vreg, mode, vreg->bypassed);
@@ -456,12 +473,16 @@ static int rpmh_regulator_bob_set_load(struct regulator_dev *rdev, int load_uA)
 	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
 	unsigned int mode = load_uA >= vreg->pwm_load_threshold_uA ?
 			    REGULATOR_MODE_FAST : REGULATOR_MODE_NORMAL;
+	int old_load = vreg->bob_load_uA;
 	int ret;
 
 	/* Vote even if the cached mode already reflects another RPMh voter. */
+	vreg->bob_load_uA = load_uA;
 	ret = rpmh_regulator_vrm_set_mode_bypass(vreg, mode, vreg->bypassed);
 	if (!ret)
 		vreg->mode = mode;
+	else
+		vreg->bob_load_uA = old_load;
 
 	return ret;
 }
@@ -644,6 +665,18 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 
 		vreg->pwm_load_threshold_uA = pwm_load;
 		vreg->rdesc.ops = &rpmh_regulator_bob_load_ops;
+	}
+
+	if (of_property_present(node, "qcom,sleep-pfm-load-threshold-microamp")) {
+		u32 pfm_load;
+
+		ret = of_property_read_variable_u32_array(node,
+							  "qcom,sleep-pfm-load-threshold-microamp",
+							  &pfm_load, 1, 1);
+		if (ret != 1 || !pfm_load || pfm_load >= vreg->pwm_load_threshold_uA)
+			return dev_err_probe(dev, -EINVAL, "Invalid BOB sleep PFM threshold\n");
+
+		vreg->sleep_pfm_uA = pfm_load;
 	}
 
 	init_data = of_get_regulator_init_data(dev, node, &vreg->rdesc);
