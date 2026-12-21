@@ -149,23 +149,24 @@ bool schedtune_compat_should_pack_silver(struct task_struct *p)
 	if (!static_branch_unlikely(&schedtune_compat_used))
 		return false;
 
-	if (guacamole_interaction_active() || rt_task(p) || dl_task(p))
+	if (guacamole_interaction_active() || rt_task(p) || dl_task(p) ||
+	    p->in_execve)
 		return false;
 
 	if (READ_ONCE(p->binder_uc_min) || READ_ONCE(p->binder_prefer_idle))
 		return false;
 
-	if (p->flags & PF_KTHREAD) {
-		if ((p->flags & PF_NO_SETAFFINITY) || task_nice(p) < 0)
-			return false;
-		return true;
-	}
+	if (p->flags & PF_KTHREAD)
+		return !(p->flags & PF_NO_SETAFFINITY);
 
 	guard(rcu)();
 	css = task_css(p, schedtune_cgrp_id);
 	st = css_schedtune(css);
 	if (st->is_background)
 		return true;
+
+	if (task_nice(p) < 0)
+		return false;
 
 	return !st->is_top_app && !st->is_foreground &&
 	       !READ_ONCE(st->uc_min).value &&

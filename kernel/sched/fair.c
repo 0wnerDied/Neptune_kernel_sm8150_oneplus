@@ -10044,6 +10044,11 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	target = prev_cpu;
 
 	if (!task_util_est(p) && p_util_min == 0 && !prefer_idle) {
+		/* Keep the previous CPU until a boosted task has a load estimate. */
+		if (IS_ENABLED(CONFIG_SCHEDTUNE_COMPAT) && !pack_silver &&
+		    (task_nice(p) < 0 || p->in_execve))
+			return target;
+
 		if (!min_cap)
 			min_cap = asym_min_cpu_capacity(pd);
 
