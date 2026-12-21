@@ -39,6 +39,15 @@ static inline struct input_dev *guacamole_pon_input(struct device *parent)
 }
 #endif
 
+#ifdef CONFIG_ZRAM_GUACAMOLE_VBSWAP
+bool guacamole_vbswap_reclaim_ok(void);
+#else
+static inline bool guacamole_vbswap_reclaim_ok(void)
+{
+	return true;
+}
+#endif
+
 struct devfreq_dev_profile;
 
 int guacamole_sm8150_revision(void);

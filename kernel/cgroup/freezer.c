@@ -2,6 +2,7 @@
 #include <linux/cgroup.h>
 #include <linux/jiffies.h>
 #include <linux/notifier.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
@@ -158,7 +159,7 @@ static void freezer_reclaim_cgroup(struct cgroup *cgrp)
 	css_task_iter_end(&it);
 
 	for (i = 0; i < nr_mms; i++) {
-		if (!aborted) {
+		if (!aborted && guacamole_vbswap_reclaim_ok()) {
 			mm_proactive_pageout_anon(mms[i],
 						  freezer_reclaim_should_abort,
 						  cgrp);

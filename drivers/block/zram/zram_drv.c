@@ -218,6 +218,44 @@ static inline void update_used_max(struct zram *zram, const unsigned long pages)
 					  &cur_max, pages));
 }
 
+#ifdef CONFIG_ZRAM_GUACAMOLE_VBSWAP
+static struct zram *guacamole_vbswap_zram;
+
+/*
+ * Logical swap space does not account for the compressed pool limit.
+ * Reserve the last eighth for normal reclaim. A freezer worker may skip
+ * a pass rather than block behind disk setup, reset or compaction.
+ */
+bool guacamole_vbswap_reclaim_ok(void)
+{
+	struct zram *zram;
+	unsigned long limit;
+	bool ok = true;
+
+	if (!READ_ONCE(guacamole_vbswap_zram))
+		return true;
+
+	if (!mutex_trylock(&zram_index_mutex))
+		return false;
+
+	zram = READ_ONCE(guacamole_vbswap_zram);
+	if (!zram)
+		goto out;
+
+	if (!down_read_trylock(&zram->dev_lock)) {
+		ok = false;
+		goto out;
+	}
+	limit = zram->limit_pages;
+	if (limit && init_done(zram))
+		ok = zs_get_total_pages(zram->mem_pool) < limit - limit / 8;
+	up_read(&zram->dev_lock);
+out:
+	mutex_unlock(&zram_index_mutex);
+	return ok;
+}
+#endif
+
 static bool zram_can_store_page(struct zram *zram)
 {
 	unsigned long alloced_pages;
@@ -3380,6 +3418,10 @@ static int zram_add(void)
 	if (ret)
 		goto out_cleanup_disk;
 
+#ifdef CONFIG_ZRAM_GUACAMOLE_VBSWAP
+	if (!strcmp(zram->disk->disk_name, "vbswap0"))
+		WRITE_ONCE(guacamole_vbswap_zram, zram);
+#endif
 	zram_debugfs_register(zram);
 	pr_info("Added device: %s\n", zram->disk->disk_name);
 	return device_id;
@@ -3408,6 +3450,10 @@ static int zram_remove(struct zram *zram)
 		zram->claim = true;
 	mutex_unlock(&zram->disk->open_mutex);
 
+#ifdef CONFIG_ZRAM_GUACAMOLE_VBSWAP
+	if (READ_ONCE(guacamole_vbswap_zram) == zram)
+		WRITE_ONCE(guacamole_vbswap_zram, NULL);
+#endif
 	zram_debugfs_unregister(zram);
 
 	if (claimed) {
