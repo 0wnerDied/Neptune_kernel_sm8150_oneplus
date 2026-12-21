@@ -91,6 +91,12 @@ struct zram_table_entry {
 };
 
 struct zram_stats {
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	/* Serialized by dev_lock, like recompression itself. */
+	u64 recomp_attempts;
+	u64 recomp_replaced;
+	u64 recomp_bytes;
+#endif
 	atomic64_t compr_data_size;	/* compressed size of pages stored */
 	atomic64_t failed_reads;	/* can happen when memory is too low */
 	atomic64_t failed_writes;	/* can happen when memory is too low */

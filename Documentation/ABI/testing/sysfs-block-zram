@@ -164,3 +164,13 @@ Contact:	Sergey Senozhatsky <senozhatsky@chromium.org>
 Description:
 		The writeback_batch_size device attribute sets the maximum
 		number of in-flight writeback operations.
+
+What:		/sys/block/zram<id>/recomp_stat
+Date:		December 2026
+Contact:	linux-block@vger.kernel.org
+Description:
+		Three decimal counters separated by spaces: pages passed to a
+		secondary compressor, pages replaced with a smaller object and
+		cumulative reduction in object bytes. The last value is not a
+		measure of physical pages freed. Resetting the device clears
+		all three counters. Requires CONFIG_ZRAM_MULTI_COMP.
