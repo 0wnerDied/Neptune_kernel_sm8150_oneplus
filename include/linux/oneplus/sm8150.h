@@ -49,6 +49,15 @@ static inline struct input_dev *oneplus_sm8150_pon_input(struct device *parent)
 }
 #endif
 
+#ifdef CONFIG_ZRAM_ONEPLUS_VBSWAP
+bool oneplus_vbswap_reclaim_ok(void);
+#else
+static inline bool oneplus_vbswap_reclaim_ok(void)
+{
+	return true;
+}
+#endif
+
 struct devfreq_dev_profile;
 
 int oneplus_sm8150_revision(void);
