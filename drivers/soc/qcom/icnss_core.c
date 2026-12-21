@@ -990,12 +990,12 @@ static int icnss_driver_event_pd_service_down(struct icnss_priv *priv,
 	if (priv->early_crash_ind) {
 		pr_debug("PD down ignored after early crash, crashed=%d state=0x%lx\n",
 			 data->crashed, priv->state);
-		goto out_shutdown;
+		return 0;
 	}
 
 	if (test_bit(ICNSS_PD_RESTART, &priv->state) && data->crashed) {
 		pr_err("PD down during recovery, state 0x%lx\n", priv->state);
-		goto out_shutdown;
+		return 0;
 	}
 
 	if (!test_bit(ICNSS_PD_RESTART, &priv->state)) {
@@ -1008,10 +1008,15 @@ static int icnss_driver_event_pd_service_down(struct icnss_priv *priv,
 		}
 	}
 
-out_shutdown:
-	if (test_bit(ICNSS_MODEM_SHUTDOWN, &priv->state))
-		icnss_call_driver_shutdown(priv);
+	return 0;
+}
 
+static int icnss_driver_event_modem_after_shutdown(struct icnss_priv *priv)
+{
+	if (!test_bit(ICNSS_WLFW_EXISTS, &priv->state))
+		return 0;
+
+	icnss_call_driver_shutdown(priv);
 	return 0;
 }
 
@@ -1124,6 +1129,9 @@ static void icnss_driver_event_work(struct work_struct *work)
 			ret = icnss_driver_event_pd_service_down(priv,
 							&event->data.pd_down);
 			break;
+		case ICNSS_DRIVER_EVENT_MODEM_AFTER_SHUTDOWN:
+			ret = icnss_driver_event_modem_after_shutdown(priv);
+			break;
 		case ICNSS_DRIVER_EVENT_FW_EARLY_CRASH_IND:
 			ret = icnss_driver_event_early_crash_ind(priv);
 			break;
@@ -1203,6 +1211,11 @@ static int icnss_modem_notifier_nb(struct notifier_block *nb,
 	int ret;
 
 	if (code == QCOM_SSR_AFTER_SHUTDOWN) {
+		if (test_bit(ICNSS_MODEM_SHUTDOWN, &priv->state))
+			icnss_driver_event_post(priv,
+						ICNSS_DRIVER_EVENT_MODEM_AFTER_SHUTDOWN,
+						ICNSS_EVENT_SYNC_UNINTERRUPTIBLE,
+						NULL);
 		if (test_and_clear_bit(ICNSS_MODEM_FATAL, &priv->state)) {
 			ret = icnss_msa0_ramdump(priv);
 			if (ret)
