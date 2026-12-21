@@ -3584,6 +3584,7 @@
 };
 
 &vreg_bob {
+	qcom,sleep-pfm-load-threshold-microamp = <1000000>;
 	qcom,pwm-load-threshold-microamp = <2000000>;
 	regulator-allow-set-load;
 	regulator-allowed-modes = <RPMH_REGULATOR_MODE_AUTO RPMH_REGULATOR_MODE_HPM>;
