@@ -1869,7 +1869,7 @@ static ssize_t recomp_algorithm_show(struct device *dev,
 			continue;
 
 		sz += sysfs_emit_at(buf, sz, "#%d: ", prio);
-		sz += zcomp_available_show(zram->comp_algs[prio], buf, sz);
+		sz = zcomp_available_show(zram->comp_algs[prio], buf, sz);
 	}
 	return sz;
 }
