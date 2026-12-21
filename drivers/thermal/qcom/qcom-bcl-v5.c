@@ -5,6 +5,7 @@
 #include <linux/devm-helpers.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
@@ -13,6 +14,7 @@
 #define BCL_IRQ_STATUS		0x08
 #define BCL_MONITOR_CTL		0x46
 #define BCL_MONITOR_EN		BIT(7)
+#define BCL_IBAT_HIGH		0x4b
 #define BCL_VBAT_READ		0x76
 #define BCL_IBAT_READ		0x86
 #define BCL_VBAT_STEP_UV	49827
@@ -40,6 +42,8 @@ struct qcom_bcl_level {
 struct qcom_bcl {
 	struct regmap *regmap;
 	unsigned int base;
+	u8 boot_ibat[BCL_FIRST_VBAT];
+	bool boot_ibat_valid;
 	struct qcom_bcl_adc adc[BCL_FIRST_LEVEL];
 	struct qcom_bcl_level levels[BCL_NUM_LEVELS];
 };
@@ -71,6 +75,89 @@ static const struct thermal_zone_device_ops qcom_bcl_adc_ops = {
 	.get_temp = qcom_bcl_get_sample,
 };
 
+static int qcom_bcl_ibat_trip(struct thermal_trip *trip, void *data)
+{
+	u8 *limit = data;
+	unsigned int code;
+
+	if (*limit || trip->type != THERMAL_TRIP_PASSIVE || trip->temperature <= 0)
+		return -EINVAL;
+
+	/* The threshold has twice the resolution of the signed sample. */
+	code = div_u64((u64)trip->temperature * 2000, BCL_IBAT_STEP_UA);
+	if (!code || code > U8_MAX)
+		return -ERANGE;
+
+	*limit = code;
+	return 0;
+}
+
+static int qcom_bcl_set_ibat_limits(struct device *dev, struct qcom_bcl *bcl,
+				    const u8 *limits)
+{
+	u8 old[BCL_FIRST_VBAT], actual[BCL_FIRST_VBAT];
+	unsigned int addr = bcl->base + BCL_IBAT_HIGH;
+	int ret;
+
+	if (!limits[0] || limits[0] >= limits[1])
+		return -EINVAL;
+
+	ret = regmap_bulk_read(bcl->regmap, addr, old, sizeof(old));
+	if (ret)
+		return ret;
+
+	memcpy(bcl->boot_ibat, old, sizeof(old));
+	bcl->boot_ibat_valid = true;
+	dev_info(dev, "IBAT high/too high: firmware %02x/%02x, trips %02x/%02x\n",
+		 old[0], old[1], limits[0], limits[1]);
+
+	/* Only the sampled current is signed. Thresholds use the full byte. */
+	if (!old[0] || old[0] > old[1])
+		return -ERANGE;
+
+	for (int i = 0; i < ARRAY_SIZE(old); i++) {
+		if (old[i] <= limits[i])
+			continue;
+		ret = regmap_write(bcl->regmap, addr + i, limits[i]);
+		if (ret)
+			return ret;
+	}
+
+	ret = regmap_bulk_read(bcl->regmap, addr, actual, sizeof(actual));
+	if (ret)
+		return ret;
+	for (int i = 0; i < ARRAY_SIZE(old); i++)
+		if (actual[i] != min(old[i], limits[i]))
+			return -EIO;
+
+	return 0;
+}
+
+static ssize_t ibat_limits_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct qcom_bcl *bcl = dev_get_drvdata(dev);
+	u8 limits[BCL_FIRST_VBAT];
+	int ret;
+
+	ret = regmap_bulk_read(bcl->regmap, bcl->base + BCL_IBAT_HIGH,
+			       limits, sizeof(limits));
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%02x %02x %02x %02x\n", bcl->boot_ibat[0],
+			  bcl->boot_ibat[1], limits[0], limits[1]);
+}
+static DEVICE_ATTR_RO(ibat_limits);
+
+static struct attribute *qcom_bcl_attrs[] = {
+	&dev_attr_ibat_limits.attr,
+	NULL
+};
+
+static const struct attribute_group qcom_bcl_group = {
+	.attrs = qcom_bcl_attrs,
+};
+
 static int qcom_bcl_get_level(struct thermal_zone_device *tz, int *temp)
 {
 	struct qcom_bcl_level *level = thermal_zone_device_priv(tz);
@@ -100,6 +187,8 @@ static irqreturn_t qcom_bcl_handle_irq(int irq, void *data)
 static int qcom_bcl_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	u8 limits[BCL_FIRST_VBAT] = {};
+	bool program_ibat;
 	struct qcom_bcl *bcl;
 	int ret;
 
@@ -152,6 +241,9 @@ static int qcom_bcl_probe(struct platform_device *pdev)
 		if (bcl->levels[i].irq)
 			thermal_zone_device_update(bcl->levels[i].tz, THERMAL_EVENT_UNSPECIFIED);
 
+	program_ibat = of_device_is_compatible(dev->parent->of_node, "qcom,pm8150b") &&
+		       !device_property_read_bool(dev, "qcom,ibat-use-qg-adc-5a");
+
 	/* Optional ADC channels must not unwind live mitigation IRQs. */
 	for (int i = 0; i < BCL_FIRST_LEVEL; i++) {
 		struct qcom_bcl_adc *adc = &bcl->adc[i];
@@ -160,11 +252,32 @@ static int qcom_bcl_probe(struct platform_device *pdev)
 		adc->bcl = bcl;
 		adc->reg = i < BCL_FIRST_VBAT ? BCL_IBAT_READ : BCL_VBAT_READ;
 		tz = devm_thermal_of_zone_register(dev, i, adc, &qcom_bcl_adc_ops);
-		if (IS_ERR(tz) && PTR_ERR(tz) != -ENODEV)
-			dev_warn(dev, "cannot register BCL ADC %d: %pe\n", i, tz);
+		if (IS_ERR(tz)) {
+			if (PTR_ERR(tz) != -ENODEV)
+				dev_warn(dev, "cannot register BCL ADC %d: %pe\n", i, tz);
+			continue;
+		}
+
+		if (program_ibat && i < BCL_FIRST_VBAT) {
+			ret = thermal_zone_for_each_trip(tz, qcom_bcl_ibat_trip, &limits[i]);
+			if (ret)
+				limits[i] = 0;
+		}
+	}
+
+	if (program_ibat && (limits[0] || limits[1])) {
+		ret = qcom_bcl_set_ibat_limits(dev, bcl, limits);
+		if (ret)
+			dev_warn(dev, "cannot verify IBAT limits: %d\n", ret);
 	}
 
 	platform_set_drvdata(pdev, bcl);
+	if (bcl->boot_ibat_valid) {
+		ret = devm_device_add_group(dev, &qcom_bcl_group);
+		if (ret)
+			dev_warn(dev, "cannot expose IBAT limits: %d\n", ret);
+	}
+
 	return 0;
 }
 
