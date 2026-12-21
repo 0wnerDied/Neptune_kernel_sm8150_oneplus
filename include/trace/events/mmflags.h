@@ -36,8 +36,7 @@
 	TRACE_GFP_EM(NOMEMALLOC)		\
 	TRACE_GFP_EM(HARDWALL)			\
 	TRACE_GFP_EM(THISNODE)			\
-	TRACE_GFP_EM(ACCOUNT)			\
-	TRACE_GFP_EM(ZEROTAGS)
+	TRACE_GFP_EM(ACCOUNT)
 
 #ifdef CONFIG_KASAN_HW_TAGS
 # define TRACE_GFP_FLAGS_KASAN			\
@@ -57,10 +56,13 @@
 #define TRACE_GFP_FLAGS				\
 	TRACE_GFP_FLAGS_GENERAL			\
 	TRACE_GFP_FLAGS_KASAN			\
-	TRACE_GFP_FLAGS_LOCKDEP
+	TRACE_GFP_FLAGS_LOCKDEP			\
+	TRACE_GFP_EM_LAST(ZEROTAGS)
 
 #undef TRACE_GFP_EM
+#undef TRACE_GFP_EM_LAST
 #define TRACE_GFP_EM(a) TRACE_DEFINE_ENUM(___GFP_##a##_BIT);
+#define TRACE_GFP_EM_LAST(a) TRACE_GFP_EM(a)
 
 TRACE_GFP_FLAGS
 
@@ -75,7 +77,9 @@ TRACE_DEFINE_ENUM(___GFP_LAST_BIT);
  * which will allow any updates to be included automatically.
  */
 #undef TRACE_GFP_EM
+#undef TRACE_GFP_EM_LAST
 #define TRACE_GFP_EM(a) gfpflag_string(__GFP_##a),
+#define TRACE_GFP_EM_LAST(a) gfpflag_string(__GFP_##a)
 
 #define __def_gfpflag_names			\
 	gfpflag_string(GFP_TRANSHUGE),		\
@@ -92,8 +96,7 @@ TRACE_DEFINE_ENUM(___GFP_LAST_BIT);
 	gfpflag_string(GFP_DMA),		\
 	gfpflag_string(GFP_DMA32),		\
 	gfpflag_string(__GFP_RECLAIM),		\
-	TRACE_GFP_FLAGS				\
-	{ 0, NULL }
+	TRACE_GFP_FLAGS
 
 #define show_gfp_flags(flags)						\
 	(flags) ? __print_flags(flags, "|", __def_gfpflag_names		\
