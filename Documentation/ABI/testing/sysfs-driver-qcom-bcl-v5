@@ -1,0 +1,10 @@
+What:		/sys/bus/platform/drivers/qcom-bcl-v5/<device>/ibat_limits
+Date:		December 2026
+Contact:	linux-pm@vger.kernel.org
+Description:
+		Read-only PM8150B battery current comparator settings. Four
+		space-separated hexadecimal bytes give the high and too-high
+		codes sampled before driver configuration, followed by the
+		same two codes read at the time of the request. These are
+		thresholds, not instantaneous current readings. The file is
+		present only if the probe-time read succeeded.
