@@ -539,6 +539,22 @@ static void ipa_modem_crashed(struct ipa *ipa)
 	if (ret)
 		dev_err(dev, "error %d stopping modem\n", ret);
 
+out_power_put:
+	(void)pm_runtime_put_autosuspend(dev);
+}
+
+static void ipa_modem_offline(struct ipa *ipa)
+{
+	struct device *dev = ipa->dev;
+	int ret;
+
+	ret = pm_runtime_get_sync(dev);
+	if (ret < 0) {
+		dev_err(dev, "error %d getting power to zero modem memory\n",
+			ret);
+		goto out_power_put;
+	}
+
 	/* Now prepare for the next modem boot */
 	ret = ipa_mem_zero_modem(ipa);
 	if (ret)
@@ -575,6 +591,8 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
 
 	case QCOM_SSR_AFTER_SHUTDOWN:
 		dev_info(dev, "received modem offline event\n");
+		if (ipa->setup_complete)
+			ipa_modem_offline(ipa);
 		break;
 
 	default:
