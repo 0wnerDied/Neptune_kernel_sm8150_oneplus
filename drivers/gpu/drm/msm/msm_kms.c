@@ -8,6 +8,7 @@
 #include <linux/aperture.h>
 #include <linux/iommu.h>
 #include <linux/kthread.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/sched/mm.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -79,7 +80,9 @@ static int msm_irq_install(struct drm_device *dev, unsigned int irq)
 
 	msm_irq_preinstall(dev);
 
-	ret = request_irq(irq, msm_irq, IRQF_PRIME_AFFINE, dev->driver->name, dev);
+	ret = request_irq(irq, msm_irq,
+			  oneplus_sm8150_machine() ? 0 : IRQF_PERF_AFFINE,
+			  dev->driver->name, dev);
 	if (ret)
 		return ret;
 
