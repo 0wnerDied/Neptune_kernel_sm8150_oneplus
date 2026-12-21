@@ -2553,6 +2553,27 @@ static bool highest_priority_algorithm(struct zram *zram, u32 prio)
 	return true;
 }
 
+/*
+ * A dedup entry can represent a single slot. It is safe to replace that
+ * slot with a private object: the read uses the underlying zsmalloc handle
+ * and slot_free() drops only our reference, even if a lookup raced us.
+ * Avoid splitting objects already shared by multiple slots.
+ */
+static bool recompress_skip_dedup(struct zram *zram, unsigned long index)
+{
+#ifdef CONFIG_ZRAM_DEDUP
+	if (test_slot_flag(zram, index, ZRAM_DEDUP)) {
+		const struct zram_dedup_entry *entry;
+
+		if (!test_slot_flag(zram, index, ZRAM_HUGE))
+			return true;
+		entry = (const struct zram_dedup_entry *)get_slot_handle(zram, index);
+		return refcount_read(&entry->refcnt) != 1;
+	}
+#endif
+	return false;
+}
+
 static void scan_slots_for_recompress(struct zram *zram, u32 mode, u32 prio,
 				      struct zram_pp_ctl *ctl)
 {
@@ -2578,10 +2599,8 @@ static void scan_slots_for_recompress(struct zram *zram, u32 mode, u32 prio,
 		    test_slot_flag(zram, index, ZRAM_SAME) ||
 		    test_slot_flag(zram, index, ZRAM_INCOMPRESSIBLE))
 			goto next;
-#ifdef CONFIG_ZRAM_DEDUP
-		if (test_slot_flag(zram, index, ZRAM_DEDUP))
+		if (recompress_skip_dedup(zram, index))
 			goto next;
-#endif
 
 		/* Already compressed with same or higher priority */
 		if (get_slot_comp_priority(zram, index) >= prio)
@@ -2616,10 +2635,9 @@ static int recompress_slot(struct zram *zram, unsigned long index,
 	void *src;
 	int ret = 0;
 
-#ifdef CONFIG_ZRAM_DEDUP
-	if (test_slot_flag(zram, index, ZRAM_DEDUP))
+	if (recompress_skip_dedup(zram, index))
 		return 0;
-#endif
+
 	handle_old = get_slot_handle(zram, index);
 	if (!handle_old)
 		return -EINVAL;
