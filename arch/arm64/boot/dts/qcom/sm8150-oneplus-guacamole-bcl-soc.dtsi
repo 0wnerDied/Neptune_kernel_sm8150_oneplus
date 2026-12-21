@@ -128,6 +128,12 @@
 					hysteresis = <0>;
 					type = "passive";
 				};
+
+				bcl_soc_30: soc-trip3 {
+					temperature = <70>;
+					hysteresis = <0>;
+					type = "passive";
+				};
 			};
 
 			cooling-maps {
@@ -142,6 +148,11 @@
 					cooling-device = <&cpu4 6 6>,
 							 <&cpu7 THERMAL_MAX_LIMIT
 							 THERMAL_MAX_LIMIT>;
+				};
+
+				map-prime-soc30 {
+					trip = <&bcl_soc_30>;
+					cooling-device = <&cpu7 4 4>;
 				};
 			};
 		};
