@@ -2156,6 +2156,8 @@ static int icnss_pm_suspend_noirq(struct device *dev)
 
 	if (!ret)
 		set_bit(ICNSS_PM_SUSPEND_NOIRQ, &priv->state);
+	else if (ret == -EAGAIN)
+		pm_wakeup_dev_event(dev, 250, false);
 
 	return ret;
 }
