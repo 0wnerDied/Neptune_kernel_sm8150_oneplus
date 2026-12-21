@@ -497,20 +497,20 @@ static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
 	int rc;
 
-	rtc_update_irq(rtc_dd->rtc, 1, RTC_IRQF | RTC_AF);
-
-	/* Disable alarm */
+	/* Complete the old alarm before irqwork can arm its successor. */
 	rc = regmap_update_bits(rtc_dd->regmap, regs->alarm_ctrl,
 				regs->alarm_en, 0);
 	if (rc)
-		return IRQ_NONE;
+		dev_err_ratelimited(rtc_dd->rtc->dev.parent,
+				    "Failed to disable RTC alarm: %d\n", rc);
 
-	/* Clear alarm status */
 	rc = regmap_write_bits(rtc_dd->regmap, regs->alarm_ctrl2,
 			       PM8xxx_RTC_ALARM_CLEAR, PM8xxx_RTC_ALARM_CLEAR);
 	if (rc)
-		return IRQ_NONE;
+		dev_err_ratelimited(rtc_dd->rtc->dev.parent,
+				    "Failed to acknowledge RTC alarm: %d\n", rc);
 
+	rtc_update_irq(rtc_dd->rtc, 1, RTC_IRQF | RTC_AF);
 	return IRQ_HANDLED;
 }
 
