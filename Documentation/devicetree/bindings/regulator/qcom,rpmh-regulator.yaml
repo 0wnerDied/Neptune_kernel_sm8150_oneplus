@@ -152,7 +152,15 @@ properties:
         description:
           Aggregate active consumer load at which the PM8150L bobc1 resource
           switches from automatic mode to forced PWM.
+      qcom,sleep-pfm-load-threshold-microamp:
+        minimum: 1
+        maximum: 2147483646
+        description:
+          PM8150L bobc1 load at which the sleep vote changes from pass
+          through to PFM. The active-only client keeps the awake vote
+          at AUTO below the PWM threshold. Both sets use PWM above it.
     dependencies:
+      qcom,sleep-pfm-load-threshold-microamp: [ qcom,pwm-load-threshold-microamp ]
       qcom,pwm-load-threshold-microamp: [ regulator-allow-set-load ]
       regulator-allow-set-load: [ regulator-allowed-modes ]
 
@@ -201,6 +209,7 @@ allOf:
           properties:
             qcom,extra-vrm-vote-microvolt: false
             qcom,pwm-load-threshold-microamp: false
+            qcom,sleep-pfm-load-threshold-microamp: false
 
   - if:
       properties:
