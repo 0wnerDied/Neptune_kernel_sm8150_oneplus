@@ -6,6 +6,7 @@
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
@@ -536,12 +537,34 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 	msm_mdss->irq_controller.parent_irq = irq;
 	/* Firmware can leave the level-triggered line asserted before DPU binds. */
 	msm_mdss->irq_controller.boot_irq_pending = oneplus_sm8150_machine();
-	ret = devm_request_irq(&pdev->dev, irq, msm_mdss_irq,
-			       IRQF_NO_AUTOEN | IRQF_NO_THREAD | IRQF_PERF_AFFINE,
-			       dev_name(&pdev->dev), msm_mdss);
-	if (ret) {
-		irq_domain_remove(msm_mdss->irq_controller.domain);
-		return ERR_PTR(ret);
+	if (oneplus_sm8150_machine()) {
+		struct cpumask mask;
+		unsigned int cpu;
+
+		ret = devm_request_irq(&pdev->dev, irq, msm_mdss_irq,
+				       IRQF_NO_AUTOEN | IRQF_NO_THREAD |
+				       IRQF_NOBALANCING,
+				       dev_name(&pdev->dev), msm_mdss);
+		if (ret) {
+			irq_domain_remove(msm_mdss->irq_controller.domain);
+			return ERR_PTR(ret);
+		}
+
+		cpumask_clear(&mask);
+		for (cpu = 0; cpu < 4 && cpu < nr_cpu_ids; cpu++)
+			cpumask_set_cpu(cpu, &mask);
+		cpumask_and(&mask, &mask, cpu_online_mask);
+		if (!cpumask_empty(&mask))
+			irq_set_affinity(irq, &mask);
+	} else {
+		ret = devm_request_irq(&pdev->dev, irq, msm_mdss_irq,
+				       IRQF_NO_AUTOEN | IRQF_NO_THREAD |
+				       IRQF_PERF_AFFINE,
+				       dev_name(&pdev->dev), msm_mdss);
+		if (ret) {
+			irq_domain_remove(msm_mdss->irq_controller.domain);
+			return ERR_PTR(ret);
+		}
 	}
 
 	pm_runtime_enable(&pdev->dev);
