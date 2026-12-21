@@ -2,6 +2,7 @@
 CFLAGS_rpmh-rsc.o := -I$(src)
 CFLAGS_qcom_aoss.o := -I$(src)
 obj-$(CONFIG_ARCH_QCOM) += oneplus-sm8150.o oneplus-rq-stats.o
+obj-$(CONFIG_ONEPLUS_SM8150_ICE_MEMORY) += oneplus-ice-memory.o
 obj-$(CONFIG_QCOM_AOSS_QMP) +=	qcom_aoss.o
 obj-$(CONFIG_QCOM_GENI_SE) +=	qcom-geni-se.o
 obj-$(CONFIG_QCOM_COMMAND_DB) += cmd-db.o

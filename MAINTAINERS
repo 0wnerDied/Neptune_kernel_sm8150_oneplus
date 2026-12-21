@@ -20479,6 +20479,7 @@ ONEPLUS SM8150 BOARD SUPPORT
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
 F:	Documentation/ABI/testing/sysfs-pwr-on-off-reason
+F:	drivers/soc/qcom/oneplus-ice-memory.c
 F:	drivers/soc/qcom/oneplus-rq-stats.c
 F:	drivers/soc/qcom/oneplus-sm8150.c
 F:	drivers/usb/gadget/function/f_cdev.c

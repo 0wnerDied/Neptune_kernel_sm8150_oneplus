@@ -49,6 +49,27 @@ static inline struct input_dev *oneplus_sm8150_pon_input(struct device *parent)
 }
 #endif
 
+#ifdef CONFIG_ONEPLUS_SM8150_ICE_MEMORY
+struct cred;
+void oneplus_ice_memory_probe_rom(void);
+bool oneplus_ice_memory_active(void);
+void oneplus_ice_memory_on_initial_policy_load(void);
+void selinux_oneplus_ice_set_cred_sid(struct cred *cred, u32 sid);
+#else
+static inline void oneplus_ice_memory_probe_rom(void)
+{
+}
+
+static inline bool oneplus_ice_memory_active(void)
+{
+	return false;
+}
+
+static inline void oneplus_ice_memory_on_initial_policy_load(void)
+{
+}
+#endif
+
 #ifdef CONFIG_ZRAM_ONEPLUS_VBSWAP
 bool oneplus_vbswap_reclaim_ok(void);
 #else
