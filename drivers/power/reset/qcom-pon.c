@@ -57,7 +57,7 @@ struct qcom_pon {
 	long reason_shift;
 	u32 bootloader_magic;
 	bool system_reset;
-	u8 pon_reason;
+	u8 reasons[PON_GEN2_S3_RESET_REASON - PON_GEN2_REASON1 + 1];
 	u8 poff_base;
 	u16 poff_reason;
 	struct ctl_table_header *reason_sysctl;
@@ -336,7 +336,7 @@ static ssize_t pwron_reason_show(struct kobject *kobj, struct kobj_attribute *at
 		if (!pon)
 			continue;
 
-		bits = pon->pon_reason;
+		bits = pon->reasons[0];
 		len += sysfs_emit_at(buf, len,
 				     "PMIC@SID%d PON_REASON1 regs :[0x%lx] and Power-on reason: ",
 				     sid, bits);
@@ -382,9 +382,29 @@ static ssize_t pwroff_reason_show(struct kobject *kobj, struct kobj_attribute *a
 
 static struct kobj_attribute pwroff_reason_attr = __ATTR_RO(pwroff_reason);
 
+/* Report the boot-time latch snapshot, including simultaneous causes. */
+static ssize_t raw_reasons_show(struct kobject *kobj, struct kobj_attribute *attr,
+				char *buf)
+{
+	int len = 0;
+
+	guard(mutex)(&qcom_pon_lock);
+	for (int sid = 0; sid < ARRAY_SIZE(qcom_pon_sources); sid++) {
+		const struct qcom_pon *pon = qcom_pon_sources[sid];
+
+		if (pon)
+			len += sysfs_emit_at(buf, len, "%d %*ph\n", sid,
+					     (int)sizeof(pon->reasons), pon->reasons);
+	}
+	return len;
+}
+
+static struct kobj_attribute raw_reasons_attr = __ATTR_RO(raw_reasons);
+
 static const struct attribute * const qcom_pon_reason_attrs[] = {
 	&pwron_reason_attr.attr,
 	&pwroff_reason_attr.attr,
+	&raw_reasons_attr.attr,
 	NULL,
 };
 
@@ -409,7 +429,7 @@ static int qcom_pon_register_reasons(struct qcom_pon *pon, const u8 *reason)
 	if (sid >= ARRAY_SIZE(qcom_pon_sources))
 		return -EINVAL;
 
-	pon->pon_reason = reason[0];
+	memcpy(pon->reasons, reason, sizeof(pon->reasons));
 	/* OFF_REASON selects the valid Gen2 bank in the vendor index space. */
 	if (reason[7] & BIT(7)) {
 		pon->poff_reason = reason[5];
@@ -435,7 +455,7 @@ static int qcom_pon_register_reasons(struct qcom_pon *pon, const u8 *reason)
 		return ret;
 
 	/* Android numbers boot sources from one, including RTC at three. */
-	qcom_pon_boot_reason = ffs(pon->pon_reason);
+	qcom_pon_boot_reason = ffs(pon->reasons[0]);
 	qcom_pon_cold_boot = !reason[2];
 	pon->reason_sysctl = register_sysctl("kernel", qcom_pon_sysctls);
 	if (IS_ENABLED(CONFIG_SYSCTL) && !pon->reason_sysctl)

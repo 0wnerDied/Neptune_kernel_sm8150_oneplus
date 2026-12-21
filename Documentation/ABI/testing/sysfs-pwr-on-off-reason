@@ -18,3 +18,12 @@ Description:
 		Power-off, fault and stage 3 reset banks start at indices
 		0, 16 and 32 respectively. A missing bank or an empty mask
 		reports an unknown reason.
+
+What:		/sys/pwr_on_off_reason/raw_reasons
+Date:		December 2026
+Contact:	0wnerDied <l7z@0b1t.tech>
+Description:
+		One line per OnePlus 7 Gen2 PMIC. A decimal SPMI slave ID
+		is followed by eleven space-separated hexadecimal bytes from
+		PON offsets 0xc0 through 0xca in ascending order. The data is
+		captured once at probe. Reading it does not touch the PMIC.
