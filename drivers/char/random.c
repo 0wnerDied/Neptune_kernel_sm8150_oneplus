@@ -819,6 +819,8 @@ static int __init parse_trust_bootloader(char *arg)
 early_param("random.trust_cpu", parse_trust_cpu);
 early_param("random.trust_bootloader", parse_trust_bootloader);
 
+static ktime_t random_last_suspend_reseed;
+
 static int random_pm_notification(struct notifier_block *nb, unsigned long action, void *data)
 {
 	unsigned long flags, entropy = random_get_entropy();
@@ -838,8 +840,15 @@ static int random_pm_notification(struct notifier_block *nb, unsigned long actio
 	if (crng_ready() && (action == PM_RESTORE_PREPARE ||
 	    (action == PM_POST_SUSPEND && !IS_ENABLED(CONFIG_PM_AUTOSLEEP) &&
 	     !IS_ENABLED(CONFIG_PM_USERSPACE_AUTOSLEEP)))) {
-		crng_reseed(NULL);
-		pr_notice("crng reseeded on system resumption\n");
+		if (action == PM_RESTORE_PREPARE ||
+		    !random_last_suspend_reseed ||
+		    ktime_after(stamps[1],
+				ktime_add(random_last_suspend_reseed,
+					  ktime_set(60, 0)))) {
+			random_last_suspend_reseed = stamps[1];
+			crng_reseed(NULL);
+			pr_notice("crng reseeded on system resumption\n");
+		}
 	}
 	return 0;
 }
