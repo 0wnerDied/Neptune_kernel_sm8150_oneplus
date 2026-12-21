@@ -1340,13 +1340,14 @@ static void gsi_isr_gp_int1(struct gsi *gsi)
 	 *
 	 * It is recommended that we halt the modem channels we allocated
 	 * when shutting down, but it's possible the channel isn't running
-	 * at the time we issue the HALT command.  We'll get an error in
-	 * that case, but it's harmless (the channel is already halted).
-	 * Similarly, we could get an error back when updating flow control
-	 * on a channel because it's not in the proper state.
+	 * or was never allocated by the modem at the time we issue the HALT
+	 * command.  We'll get an error in those cases, but it's harmless
+	 * (the channel is already halted or unallocated).  Similarly, we
+	 * could get an error back when updating flow control on a channel
+	 * because it's not in the proper state.
 	 *
-	 * In either case, we silently ignore a INCORRECT_CHANNEL_STATE
-	 * error if we receive it.
+	 * In these cases, we silently ignore INCORRECT_CHANNEL_STATE and
+	 * INCORRECT_CHANNEL errors if we receive them.
 	 */
 	reg = gsi_reg(gsi, CNTXT_SCRATCH_0);
 	val = ioread32(gsi->virt + reg_offset(reg));
@@ -1355,6 +1356,7 @@ static void gsi_isr_gp_int1(struct gsi *gsi)
 	switch (result) {
 	case GENERIC_EE_SUCCESS:
 	case GENERIC_EE_INCORRECT_CHANNEL_STATE:
+	case GENERIC_EE_INCORRECT_CHANNEL:
 		gsi->result = 0;
 		break;
 
