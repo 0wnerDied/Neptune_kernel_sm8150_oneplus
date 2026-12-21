@@ -147,6 +147,9 @@ struct zram {
 	unsigned long limit_pages;
 
 	struct zram_stats stats;
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	unsigned long recompress_cursor;
+#endif
 	/*
 	 * This is the limit on amount of *uncompressed* worth of data
 	 * we can store in a disk.
