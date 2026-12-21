@@ -263,23 +263,29 @@ struct binder_transaction_log {
 static struct binder_transaction_log binder_transaction_log;
 static struct binder_transaction_log binder_transaction_log_failed;
 
-static struct binder_transaction_log_entry *binder_transaction_log_add(
-	struct binder_transaction_log *log)
+/*
+ * A single transaction can sleep while more than a full ring of other
+ * transactions completes. Reserve a slot only for the final copy. The
+ * caller's private snapshot is also the source for the failed log.
+ */
+static void binder_transaction_log_publish(struct binder_transaction_log *log,
+					   const struct binder_transaction_log_entry *entry)
 {
-	struct binder_transaction_log_entry *e;
-	unsigned int cur = atomic_inc_return(&log->cur);
+	struct binder_transaction_log_entry *slot;
+	unsigned int cur;
 
+	guard(preempt)();
+	cur = atomic_inc_return(&log->cur);
 	if (cur >= ARRAY_SIZE(log->entry))
-		log->full = true;
-	e = &log->entry[cur % ARRAY_SIZE(log->entry)];
-	WRITE_ONCE(e->debug_id_done, 0);
-	/*
-	 * write-barrier to synchronize access to e->debug_id_done.
-	 * We make sure the initialized 0 value is seen before
-	 * callers overwrite the remaining fields.
-	 */
+		WRITE_ONCE(log->full, true);
+
+	slot = &log->entry[cur % ARRAY_SIZE(log->entry)];
+	WRITE_ONCE(slot->debug_id_done, 0);
+	/* Invalidate the old entry before replacing its fields. */
 	smp_wmb();
-	return e;
+	*slot = *entry;
+	/* Publish all fields before marking this slot complete. */
+	smp_store_release(&slot->debug_id_done, entry->debug_id);
 }
 
 enum binder_deferred_state {
@@ -3338,7 +3344,7 @@ static void binder_transaction(struct binder_proc *proc,
 	struct binder_thread *target_thread = NULL;
 	struct binder_node *target_node = NULL;
 	struct binder_transaction *in_reply_to = NULL;
-	struct binder_transaction_log_entry *e;
+	struct binder_transaction_log_entry entry = {};
 	uint32_t return_error = 0;
 	uint32_t return_error_param = 0;
 	uint32_t return_error_line = 0;
@@ -3355,21 +3361,14 @@ static void binder_transaction(struct binder_proc *proc,
 				(uintptr_t)tr->data.ptr.buffer;
 	bool is_nested = false;
 
-	e = binder_transaction_log_add(&binder_transaction_log);
-	e->debug_id = t_debug_id;
-	e->call_type = reply ? 2 : !!(tr->flags & TF_ONE_WAY);
-	e->from_proc = proc->pid;
-	e->from_thread = thread->pid;
-	e->target_handle = tr->target.handle;
-	e->to_proc = 0;
-	e->to_thread = 0;
-	e->to_node = 0;
-	e->data_size = tr->data_size;
-	e->offsets_size = tr->offsets_size;
-	e->return_error = 0;
-	e->return_error_param = 0;
-	e->return_error_line = 0;
-	strscpy(e->context_name, proc->context->name, BINDERFS_MAX_NAME);
+	entry.debug_id = t_debug_id;
+	entry.call_type = reply ? 2 : !!(tr->flags & TF_ONE_WAY);
+	entry.from_proc = proc->pid;
+	entry.from_thread = thread->pid;
+	entry.target_handle = tr->target.handle;
+	entry.data_size = tr->data_size;
+	entry.offsets_size = tr->offsets_size;
+	strscpy(entry.context_name, proc->context->name, BINDERFS_MAX_NAME);
 
 	binder_inner_proc_lock(proc);
 	binder_set_extended_error(&thread->ee, t_debug_id, BR_OK, 0);
@@ -3511,7 +3510,7 @@ static void binder_transaction(struct binder_proc *proc,
 			return_error_line = __LINE__;
 			goto err_dead_binder;
 		}
-		e->to_node = target_node->debug_id;
+		entry.to_node = target_node->debug_id;
 		if (WARN_ON(proc == target_proc)) {
 			binder_txn_error("%d:%d self transactions not allowed\n",
 				thread->pid, proc->pid);
@@ -3604,8 +3603,8 @@ static void binder_transaction(struct binder_proc *proc,
 	t->to_proc = target_proc;
 	t->to_thread = target_thread;
 	if (target_thread)
-		e->to_thread = target_thread->pid;
-	e->to_proc = target_proc->pid;
+		entry.to_thread = target_thread->pid;
+	entry.to_proc = target_proc->pid;
 
 	if (likely(binder_work_cache))
 		tcomplete = kmem_cache_zalloc(binder_work_cache, GFP_KERNEL);
@@ -4132,12 +4131,7 @@ static void binder_transaction(struct binder_proc *proc,
 	binder_proc_dec_tmpref(target_proc);
 	if (target_node)
 		binder_dec_node_tmpref(target_node);
-	/*
-	 * write barrier to synchronize with initialization
-	 * of log entry
-	 */
-	smp_wmb();
-	WRITE_ONCE(e->debug_id_done, t_debug_id);
+	binder_transaction_log_publish(&binder_transaction_log, &entry);
 	return;
 
 err_dead_proc_or_thread:
@@ -4201,22 +4195,11 @@ err_alloc_t_failed:
 	if (target_proc)
 		binder_proc_dec_tmpref(target_proc);
 
-	{
-		struct binder_transaction_log_entry *fe;
-
-		e->return_error = return_error;
-		e->return_error_param = return_error_param;
-		e->return_error_line = return_error_line;
-		fe = binder_transaction_log_add(&binder_transaction_log_failed);
-		*fe = *e;
-		/*
-		 * write barrier to synchronize with initialization
-		 * of log entry
-		 */
-		smp_wmb();
-		WRITE_ONCE(e->debug_id_done, t_debug_id);
-		WRITE_ONCE(fe->debug_id_done, t_debug_id);
-	}
+	entry.return_error = return_error;
+	entry.return_error_param = return_error_param;
+	entry.return_error_line = return_error_line;
+	binder_transaction_log_publish(&binder_transaction_log, &entry);
+	binder_transaction_log_publish(&binder_transaction_log_failed, &entry);
 
 	BUG_ON(thread->return_error.cmd != BR_OK);
 	if (in_reply_to) {
@@ -7372,14 +7355,15 @@ static int transaction_log_show(struct seq_file *m, void *unused)
 {
 	struct binder_transaction_log *log = m->private;
 	unsigned int log_cur = atomic_read(&log->cur);
+	bool full = READ_ONCE(log->full);
 	unsigned int count;
 	unsigned int cur;
 	int i;
 
 	count = log_cur + 1;
-	cur = count < ARRAY_SIZE(log->entry) && !log->full ?
+	cur = count < ARRAY_SIZE(log->entry) && !full ?
 		0 : count % ARRAY_SIZE(log->entry);
-	if (count > ARRAY_SIZE(log->entry) || log->full)
+	if (count > ARRAY_SIZE(log->entry) || full)
 		count = ARRAY_SIZE(log->entry);
 	for (i = 0; i < count; i++) {
 		unsigned int index = cur++ % ARRAY_SIZE(log->entry);
