@@ -2671,6 +2671,7 @@ static int recompress_slot(struct zram *zram, unsigned long index,
 	 * the page below the threshold, because we still spent resources
 	 * on it.
 	 */
+	zram->stats.recomp_attempts++;
 	if (*num_recomp_pages)
 		*num_recomp_pages -= 1;
 
@@ -2724,11 +2725,22 @@ static int recompress_slot(struct zram *zram, unsigned long index,
 	set_slot_handle(zram, index, handle_new);
 	set_slot_size(zram, index, comp_len_new);
 	set_slot_comp_priority(zram, index, prio);
+	zram->stats.recomp_replaced++;
+	zram->stats.recomp_bytes += comp_len_old - comp_len_new;
 
 	atomic64_add(comp_len_new, &zram->stats.compr_data_size);
 	atomic64_inc(&zram->stats.pages_stored);
 
 	return 0;
+}
+
+static ssize_t recomp_stat_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+
+	guard(rwsem_read)(&zram->dev_lock);
+	return sysfs_emit(buf, "%llu %llu %llu\n", zram->stats.recomp_attempts,
+			  zram->stats.recomp_replaced, zram->stats.recomp_bytes);
 }
 
 static ssize_t recompress_store(struct device *dev,
@@ -3221,6 +3233,7 @@ static DEVICE_ATTR_RW(compressed_writeback);
 #ifdef CONFIG_ZRAM_MULTI_COMP
 static DEVICE_ATTR_RW(recomp_algorithm);
 static DEVICE_ATTR_WO(recompress);
+static DEVICE_ATTR_RO(recomp_stat);
 #endif
 #ifdef CONFIG_ZRAM_DEDUP
 static DEVICE_ATTR_RO(dedup_stat);
@@ -3252,6 +3265,7 @@ static struct attribute *zram_disk_attrs[] = {
 #ifdef CONFIG_ZRAM_MULTI_COMP
 	&dev_attr_recomp_algorithm.attr,
 	&dev_attr_recompress.attr,
+	&dev_attr_recomp_stat.attr,
 #endif
 #ifdef CONFIG_ZRAM_DEDUP
 	&dev_attr_dedup_stat.attr,
