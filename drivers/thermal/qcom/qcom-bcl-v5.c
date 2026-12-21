@@ -14,6 +14,7 @@
 #define BCL_IRQ_STATUS		0x08
 #define BCL_MONITOR_CTL		0x46
 #define BCL_MONITOR_EN		BIT(7)
+#define BCL_VBAT_ADC_LOW	0x48
 #define BCL_IBAT_HIGH		0x4b
 #define BCL_VBAT_READ		0x76
 #define BCL_IBAT_READ		0x86
@@ -158,6 +159,49 @@ static const struct attribute_group qcom_bcl_group = {
 	.attrs = qcom_bcl_attrs,
 };
 
+struct qcom_bcl_voltage_trip {
+	struct thermal_zone_device *tz;
+	int mv;
+};
+
+static int qcom_bcl_update_voltage_trip(struct thermal_trip *trip, void *data)
+{
+	struct qcom_bcl_voltage_trip *voltage = data;
+
+	if (!(trip->flags & THERMAL_TRIP_FLAG_LOW))
+		return -EINVAL;
+
+	thermal_zone_set_trip_temp(voltage->tz, trip, voltage->mv);
+	return 0;
+}
+
+static int qcom_bcl_read_voltage_trip(struct qcom_bcl *bcl,
+				      struct thermal_zone_device *tz, unsigned int index)
+{
+	struct qcom_bcl_voltage_trip voltage = { .tz = tz };
+	unsigned int val;
+	int ret;
+
+	ret = regmap_read(bcl->regmap, bcl->base + BCL_VBAT_ADC_LOW + index, &val);
+	if (ret)
+		return ret;
+
+	/* Level 0 uses a half ADC step. The other two are comparators. */
+	if (!index)
+		voltage.mv = val * BCL_VBAT_STEP_UV / 2000;
+	else
+		voltage.mv = min(2250U + val * 25, 3600U);
+
+	if (voltage.mv < 2000 || voltage.mv > 3600)
+		return -ERANGE;
+
+	ret = thermal_zone_for_each_trip(tz, qcom_bcl_update_voltage_trip, &voltage);
+	if (!ret)
+		thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
+
+	return ret;
+}
+
 static int qcom_bcl_get_level(struct thermal_zone_device *tz, int *temp)
 {
 	struct qcom_bcl_level *level = thermal_zone_device_priv(tz);
@@ -258,7 +302,11 @@ static int qcom_bcl_probe(struct platform_device *pdev)
 			continue;
 		}
 
-		if (program_ibat && i < BCL_FIRST_VBAT) {
+		if (i >= BCL_FIRST_VBAT) {
+			ret = qcom_bcl_read_voltage_trip(bcl, tz, i - BCL_FIRST_VBAT);
+			if (ret)
+				dev_warn(dev, "using DT voltage trip for ADC %d: %d\n", i, ret);
+		} else if (program_ibat) {
 			ret = thermal_zone_for_each_trip(tz, qcom_bcl_ibat_trip, &limits[i]);
 			if (ret)
 				limits[i] = 0;
