@@ -17283,8 +17283,10 @@ F:	Documentation/admin-guide/mm/multigen_lru.rst
 F:	Documentation/mm/multigen_lru.rst
 F:	include/linux/mm_inline.h
 F:	include/linux/mmzone.h
+F:	include/linux/zswapd.h
 F:	mm/vmscan.c
 F:	mm/workingset.c
+F:	mm/zswapd.c
 
 MEMORY MANAGEMENT - MIGRATION
 M:	Andrew Morton <akpm@linux-foundation.org>
