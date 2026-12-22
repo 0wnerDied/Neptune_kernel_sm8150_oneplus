@@ -108,6 +108,7 @@
 #include "wlan_hdd_spectralscan.h"
 #include "wlan_ipa_ucfg_api.h"
 #include <wlan_cfg80211_mc_cp_stats.h>
+#include <drm/panel-samsung-oneplus.h>
 #include <wlan_cp_stats_mc_ucfg_api.h>
 #include "wlan_tdls_cfg_api.h"
 #include <wlan_hdd_bss_transition.h>
@@ -7535,6 +7536,23 @@ static int hdd_config_fine_time_measurement(struct hdd_adapter *adapter,
 	return 0;
 }
 
+static u32 hdd_clamp_panel_modulated_dtim(struct hdd_adapter *adapter,
+					  u32 modulated_dtim)
+{
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
+
+	if (hdd_ctx &&
+	    atomic_read(&hdd_ctx->panel_state) != MSM_DPU_PANEL_ON &&
+	    modulated_dtim <= 1) {
+		u32 panel_dtim = ucfg_pmo_get_sta_mod_dtim(hdd_ctx->psoc);
+
+		return max_t(u32, modulated_dtim, panel_dtim ?: 3);
+	}
+#endif
+	return modulated_dtim;
+}
+
 static int hdd_config_modulated_dtim(struct hdd_adapter *adapter,
 				     const struct nlattr *attr)
 {
@@ -7542,7 +7560,8 @@ static int hdd_config_modulated_dtim(struct hdd_adapter *adapter,
 	uint32_t modulated_dtim;
 	QDF_STATUS status;
 
-	modulated_dtim = nla_get_u32(attr);
+	modulated_dtim = hdd_clamp_panel_modulated_dtim(adapter,
+							nla_get_u32(attr));
 
 	vdev = hdd_objmgr_get_vdev(adapter);
 	if (!vdev)
