@@ -5277,6 +5277,7 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
 #endif
 
 #ifdef CONFIG_SCHEDTUNE_COMPAT
+	p->in_top_app = false;
 	p->frame_rtg_role = FRAME_RTG_ROLE_NONE;
 	p->rtg_queued_cluster = 0;
 	atomic_set(&p->frame_rtg_binder, 0);
@@ -5618,6 +5619,7 @@ void sched_post_fork(struct task_struct *p)
 {
 	sched_mm_cid_fork(p);
 	uclamp_post_fork(p);
+	frame_rtg_on_cgroup_attach(p, schedtune_compat_is_top_app(p));
 	scx_post_fork(p);
 }
 

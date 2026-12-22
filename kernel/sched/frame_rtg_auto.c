@@ -14,6 +14,7 @@
 #include <linux/frame_rtg.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/sched.h>
 #include <linux/sched/vip.h>
 #include <linux/spinlock.h>
@@ -37,7 +38,6 @@ enum frame_rtg_state {
 
 static DEFINE_RAW_SPINLOCK(rtg_lock);
 static atomic_t rtg_display_active = ATOMIC_INIT(1);
-static atomic_t active_top_tgid = ATOMIC_INIT(0);
 static atomic_t rtg_cluster_nr[FRAME_RTG_NR_CLUSTERS] = {
 	ATOMIC_INIT(0),
 	ATOMIC_INIT(0),
@@ -109,7 +109,6 @@ enum frame_rtg_cluster frame_rtg_preferred_cluster(void)
 bool frame_rtg_task_active(const struct task_struct *p)
 {
 	u8 role;
-	pid_t top;
 
 	if (!atomic_read(&rtg_display_active))
 		return false;
@@ -124,33 +123,40 @@ bool frame_rtg_task_active(const struct task_struct *p)
 	if (likely(!role))
 		return false;
 
-	top = atomic_read(&active_top_tgid);
-	return top != 0 && p->tgid == top;
+	if (READ_ONCE(p->in_top_app))
+		return true;
+
+	return guacamole_interaction_active() &&
+	       schedtune_compat_is_foreground((struct task_struct *)p);
 }
 EXPORT_SYMBOL_GPL(frame_rtg_task_active);
 
 bool frame_rtg_task_is_ui(const struct task_struct *p)
 {
-	pid_t top;
-
 	if (unlikely(p->flags & PF_KTHREAD))
 		return false;
 
 	if (READ_ONCE(p->frame_rtg_role) != FRAME_RTG_ROLE_UI)
 		return false;
 
-	top = atomic_read(&active_top_tgid);
-	return top != 0 && p->tgid == top;
+	if (READ_ONCE(p->in_top_app))
+		return true;
+
+	return guacamole_interaction_active() &&
+	       schedtune_compat_is_foreground((struct task_struct *)p);
 }
 
 void frame_rtg_on_cgroup_attach(struct task_struct *p, bool is_top_app)
 {
+	bool top, fg;
+
 	if (p->flags & PF_KTHREAD)
 		return;
 
-	if (is_top_app) {
+	top = is_top_app || schedtune_compat_is_top_app(p);
+	WRITE_ONCE(p->in_top_app, top);
+	if (top) {
 		if (p->pid == p->tgid) {
-			atomic_set(&active_top_tgid, p->tgid);
 			WRITE_ONCE(p->frame_rtg_role, FRAME_RTG_ROLE_UI);
 			vip_set_static(p, true);
 		} else if (frame_rtg_match_render_comm(p->comm)) {
@@ -164,18 +170,25 @@ void frame_rtg_on_cgroup_attach(struct task_struct *p, bool is_top_app)
 		return;
 	}
 
-	if (READ_ONCE(p->frame_rtg_role) != FRAME_RTG_ROLE_NONE) {
+	fg = schedtune_compat_is_foreground(p);
+	if (fg) {
+		if (p->pid == p->tgid)
+			WRITE_ONCE(p->frame_rtg_role, FRAME_RTG_ROLE_UI);
+		else if (frame_rtg_match_render_comm(p->comm))
+			WRITE_ONCE(p->frame_rtg_role, FRAME_RTG_ROLE_RENDER);
+		else
+			WRITE_ONCE(p->frame_rtg_role, FRAME_RTG_ROLE_NONE);
+	} else if (READ_ONCE(p->frame_rtg_role) != FRAME_RTG_ROLE_NONE) {
 		WRITE_ONCE(p->frame_rtg_role, FRAME_RTG_ROLE_NONE);
-		if (!vip_comm_is_static(p->comm))
-			vip_set_static(p, false);
 	}
-	if (p->pid == p->tgid)
-		atomic_cmpxchg(&active_top_tgid, p->tgid, 0);
+
+	if (!vip_comm_is_static(p->comm))
+		vip_set_static(p, false);
 }
 
 void frame_rtg_on_set_comm(struct task_struct *p)
 {
-	pid_t top;
+	bool in_top, is_fg;
 
 	if (p->flags & PF_KTHREAD)
 		return;
@@ -183,10 +196,12 @@ void frame_rtg_on_set_comm(struct task_struct *p)
 	if (p->pid == p->tgid)
 		return;
 
-	top = atomic_read(&active_top_tgid);
-	if (top && p->tgid == top && frame_rtg_match_render_comm(p->comm)) {
+	in_top = READ_ONCE(p->in_top_app);
+	is_fg = !in_top && schedtune_compat_is_foreground(p);
+	if ((in_top || is_fg) && frame_rtg_match_render_comm(p->comm)) {
 		WRITE_ONCE(p->frame_rtg_role, FRAME_RTG_ROLE_RENDER);
-		vip_set_static(p, true);
+		if (in_top)
+			vip_set_static(p, true);
 	} else if (READ_ONCE(p->frame_rtg_role) == FRAME_RTG_ROLE_RENDER) {
 		WRITE_ONCE(p->frame_rtg_role, FRAME_RTG_ROLE_NONE);
 		if (!vip_comm_is_static(p->comm))
@@ -398,8 +413,7 @@ void frame_rtg_on_vblank(unsigned int vrefresh)
 	now = ktime_get_mono_fast_ns();
 	raw_spin_lock_irqsave(&rtg_lock, flags);
 	frame_rtg_update_vrefresh_locked(vrefresh);
-	if (atomic_read(&active_top_tgid) &&
-	    (atomic64_read(&rtg_curr_window_exec) || frame_rtg_any_runnable()))
+	if (atomic64_read(&rtg_curr_window_exec) || frame_rtg_any_runnable())
 		frame_rtg_roll_window_locked(now, FRAME_RTG_START);
 	else
 		frame_rtg_roll_window_locked(now, FRAME_RTG_IDLE);
