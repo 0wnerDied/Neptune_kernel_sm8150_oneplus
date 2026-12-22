@@ -580,6 +580,7 @@ struct ufs_clk_scaling {
 	bool is_busy_started;
 	bool is_suspended;
 	bool suspend_on_no_request;
+	bool rt_boost_pending;
 };
 
 #define UFS_EVENT_HIST_LENGTH 8

@@ -1579,6 +1579,7 @@ static void ufshcd_clk_scaling_suspend_work(struct work_struct *work)
 
 		hba->clk_scaling.is_suspended = true;
 		hba->clk_scaling.window_start_t = 0;
+		hba->clk_scaling.rt_boost_pending = false;
 	}
 
 	devfreq_suspend_device(hba->devfreq);
@@ -1588,15 +1589,30 @@ static void ufshcd_clk_scaling_resume_work(struct work_struct *work)
 {
 	struct ufs_hba *hba = container_of(work, struct ufs_hba,
 					   clk_scaling.resume_work);
+	bool was_suspended = false;
+	bool do_boost = false;
 
 	scoped_guard(spinlock_irqsave, &hba->clk_scaling.lock)
 	{
-		if (!hba->clk_scaling.is_suspended)
-			return;
-		hba->clk_scaling.is_suspended = false;
+		if (hba->clk_scaling.is_suspended) {
+			hba->clk_scaling.is_suspended = false;
+			was_suspended = true;
+		}
+		if (hba->clk_scaling.rt_boost_pending &&
+		    hba->clk_scaling.is_enabled &&
+		    !hba->pm_op_in_progress)
+			do_boost = true;
 	}
 
-	devfreq_resume_device(hba->devfreq);
+	if (was_suspended)
+		devfreq_resume_device(hba->devfreq);
+
+	if (do_boost && hba->devfreq) {
+		mutex_lock(&hba->devfreq->lock);
+		if (!hba->devfreq->stop_polling)
+			update_devfreq(hba->devfreq);
+		mutex_unlock(&hba->devfreq->lock);
+	}
 }
 
 static bool ufshcd_clks_active_for_scaling(struct ufs_hba *hba)
@@ -1757,6 +1773,12 @@ start_window:
 		scaling->is_busy_started = false;
 	}
 
+	if (scaling->rt_boost_pending) {
+		scaling->rt_boost_pending = false;
+		stat->total_time = stat->total_time ?: 1;
+		stat->busy_time = stat->total_time;
+	}
+
 	return 0;
 }
 
@@ -1827,6 +1849,7 @@ static void ufshcd_suspend_clkscaling(struct ufs_hba *hba)
 
 	scoped_guard(spinlock_irqsave, &hba->clk_scaling.lock)
 	{
+		hba->clk_scaling.rt_boost_pending = false;
 		if (!hba->clk_scaling.is_suspended) {
 			suspend = true;
 			hba->clk_scaling.is_suspended = true;
@@ -2310,7 +2333,8 @@ static void ufshcd_exit_clk_gating(struct ufs_hba *hba)
 	destroy_workqueue(hba->clk_gating.clk_gating_workq);
 }
 
-static void ufshcd_clk_scaling_start_busy(struct ufs_hba *hba)
+static void ufshcd_clk_scaling_start_busy(struct ufs_hba *hba, bool is_rt,
+					  unsigned int bytes)
 {
 	bool queue_resume_work = false;
 	ktime_t curr_t;
@@ -2327,6 +2351,13 @@ static void ufshcd_clk_scaling_start_busy(struct ufs_hba *hba)
 
 	if (!hba->clk_scaling.is_enabled || hba->pm_op_in_progress)
 		return;
+
+	if (is_rt && (bytes >= SZ_32K || hba->clk_scaling.active_reqs > 1) &&
+	    hba->pwr_info.gear_rx < UFS_HS_G4 &&
+	    !hba->clk_scaling.rt_boost_pending) {
+		hba->clk_scaling.rt_boost_pending = true;
+		queue_resume_work = true;
+	}
 
 	if (queue_resume_work)
 		queue_work(hba->clk_scaling.workq,
@@ -2457,8 +2488,12 @@ static inline void ufshcd_send_command(struct ufs_hba *hba,
 		trace_android_vh_ufs_send_command(hba, cmd);
 	}
 	if (ufshcd_is_scsi_cmd(cmd)) {
+		struct request *rq = scsi_cmd_to_rq(cmd);
+		bool is_rt = IOPRIO_PRIO_CLASS(req_get_ioprio(rq)) ==
+			     IOPRIO_CLASS_RT;
+
 		ufshcd_add_command_trace(hba, cmd, UFS_CMD_SEND);
-		ufshcd_clk_scaling_start_busy(hba);
+		ufshcd_clk_scaling_start_busy(hba, is_rt, blk_rq_bytes(rq));
 		if (unlikely(ufshcd_should_inform_monitor(hba, cmd)))
 			ufshcd_start_monitor(hba, cmd);
 	}
