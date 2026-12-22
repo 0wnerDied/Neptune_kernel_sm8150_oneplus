@@ -734,9 +734,9 @@ static int __maybe_unused qcom_cpufreq_sm8150_em_power(struct device *dev,
 						       unsigned long *kHz)
 {
 	struct device_node *np __free(device_node) = of_node_get(dev->of_node);
-	unsigned long freq_hz, freq_khz, uncore_khz, mV;
+	unsigned long freq_hz, freq_khz, mV;
 	struct dev_pm_opp *opp;
-	u64 core_uW, uncore_uW;
+	u64 core_uW, uncore_uW = 0;
 	u32 cap;
 	int ret;
 
@@ -759,9 +759,12 @@ static int __maybe_unused qcom_cpufreq_sm8150_em_power(struct device *dev,
 
 	freq_khz = freq_hz / 1000;
 	core_uW = div64_u64((u64)cap * mV * mV * freq_khz, 1000000000ULL);
-	uncore_khz = (dev->id < 4 && freq_khz < 672000) ? 672000 : freq_khz;
-	uncore_uW = div64_u64((u64)cap * uncore_khz * uncore_khz,
-			      16000000000ULL);
+	if (dev->id < 4) {
+		unsigned long uncore_khz = max(freq_khz, 672000UL);
+
+		uncore_uW = div64_u64((u64)cap * uncore_khz * uncore_khz,
+				      16000000000ULL);
+	}
 
 	*uW = (unsigned long)(core_uW + uncore_uW);
 	*kHz = freq_khz;
