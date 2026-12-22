@@ -14,7 +14,11 @@
 
 #define IOWAIT_BOOST_MIN		(SCHED_CAPACITY_SCALE / 8)
 #define SUGOV_SCREEN_OFF_DELAY_NS	(4000 * NSEC_PER_USEC)
-#define SUGOV_INTERACTIVE_DOWN_DELAY_NS	(10000LL * NSEC_PER_USEC)
+#define SUGOV_HISPEED_SILVER_KHZ	1113600U
+#define SUGOV_HISPEED_GOLD_KHZ		1497600U
+#define SUGOV_HISPEED_PRIME_KHZ		1612800U
+#define SUGOV_HISPEED_LOAD_PCT		80UL
+#define SUGOV_ABOVE_HISPEED_DELAY_NS	(4LL * NSEC_PER_MSEC)
 
 static DEFINE_STATIC_KEY_FALSE(sugov_screen_off);
 
@@ -42,6 +46,8 @@ struct sugov_policy {
 	s64			down_delay_ns;
 	unsigned int		next_freq;
 	unsigned int		cached_raw_freq;
+	unsigned int		hispeed_freq;
+	u64			hispeed_enter_ns;
 
 	/* The next fields are only needed if fast switch cannot be used: */
 	struct			irq_work irq_work;
@@ -162,7 +168,7 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 
 	delta_ns = time - sg_policy->last_freq_update_time;
 
-	if (!guacamole_interaction_active() && sugov_policy_is_idle(sg_policy)) {
+	if (sugov_policy_is_idle(sg_policy)) {
 		s64 idle_delay = sugov_is_screen_off() ? 0 : NSEC_PER_MSEC;
 
 		if (delta_ns >= idle_delay)
@@ -172,9 +178,6 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 	if (sugov_is_screen_off())
 		return delta_ns >= SUGOV_SCREEN_OFF_DELAY_NS;
 
-	if (guacamole_interaction_active())
-		return delta_ns >= 0;
-
 	return delta_ns >= min(READ_ONCE(sg_policy->up_delay_ns),
 			       READ_ONCE(sg_policy->down_delay_ns));
 }
@@ -183,15 +186,10 @@ static bool sugov_rate_limited(struct sugov_policy *sg_policy, u64 time, bool up
 {
 	s64 delay;
 
-	if (!up && !guacamole_interaction_active() &&
-	    sugov_policy_is_idle(sg_policy))
+	if (!up && sugov_policy_is_idle(sg_policy))
 		delay = sugov_is_screen_off() ? 0 : NSEC_PER_MSEC;
 	else if (sugov_is_screen_off())
 		delay = SUGOV_SCREEN_OFF_DELAY_NS;
-	else if (guacamole_interaction_active())
-		delay = up ? 0 :
-			max_t(s64, READ_ONCE(sg_policy->down_delay_ns),
-			      SUGOV_INTERACTIVE_DOWN_DELAY_NS);
 	else
 		delay = up ? READ_ONCE(sg_policy->up_delay_ns) :
 			     READ_ONCE(sg_policy->down_delay_ns);
@@ -308,21 +306,70 @@ static unsigned int sugov_resolve_idle_min_freq(struct cpufreq_policy *policy)
 	return policy->cached_target_freq;
 }
 
-static unsigned int get_next_freq(struct sugov_policy *sg_policy,
-				  unsigned long util, unsigned long max)
+static unsigned int sugov_sm8150_hispeed_freq(unsigned int cpu)
+{
+	if (!oneplus_sm8150_machine())
+		return 0;
+
+	if (cpu < 4)
+		return SUGOV_HISPEED_SILVER_KHZ;
+	if (cpu < 7)
+		return SUGOV_HISPEED_GOLD_KHZ;
+	return SUGOV_HISPEED_PRIME_KHZ;
+}
+
+static unsigned int sugov_apply_hispeed(struct sugov_policy *sg_policy,
+					u64 time, unsigned long util,
+					unsigned long max, unsigned int freq,
+					bool bypass_hispeed)
+{
+	unsigned int hispeed = sg_policy->hispeed_freq;
+
+	if (!hispeed || !max)
+		return freq;
+
+	if (util * 100 >= max * SUGOV_HISPEED_LOAD_PCT) {
+		if (!sg_policy->hispeed_enter_ns)
+			sg_policy->hispeed_enter_ns = time;
+	} else {
+		sg_policy->hispeed_enter_ns = 0;
+	}
+
+	if (freq <= hispeed || bypass_hispeed)
+		return freq;
+
+	if (!sg_policy->hispeed_enter_ns ||
+	    (s64)(time - sg_policy->hispeed_enter_ns) <
+	    SUGOV_ABOVE_HISPEED_DELAY_NS)
+		return hispeed;
+
+	return freq;
+}
+
+static unsigned int get_next_freq(struct sugov_policy *sg_policy, u64 time,
+				  unsigned long util, unsigned long max,
+				  unsigned long bw_min, bool force_hispeed)
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
+	unsigned long ref_freq;
 	unsigned int freq;
+	bool bypass_hispeed;
 
 	if (oneplus_sm8150_machine() && policy->freq_table &&
-	    !guacamole_interaction_active() &&
 	    sugov_policy_is_idle(sg_policy)) {
+		sg_policy->hispeed_enter_ns = 0;
 		sg_policy->cached_raw_freq = UINT_MAX;
 		return sugov_resolve_idle_min_freq(policy);
 	}
 
-	freq = get_capacity_ref_freq(policy);
-	freq = map_util_freq(util, freq, max);
+	ref_freq = get_capacity_ref_freq(policy);
+	freq = map_util_freq(util, ref_freq, max);
+	bypass_hispeed = force_hispeed ||
+		(sg_policy->hispeed_freq && bw_min &&
+		 map_util_freq(bw_min, ref_freq, max) >
+		 sg_policy->hispeed_freq);
+	freq = sugov_apply_hispeed(sg_policy, time, util, max, freq,
+				   bypass_hispeed);
 
 	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
 		return sg_policy->next_freq;
@@ -379,15 +426,6 @@ unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
 	return max(min, max);
 }
 
-static unsigned long sugov_interaction_floor(int cpu)
-{
-	unsigned long cap = arch_scale_cpu_capacity(cpu);
-
-	if (cpu < 4)
-		return (cap * 36) >> 6;
-	return (cap * 42) >> 6;
-}
-
 static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long boost)
 {
 	unsigned long min, max, util = scx_cpuperf_target(sg_cpu->cpu);
@@ -395,8 +433,6 @@ static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long boost)
 	if (!scx_switched_all())
 		util += cpu_util_cfs_boost(sg_cpu->cpu);
 	util = effective_cpu_util(sg_cpu->cpu, util, &min, &max);
-	if (guacamole_interaction_active() && cpu_rq(sg_cpu->cpu)->nr_running)
-		boost = max(boost, sugov_interaction_floor(sg_cpu->cpu));
 	util = max(util, boost);
 	sg_cpu->bw_min = min;
 	sg_cpu->bw_max = max;
@@ -546,8 +582,7 @@ static bool sugov_hold_freq(struct sugov_cpu *sg_cpu)
 	if (oneplus_sm8150_machine())
 		return false;
 
-	if (!guacamole_interaction_active() &&
-	    !READ_ONCE(cpu_rq(sg_cpu->cpu)->nr_running)) {
+	if (!READ_ONCE(cpu_rq(sg_cpu->cpu)->nr_running)) {
 		sg_cpu->saved_idle_calls =
 			tick_nohz_get_idle_calls_cpu(sg_cpu->cpu);
 		return false;
@@ -633,7 +668,8 @@ static void sugov_update_single_freq(struct update_util_data *hook, u64 time,
 	if (!sugov_update_single_common(sg_cpu, time, max_cap, flags))
 		goto unlock;
 
-	next_f = get_next_freq(sg_policy, sg_cpu->util, max_cap);
+	next_f = get_next_freq(sg_policy, time, sg_cpu->util, max_cap,
+			       sg_cpu->bw_min, false);
 
 	if (next_f < sg_policy->next_freq && !sg_policy->need_freq_update &&
 	    sugov_hold_freq(sg_cpu)) {
@@ -698,7 +734,7 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 {
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
 	struct cpufreq_policy *policy = sg_policy->policy;
-	unsigned long util = 0, max_cap;
+	unsigned long util = 0, bw_min = 0, max_cap;
 	unsigned int j;
 
 	max_cap = arch_scale_cpu_capacity(sg_cpu->cpu);
@@ -708,7 +744,7 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 		struct rq *j_rq = cpu_rq(j);
 		unsigned long boost;
 
-		if (!guacamole_interaction_active() && !scx_switched_all() &&
+		if (!scx_switched_all() &&
 		    j != sg_cpu->cpu && idle_cpu(j) &&
 		    !READ_ONCE(j_rq->nr_running) &&
 		    (s64)(time - j_sg_cpu->last_update) > TICK_NSEC) {
@@ -728,9 +764,10 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 		}
 
 		util = max(j_sg_cpu->util, util);
+		bw_min = max(j_sg_cpu->bw_min, bw_min);
 	}
 
-	return get_next_freq(sg_policy, util, max_cap);
+	return get_next_freq(sg_policy, time, util, max_cap, bw_min, false);
 }
 
 static void
@@ -822,7 +859,7 @@ enum sugov_limit {
 };
 
 #define SM8150_MIN_UP_RATE_LIMIT_US	500U
-#define SM8150_MIN_DOWN_RATE_LIMIT_US	5000U
+#define SM8150_MIN_DOWN_RATE_LIMIT_US	2000U
 
 static ssize_t sugov_store_limit(struct gov_attr_set *attr_set, const char *buf, size_t count,
 				 enum sugov_limit direction)
@@ -1138,6 +1175,8 @@ static int sugov_start(struct cpufreq_policy *policy)
 	sg_policy->work_in_progress		= false;
 	sg_policy->limits_changed		= false;
 	sg_policy->cached_raw_freq		= 0;
+	sg_policy->hispeed_freq			= sugov_sm8150_hispeed_freq(policy->cpu);
+	sg_policy->hispeed_enter_ns		= 0;
 
 	sg_policy->need_freq_update = cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS);
 
