@@ -3665,6 +3665,8 @@
 				 <&gcc GCC_USB3_PHY_PRIM_BCR>;
 			reset-names = "phy", "common";
 
+			refgen-supply = <&refgen>;
+
 			#clock-cells = <1>;
 			#phy-cells = <1>;
 
