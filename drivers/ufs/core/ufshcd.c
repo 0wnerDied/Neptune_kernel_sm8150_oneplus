@@ -1599,6 +1599,20 @@ static void ufshcd_clk_scaling_resume_work(struct work_struct *work)
 	devfreq_resume_device(hba->devfreq);
 }
 
+static bool ufshcd_clks_active_for_scaling(struct ufs_hba *hba)
+{
+	enum clk_gating_state state;
+
+	if (!ufshcd_is_clkgating_allowed(hba) ||
+	    !hba->clk_gating.is_initialized)
+		return true;
+
+	state = READ_ONCE(hba->clk_gating.state);
+	return state == CLKS_ON ||
+	       (state == REQ_CLKS_OFF &&
+		delayed_work_pending(&hba->clk_gating.gate_work));
+}
+
 static int ufshcd_devfreq_target(struct device *dev,
 				unsigned long *freq, u32 flags)
 {
@@ -1654,6 +1668,18 @@ static int ufshcd_devfreq_target(struct device *dev,
 		if (!hba->use_pm_opp && !scale_up)
 			*freq = clki->min_freq;
 
+		/*
+		 * Never ungate clocks or exit SW Hibern8 just to scale
+		 * when idle; suspend devfreq directly instead.
+		 */
+		if (!hba->clk_scaling.active_reqs &&
+		    !ufshcd_clks_active_for_scaling(hba)) {
+			*freq = hba->use_pm_opp ? hba->clk_scaling.target_freq :
+				clki->curr_freq;
+			ret = 0;
+			goto out;
+		}
+
 		/* Update the frequency */
 		if (!ufshcd_is_devfreq_scaling_required(hba, *freq, scale_up)) {
 			ret = 0;
@@ -1672,7 +1698,9 @@ static int ufshcd_devfreq_target(struct device *dev,
 
 out:
 	if (sched_clk_scaling_suspend_work &&
-			(!scale_up || hba->clk_scaling.suspend_on_no_request))
+	    (!scale_up ||
+	     (hba->clk_scaling.suspend_on_no_request &&
+	      !ufshcd_clks_active_for_scaling(hba))))
 		queue_work(hba->clk_scaling.workq,
 			   &hba->clk_scaling.suspend_work);
 
