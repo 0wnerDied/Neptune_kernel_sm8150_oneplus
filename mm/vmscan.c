@@ -5475,7 +5475,6 @@ static void shrink_many(struct pglist_data *pgdat, struct scan_control *sc)
 	struct lru_gen_folio *lrugen;
 	struct mem_cgroup *memcg;
 	struct hlist_nulls_node *pos;
-	bool bypass = false;
 
 	gen = get_memcg_gen(READ_ONCE(pgdat->memcg_lru.seq));
 	bin = first_bin = get_random_u32_below(MEMCG_NR_BINS);
@@ -5486,6 +5485,8 @@ restart:
 	rcu_read_lock();
 
 	hlist_nulls_for_each_entry_rcu(lrugen, pos, &pgdat->memcg_lru.fifo[gen][bin], list) {
+		bool bypass = false;
+
 		if (op) {
 			lru_gen_rotate_memcg(lruvec, op);
 			op = 0;
@@ -5506,7 +5507,8 @@ restart:
 			continue;
 		}
 
-		trace_android_vh_should_memcg_bypass(memcg, sc->priority, &bypass);
+		trace_android_vh_should_memcg_bypass(memcg, sc->priority,
+						     &bypass);
 		if (bypass)
 			continue;
 
