@@ -3,6 +3,7 @@
 #include <drm/panel-samsung-oneplus.h>
 #include <linux/bio.h>
 #include <linux/cgroup.h>
+#include <linux/frame_rtg.h>
 #include <linux/sched/vip.h>
 #include <linux/ioprio.h>
 #include <linux/export.h>
@@ -110,7 +111,8 @@ struct uclamp_se schedtune_compat_max(struct task_struct *p)
 		return uc_max;
 
 	if ((p->flags & PF_KTHREAD) || task_is_vip(p) ||
-	    READ_ONCE(p->binder_uc_min) || READ_ONCE(p->binder_prefer_idle))
+	    frame_rtg_task_active(p) || READ_ONCE(p->binder_uc_min) ||
+	    READ_ONCE(p->binder_prefer_idle))
 		return uc_max;
 
 	guard(rcu)();
@@ -219,7 +221,8 @@ bool schedtune_compat_should_pack_silver(struct task_struct *p)
 	if (rt_task(p) || dl_task(p) || p->in_execve)
 		return false;
 
-	if (READ_ONCE(p->binder_uc_min) || READ_ONCE(p->binder_prefer_idle))
+	if (READ_ONCE(p->binder_uc_min) || READ_ONCE(p->binder_prefer_idle) ||
+	    frame_rtg_task_active(p))
 		return false;
 
 	if (p->flags & PF_KTHREAD) {
@@ -437,12 +440,15 @@ static void schedtune_attach(struct cgroup_taskset *tset)
 {
 	struct cgroup_subsys_state *css;
 	struct task_struct *task;
+	bool update_uclamp = static_branch_unlikely(&schedtune_compat_used) &&
+			     uclamp_is_used();
 
-	if (!static_branch_unlikely(&schedtune_compat_used) || !uclamp_is_used())
-		return;
-
-	cgroup_taskset_for_each(task, css, tset)
-		uclamp_update_active(task);
+	cgroup_taskset_for_each(task, css, tset) {
+		frame_rtg_on_cgroup_attach(task,
+					   css_schedtune(css)->is_top_app);
+		if (update_uclamp)
+			uclamp_update_active(task);
+	}
 }
 
 static u64 schedtune_boost_read(struct cgroup_subsys_state *css, struct cftype *cft)
