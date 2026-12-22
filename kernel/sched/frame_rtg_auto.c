@@ -443,8 +443,10 @@ void frame_rtg_on_commit_kickoff(unsigned int vrefresh)
 	now = ktime_get_mono_fast_ns();
 	raw_spin_lock_irqsave(&rtg_lock, flags);
 	frame_rtg_update_vrefresh_locked(vrefresh);
-	atomic64_set(&rtg_active_start_ns, 0);
-	WRITE_ONCE(rtg_frame_state, FRAME_RTG_END);
+	if (!frame_rtg_any_runnable()) {
+		atomic64_set(&rtg_active_start_ns, 0);
+		WRITE_ONCE(rtg_frame_state, FRAME_RTG_END);
+	}
 	frame_rtg_refresh_state(now);
 	raw_spin_unlock_irqrestore(&rtg_lock, flags);
 }
