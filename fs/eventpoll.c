@@ -8,6 +8,7 @@
 
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/cgroup.h>
 #include <linux/sched/signal.h>
 #include <linux/fs.h>
 #include <linux/file.h>
@@ -333,6 +334,7 @@ struct eventpoll {
 
 	/* The user that created the eventpoll descriptor */
 	struct user_struct *user;
+	struct pid *owner_pid;
 
 	struct file *file;
 
@@ -938,7 +940,7 @@ static inline void ep_pm_stay_awake(struct epitem *epi)
 {
 	struct wakeup_source *ws = ep_wakeup_source(epi);
 
-	if (ws)
+	if (ws && !pid_is_cgroup_frozen(epi->ep->owner_pid))
 		__pm_stay_awake(ws);
 }
 
@@ -954,7 +956,7 @@ static inline void ep_pm_stay_awake_rcu(struct epitem *epi)
 
 	rcu_read_lock();
 	ws = rcu_dereference(epi->ws);
-	if (ws)
+	if (ws && !pid_is_cgroup_frozen(epi->ep->owner_pid))
 		__pm_stay_awake(ws);
 	rcu_read_unlock();
 }
@@ -1057,6 +1059,7 @@ static void ep_free(struct eventpoll *ep)
 {
 	ep_resume_napi_irqs(ep);
 	mutex_destroy(&ep->mtx);
+	put_pid(ep->owner_pid);
 	free_uid(ep->user);
 	wakeup_source_unregister(ep->ws);
 	/* ep_get_upwards_depth_proc() may still hold epi->ep under RCU */
@@ -1451,6 +1454,7 @@ static int ep_alloc(struct eventpoll **pep)
 	ep->rbr = RB_ROOT_CACHED;
 	ep->ovflist = EP_UNACTIVE_PTR;	/* not scanning */
 	ep->user = get_current_user();
+	ep->owner_pid = get_pid(task_tgid(current));
 	refcount_set(&ep->refcount, 1);
 
 	*pep = ep;
