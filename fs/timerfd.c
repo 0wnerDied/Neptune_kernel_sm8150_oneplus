@@ -11,7 +11,12 @@
 
 #include <linux/alarmtimer.h>
 #include <linux/cgroup.h>
+#include <linux/dcache.h>
 #include <linux/file.h>
+#include <linux/mm.h>
+#include <linux/mutex.h>
+#include <linux/oneplus/guacamole.h>
+#include <linux/power_supply.h>
 #include <linux/poll.h>
 #include <linux/init.h>
 #include <linux/fs.h>
@@ -49,15 +54,70 @@ struct timerfd_ctx {
 	struct pid *owner_pid;
 	bool might_cancel;
 	bool frozen_deferred;
+	bool is_health_service;
+	bool alarm_downgraded;
 };
+
+#define TIMERFD_HEALTH_MIN_INTERVAL_NS	(60LL * NSEC_PER_SEC)
+#define TIMERFD_HEALTH_MIN_CAPACITY	15
 
 static LIST_HEAD(cancel_list);
 static DEFINE_SPINLOCK(cancel_lock);
+static DEFINE_MUTEX(health_timerfd_lock);
 
-static inline bool isalarm(struct timerfd_ctx *ctx)
+static inline bool is_alarm_clock(struct timerfd_ctx *ctx)
 {
 	return ctx->clockid == CLOCK_REALTIME_ALARM ||
 		ctx->clockid == CLOCK_BOOTTIME_ALARM;
+}
+
+static inline bool isalarm(struct timerfd_ctx *ctx)
+{
+	return !ctx->alarm_downgraded && is_alarm_clock(ctx);
+}
+
+static bool timerfd_is_health_service(void)
+{
+	struct name_snapshot name;
+	struct file *exe;
+	bool match;
+
+	exe = get_task_exe_file(current);
+	if (!exe)
+		return false;
+
+	take_dentry_name_snapshot(&name, exe->f_path.dentry);
+	match = !strcmp(name.name.name, "android.hardware.health-service.qti");
+	release_dentry_name_snapshot(&name);
+	fput(exe);
+
+	return match;
+}
+
+static bool timerfd_health_battery_ok(void)
+{
+#if IS_ENABLED(CONFIG_POWER_SUPPLY)
+	struct power_supply *psy;
+	union power_supply_propval cap;
+	int supplied, ret;
+
+	supplied = power_supply_is_system_supplied();
+	if (supplied != 0)
+		return false;
+
+	psy = power_supply_get_by_name("battery");
+	if (!psy)
+		return false;
+
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_CAPACITY, &cap);
+	power_supply_put(psy);
+	if (ret)
+		return false;
+
+	return cap.intval > TIMERFD_HEALTH_MIN_CAPACITY;
+#else
+	return false;
+#endif
 }
 
 static void __timerfd_triggered(struct timerfd_ctx *ctx)
@@ -248,19 +308,20 @@ static u64 timerfd_restart(struct timerfd_ctx *ctx)
 }
 
 static int timerfd_setup(struct timerfd_ctx *ctx, int flags,
-			 const struct itimerspec64 *ktmr)
+			 const struct itimerspec64 *ktmr, bool downgrade)
 {
-	int clockid = ctx->clockid;
+	int clockid = downgrade ? CLOCK_BOOTTIME : ctx->clockid;
 	enum hrtimer_mode htmode;
 	ktime_t texp;
 
-	htmode = (flags & TFD_TIMER_ABSTIME) ? HRTIMER_MODE_ABS: HRTIMER_MODE_REL;
+	htmode = (flags & TFD_TIMER_ABSTIME) ? HRTIMER_MODE_ABS : HRTIMER_MODE_REL;
 
 	texp = timespec64_to_ktime(ktmr->it_value);
 	ctx->expired = 0;
 	ctx->frozen_deferred = false;
 	ctx->ticks = 0;
 	ctx->tintv = timespec64_to_ktime(ktmr->it_interval);
+	ctx->alarm_downgraded = downgrade;
 
 	if (isalarm(ctx)) {
 		alarm_init(&ctx->t.alarm,
@@ -476,6 +537,8 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
 	init_waitqueue_head(&ctx->wqh);
 	spin_lock_init(&ctx->cancel_lock);
 	ctx->clockid = clockid;
+	if (clockid == CLOCK_BOOTTIME_ALARM && oneplus_sm8150_machine())
+		ctx->is_health_service = timerfd_is_health_service();
 
 	if (isalarm(ctx))
 		alarm_init(&ctx->t.alarm,
@@ -501,11 +564,12 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
 	return ret;
 }
 
-static int do_timerfd_settime(int ufd, int flags, 
-		const struct itimerspec64 *new,
-		struct itimerspec64 *old)
+static int do_timerfd_settime(int ufd, int flags,
+			      const struct itimerspec64 *new,
+			      struct itimerspec64 *old)
 {
 	struct timerfd_ctx *ctx;
+	bool downgrade = false;
 	int ret;
 
 	if ((flags & ~TFD_SETTIME_FLAGS) ||
@@ -521,8 +585,16 @@ static int do_timerfd_settime(int ufd, int flags,
 
 	ctx = fd_file(f)->private_data;
 
-	if (isalarm(ctx) && !capable(CAP_WAKE_ALARM))
+	if (is_alarm_clock(ctx) && !capable(CAP_WAKE_ALARM))
 		return -EPERM;
+
+	if (ctx->is_health_service) {
+		if (timespec64_to_ktime(new->it_value) != 0 &&
+		    timespec64_to_ktime(new->it_interval) >=
+		    TIMERFD_HEALTH_MIN_INTERVAL_NS)
+			downgrade = timerfd_health_battery_ok();
+		mutex_lock(&health_timerfd_lock);
+	}
 
 	timerfd_setup_cancel(ctx, flags);
 
@@ -567,9 +639,11 @@ static int do_timerfd_settime(int ufd, int flags,
 	/*
 	 * Re-program the timer to the new value ...
 	 */
-	ret = timerfd_setup(ctx, flags, new);
+	ret = timerfd_setup(ctx, flags, new, downgrade);
 
 	spin_unlock_irq(&ctx->wqh.lock);
+	if (ctx->is_health_service)
+		mutex_unlock(&health_timerfd_lock);
 	return ret;
 }
 
