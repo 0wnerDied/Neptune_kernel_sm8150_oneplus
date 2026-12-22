@@ -1768,8 +1768,12 @@ static void f2fs_apply_options(struct fs_context *fc, struct super_block *sb)
 		F2FS_OPTION(sbi).s_resgid = F2FS_CTX_INFO(ctx).s_resgid;
 	if (ctx->spec_mask & F2FS_SPEC_resuid)
 		F2FS_OPTION(sbi).s_resuid = F2FS_CTX_INFO(ctx).s_resuid;
-	if (ctx->spec_mask & F2FS_SPEC_mode)
+	if (ctx->spec_mask & F2FS_SPEC_mode) {
 		F2FS_OPTION(sbi).fs_mode = F2FS_CTX_INFO(ctx).fs_mode;
+		if (F2FS_OPTION(sbi).fs_mode == FS_MODE_LFS &&
+		    !ctx_test_opt(ctx, F2FS_MOUNT_ATGC))
+			clear_opt(sbi, ATGC);
+	}
 #ifdef CONFIG_F2FS_FAULT_INJECTION
 	if (ctx->spec_mask & F2FS_SPEC_fault_injection)
 		(void)f2fs_build_fault_attr(sbi,
@@ -2597,6 +2601,11 @@ static void default_options(struct f2fs_sb_info *sbi, bool remount)
 	if (!remount) {
 		set_opt(sbi, READ_EXTENT_CACHE);
 		clear_opt(sbi, DISABLE_CHECKPOINT);
+		if (!f2fs_sb_has_readonly(sbi)) {
+			set_opt(sbi, AGE_EXTENT_CACHE);
+			if (!f2fs_sb_has_blkzoned(sbi))
+				set_opt(sbi, ATGC);
+		}
 
 		if (f2fs_hw_support_discard(sbi) || f2fs_hw_should_discard(sbi))
 			set_opt(sbi, DISCARD);
