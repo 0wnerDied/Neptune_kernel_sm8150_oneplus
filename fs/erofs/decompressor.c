@@ -195,11 +195,14 @@ static const char *__z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq,
 
 	out = dst + rq->pageofs_out;
 	if (rq->partial_decoding)
-		ret = LZ4_decompress_safe_partial(src + inputmargin, out,
-				rq->inputsize, rq->outputsize, rq->outputsize);
+		ret = LZ4_arm64_decompress_safe_partial(src + inputmargin, out,
+							rq->inputsize,
+							rq->outputsize,
+							rq->outputsize);
 	else
-		ret = LZ4_decompress_safe(src + inputmargin, out,
-					  rq->inputsize, rq->outputsize);
+		ret = LZ4_arm64_decompress_safe(src + inputmargin, out,
+						rq->inputsize, rq->outputsize,
+						maptype == 3);
 	if (ret == rq->outputsize)
 		reason = NULL;
 	else if (ret < 0)
