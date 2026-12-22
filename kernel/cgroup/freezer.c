@@ -26,7 +26,7 @@
  * css_put() is never called under it. Each cgroup linked on
  * freezer_reclaim_list owns a css reference transferred when unlinked.
  */
-#define FREEZER_RECLAIM_MIN_FROZEN_MS	15000
+#define FREEZER_RECLAIM_MIN_FROZEN_MS	60000
 #define FREEZER_RECLAIM_COOLDOWN_MS	30000
 #define FREEZER_RECLAIM_MAX_MMS		16
 #define FREEZER_RECLAIM_MIN_SWAP	((long)(SWAP_CLUSTER_MAX * 64))
