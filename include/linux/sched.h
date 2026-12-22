@@ -941,6 +941,9 @@ struct task_struct {
 #ifdef CONFIG_SCHEDTUNE_COMPAT
 	u16				binder_uc_min;
 	bool				binder_prefer_idle;
+	u8				frame_rtg_role;
+	u8				rtg_queued_cluster;
+	atomic_t			frame_rtg_binder;
 #endif
 	bool				static_vip;
 	u8				vip_depth;

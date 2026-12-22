@@ -27,6 +27,7 @@
 #include <linux/softirq.h>
 #include <linux/refcount_api.h>
 #include <linux/topology.h>
+#include <linux/frame_rtg.h>
 #include <linux/sched/vip.h>
 #include <linux/sched/clock.h>
 #include <linux/sched/cond_resched.h>
@@ -5266,6 +5267,11 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
 #endif
 #endif
 
+#ifdef CONFIG_SCHEDTUNE_COMPAT
+	p->frame_rtg_role = FRAME_RTG_ROLE_NONE;
+	p->rtg_queued_cluster = 0;
+	atomic_set(&p->frame_rtg_binder, 0);
+#endif
 	p->static_vip = false;
 	p->vip_depth = 0;
 	atomic_set(&p->dynamic_vip, 0);
