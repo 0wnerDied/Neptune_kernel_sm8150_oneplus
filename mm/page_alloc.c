@@ -52,6 +52,7 @@
 #include <linux/lockdep.h>
 #include <linux/psi.h>
 #include <linux/khugepaged.h>
+#include <linux/zswapd.h>
 #include <linux/delayacct.h>
 #include <linux/cacheinfo.h>
 #include <linux/pgalloc_tag.h>
@@ -3439,7 +3440,8 @@ struct page *___rmqueue_pcplist(struct zone *zone, unsigned int order,
 			int migratetype,
 			unsigned int alloc_flags,
 			struct per_cpu_pages *pcp,
-			struct list_head *list)
+			struct list_head *list,
+			bool *refilled)
 {
 	struct page *page;
 
@@ -3465,6 +3467,8 @@ struct page *___rmqueue_pcplist(struct zone *zone, unsigned int order,
 			alloced = rmqueue_bulk(zone, order,
 					batch, list,
 					migratetype, alloc_flags);
+			if (alloced && refilled)
+				*refilled = true;
 
 			pcp->count += alloced << order;
 			if (unlikely(list_empty(list)))
@@ -3484,7 +3488,8 @@ struct page *__rmqueue_pcplist(struct zone *zone, unsigned int order,
 			int migratetype,
 			unsigned int alloc_flags,
 			struct per_cpu_pages *pcp,
-			struct list_head *list)
+			struct list_head *list,
+			bool *refilled)
 {
 
 	if (cma_redirect_restricted() && alloc_flags & ALLOC_CMA) {
@@ -3496,19 +3501,20 @@ struct page *__rmqueue_pcplist(struct zone *zone, unsigned int order,
 		cma_migratetype = get_cma_migrate_type();
 		cma_list = &pcp->lists[order_to_pindex(cma_migratetype, order)];
 		page = ___rmqueue_pcplist(zone, order, cma_migratetype,
-					  alloc_flags, pcp, cma_list);
+					  alloc_flags, pcp, cma_list, refilled);
 		if (page)
 			return page;
 	}
 
 	return ___rmqueue_pcplist(zone, order, migratetype, alloc_flags, pcp,
-				  list);
+				  list, refilled);
 }
 
 /* Lock and remove page from the per-cpu list */
 static struct page *rmqueue_pcplist(struct zone *preferred_zone,
 			struct zone *zone, unsigned int order,
-			int migratetype, unsigned int alloc_flags)
+			int migratetype, unsigned int alloc_flags,
+			bool *refilled)
 {
 	struct per_cpu_pages *pcp;
 	struct list_head *list;
@@ -3526,7 +3532,8 @@ static struct page *rmqueue_pcplist(struct zone *preferred_zone,
 	 */
 	pcp->free_count >>= 1;
 	list = &pcp->lists[order_to_pindex(migratetype, order)];
-	page = __rmqueue_pcplist(zone, order, migratetype, alloc_flags, pcp, list);
+	page = __rmqueue_pcplist(zone, order, migratetype, alloc_flags, pcp,
+				 list, refilled);
 	pcp_spin_unlock(pcp);
 	if (page) {
 		__count_zid_vm_events(PGALLOC, page_zonenum(page), 1 << order);
@@ -3554,16 +3561,19 @@ struct page *rmqueue(struct zone *preferred_zone,
 			int migratetype)
 {
 	struct page *page;
+	bool wake_zswapd = false;
 
 	if (likely(pcp_allowed_order(order))) {
 		page = rmqueue_pcplist(preferred_zone, zone, order,
-				       migratetype, alloc_flags);
+				       migratetype, alloc_flags, &wake_zswapd);
 		if (likely(page))
 			goto out;
 	}
 
 	page = rmqueue_buddy(preferred_zone, zone, order, alloc_flags,
 							migratetype);
+	if (page)
+		wake_zswapd = true;
 
 out:
 	/* Separate test+clear to avoid unnecessary atomics */
@@ -3572,6 +3582,8 @@ out:
 		clear_bit(ZONE_BOOSTED_WATERMARK, &zone->flags);
 		wakeup_kswapd(zone, 0, 0, zone_idx(zone));
 	}
+	if (unlikely(wake_zswapd) && (alloc_flags & ALLOC_KSWAPD))
+		wake_all_zswapd();
 
 	VM_BUG_ON_PAGE(page && bad_range(zone, page), page);
 	return page;
@@ -5042,8 +5054,10 @@ restart:
 
 retry:
 	/* Ensure kswapd doesn't accidentally go to sleep as long as we loop */
-	if (alloc_flags & ALLOC_KSWAPD)
+	if (alloc_flags & ALLOC_KSWAPD) {
 		wake_all_kswapds(order, gfp_mask, ac);
+		wake_all_zswapd();
+	}
 
 	/*
 	 * The adjusted alloc_flags might result in immediate success, so try
@@ -5468,33 +5482,39 @@ retry_this_zone:
 		goto failed;
 
 	/* Attempt the batch allocation */
-	pcp_list = &pcp->lists[order_to_pindex(ac.migratetype, 0)];
-	while (nr_populated < nr_pages) {
+	{
+		bool wake_zswapd = false;
 
-		/* Skip existing pages */
-		if (page_array[nr_populated]) {
-			nr_populated++;
-			continue;
-		}
-
-		page = __rmqueue_pcplist(zone, 0, ac.migratetype, alloc_flags,
-								pcp, pcp_list);
-		if (unlikely(!page)) {
-			/* Try and allocate at least one page */
-			if (!nr_account) {
-				pcp_spin_unlock(pcp);
-				goto failed;
+		pcp_list = &pcp->lists[order_to_pindex(ac.migratetype, 0)];
+		while (nr_populated < nr_pages) {
+			/* Skip existing pages */
+			if (page_array[nr_populated]) {
+				nr_populated++;
+				continue;
 			}
-			break;
+
+			page = __rmqueue_pcplist(zone, 0, ac.migratetype,
+						 alloc_flags, pcp, pcp_list,
+						 &wake_zswapd);
+			if (unlikely(!page)) {
+				/* Try and allocate at least one page */
+				if (!nr_account) {
+					pcp_spin_unlock(pcp);
+					goto failed;
+				}
+				break;
+			}
+			nr_account++;
+
+			prep_new_page(page, 0, gfp, ALLOC_DEFAULT);
+			set_page_refcounted(page);
+			page_array[nr_populated++] = page;
 		}
-		nr_account++;
 
-		prep_new_page(page, 0, gfp, ALLOC_DEFAULT);
-		set_page_refcounted(page);
-		page_array[nr_populated++] = page;
+		pcp_spin_unlock(pcp);
+		if (unlikely(wake_zswapd) && (alloc_flags & ALLOC_KSWAPD))
+			wake_all_zswapd();
 	}
-
-	pcp_spin_unlock(pcp);
 
 	__count_zid_vm_events(PGALLOC, zone_idx(zone), nr_account);
 	zone_statistics(preferred_zone, zone, nr_account);
