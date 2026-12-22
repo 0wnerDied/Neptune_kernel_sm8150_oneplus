@@ -5,7 +5,9 @@
  * Copyright (c) 2012 Samsung Electronics Co., Ltd.
  *             http://www.samsung.com/
  */
+#include <drm/panel-samsung-oneplus.h>
 #include <linux/fs.h>
+#include <linux/power_supply.h>
 #include <linux/f2fs_fs.h>
 #include <linux/bio.h>
 #include <linux/blkdev.h>
@@ -1476,6 +1478,9 @@ static void __insert_discard_cmd(struct f2fs_sb_info *sbi,
 
 	rb_link_node(&dc->rb_node, parent, p);
 	rb_insert_color_cached(&dc->rb_node, &dcc->root, leftmost);
+	if (atomic_read(&dcc->discard_cmd_cnt) == 1 &&
+	    wq_has_sleeper(&dcc->discard_wait_queue))
+		wake_up(&dcc->discard_wait_queue);
 }
 
 static void __relocate_discard_cmd(struct discard_cmd_control *dcc,
@@ -2039,9 +2044,18 @@ static int issue_discard_thread(void *data)
 	set_task_ioprio(current, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 7));
 
 	do {
-		wait_event_freezable_timeout(*q,
-				kthread_should_stop() || dcc->discard_wake,
-				msecs_to_jiffies(wait_ms));
+		if (!atomic_read(&dcc->discard_cmd_cnt) &&
+		    !atomic_read(&dcc->queued_discard)) {
+			wait_event_freezable(*q,
+					     kthread_should_stop() ||
+					     dcc->discard_wake ||
+					     atomic_read(&dcc->discard_cmd_cnt) > 0);
+		} else {
+			wait_event_freezable_timeout(*q,
+						     kthread_should_stop() ||
+						     dcc->discard_wake,
+						     msecs_to_jiffies(wait_ms));
+		}
 
 		if (sbi->gc_mode == GC_URGENT_HIGH ||
 			!f2fs_available_free_memory(sbi, DISCARD_CACHE))
@@ -2063,9 +2077,26 @@ static int issue_discard_thread(void *data)
 		if (kthread_should_stop())
 			return 0;
 		if (is_sbi_flag_set(sbi, SBI_NEED_FSCK) ||
-			!atomic_read(&dcc->discard_cmd_cnt)) {
+		    !atomic_read(&dcc->discard_cmd_cnt)) {
 			wait_ms = dpolicy.max_interval;
 			continue;
+		}
+
+		if (dpolicy.type == DPOLICY_BG &&
+		    samsung_oneplus_panel_get_power_state() !=
+		    MSM_DPU_PANEL_ON) {
+			int supplied = power_supply_is_system_supplied();
+
+			if (supplied <= 0 &&
+			    utilization(sbi) < dcc->discard_urgent_util &&
+			    READ_ONCE(dcc->undiscard_blks) < 16384) {
+				wait_ms = dpolicy.max_interval;
+				continue;
+			}
+			if (supplied > 0) {
+				dpolicy.io_aware = false;
+				dpolicy.granularity = MIN_DISCARD_GRANULARITY;
+			}
 		}
 
 		sb_start_intwrite(sbi->sb);
