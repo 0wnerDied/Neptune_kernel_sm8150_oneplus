@@ -17,6 +17,7 @@
 #include <linux/module.h>
 #include <linux/gfp.h>
 #include <linux/kernel_stat.h>
+#include <linux/sizes.h>
 #include <linux/swap.h>
 #include <linux/pagemap.h>
 #include <linux/init.h>
@@ -59,6 +60,7 @@
 #include <linux/mmu_notifier.h>
 #include <linux/parser.h>
 #include <linux/swap_ops.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/zswapd.h>
 
 #include <asm/tlbflush.h>
@@ -5297,7 +5299,8 @@ static int get_tier_idx(struct lruvec *lruvec, int type)
 	return tier - 1;
 }
 
-static int get_type_to_scan(struct lruvec *lruvec, int swappiness)
+static int get_type_to_scan(struct lruvec *lruvec, struct scan_control *sc,
+			    int swappiness)
 {
 	struct ctrl_pos sp, pv;
 
@@ -5306,6 +5309,19 @@ static int get_type_to_scan(struct lruvec *lruvec, int swappiness)
 
 	if (swappiness >= MAX_SWAPPINESS)
 		return LRU_GEN_ANON;
+
+	if (sc->priority > 2 && guacamole_vbswap_reclaim_ok()) {
+		unsigned long total_file =
+			global_node_page_state(NR_ACTIVE_FILE) +
+			global_node_page_state(NR_INACTIVE_FILE);
+		unsigned long file_floor =
+			max(totalram_pages() / 15,
+			    global_node_page_state(NR_FILE_MAPPED) +
+			    (SZ_128M >> PAGE_SHIFT));
+
+		if (total_file < file_floor)
+			return LRU_GEN_ANON;
+	}
 	/*
 	 * Compare the sum of all tiers of anon with that of file to determine
 	 * which type to scan.
@@ -5325,7 +5341,7 @@ static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 {
 	int i;
 	int total_scanned = 0;
-	int type = get_type_to_scan(lruvec, swappiness);
+	int type = get_type_to_scan(lruvec, sc, swappiness);
 
 	for_each_evictable_type(i, swappiness) {
 		int scanned;
