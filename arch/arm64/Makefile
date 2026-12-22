@@ -46,6 +46,7 @@ KBUILD_CFLAGS	+= $(call cc-disable-warning, psabi)
 ifeq ($(CONFIG_ONEPLUS_BOOT_MODE),y)
 KBUILD_CFLAGS	+= $(call cc-option,-march=armv8.2-a+crypto+fp16+rcpc+dotprod)
 KBUILD_CFLAGS	+= $(call cc-option,-mtune=cortex-a76)
+KBUILD_AFLAGS	+= $(call cc-option,-march=armv8.2-a+crypto+fp16+rcpc+dotprod)
 endif
 KBUILD_AFLAGS	+= $(compat_vdso)
 
