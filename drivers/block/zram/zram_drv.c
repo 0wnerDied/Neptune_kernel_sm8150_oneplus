@@ -379,18 +379,21 @@ static inline void zram_fill_page(void *ptr, unsigned long len,
 
 static bool page_same_filled(void *ptr, unsigned long *element)
 {
-	unsigned long *page;
-	unsigned long val;
-	unsigned int pos, last_pos = PAGE_SIZE / sizeof(*page) - 1;
+	unsigned long *page = ptr;
+	unsigned long val = page[0];
+	unsigned int pos;
 
-	page = (unsigned long *)ptr;
-	val = page[0];
+	BUILD_BUG_ON((PAGE_SIZE / sizeof(*page)) % 8);
 
-	if (val != page[last_pos])
+	if (val != page[PAGE_SIZE / sizeof(*page) - 1] || val != page[1])
 		return false;
 
-	for (pos = 1; pos < last_pos; pos++) {
-		if (val != page[pos])
+	for (pos = 0; pos < PAGE_SIZE / sizeof(*page); pos += 8) {
+		unsigned long *p = &page[pos];
+
+		if (((p[0] ^ val) | (p[1] ^ val) | (p[2] ^ val) |
+		     (p[3] ^ val) | (p[4] ^ val) | (p[5] ^ val) |
+		     (p[6] ^ val) | (p[7] ^ val)) != 0)
 			return false;
 	}
 
