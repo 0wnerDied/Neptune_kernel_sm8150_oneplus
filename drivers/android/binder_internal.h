@@ -347,6 +347,9 @@ struct binder_ref {
  * @prio:                   [100..139] for SCHED_NORMAL, [0..99] for FIFO/RT
  * @uc_min:                 inherited minimum utilization clamp
  * @prefer_idle:            inherited prefer_idle placement hint
+ * @vip:                    inherited VIP priority flag
+ * @rtg:                    inherited Frame-RTG membership flag
+ * @vip_depth:              caller VIP inheritance depth
  *
  * The binder driver supports inheriting the following scheduler policies:
  * SCHED_NORMAL
@@ -361,6 +364,9 @@ struct binder_priority {
 	u16 uc_min;
 	bool prefer_idle;
 #endif
+	bool vip;
+	bool rtg;
+	u8 vip_depth;
 };
 
 enum binder_prio_state {
@@ -552,6 +558,8 @@ struct binder_thread {
 	spinlock_t prio_lock;
 	struct binder_priority prio_next;
 	enum binder_prio_state prio_state;
+	bool vip_boosted;
+	bool rtg_boosted;
 };
 
 /**
