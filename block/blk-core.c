@@ -926,6 +926,9 @@ void submit_bio_noacct(struct bio *bio)
 		goto not_supported;
 	}
 
+	if (IOPRIO_PRIO_CLASS(bio->bi_ioprio) == IOPRIO_CLASS_NONE)
+		bio->bi_ioprio = schedtune_compat_bio_ioprio(bio);
+
 	if (blk_throtl_bio(bio))
 		return;
 	submit_bio_noacct_nocheck(bio, false);
@@ -940,9 +943,12 @@ EXPORT_SYMBOL(submit_bio_noacct);
 
 static void bio_set_ioprio(struct bio *bio)
 {
-	/* Nobody set ioprio so far? Initialize it based on task's nice value */
-	if (IOPRIO_PRIO_CLASS(bio->bi_ioprio) == IOPRIO_CLASS_NONE)
-		bio->bi_ioprio = get_current_ioprio();
+	/* Nobody set ioprio so far? Initialize it based on task/cgroup */
+	if (IOPRIO_PRIO_CLASS(bio->bi_ioprio) == IOPRIO_CLASS_NONE) {
+		bio->bi_ioprio = schedtune_compat_bio_ioprio(bio);
+		if (IOPRIO_PRIO_CLASS(bio->bi_ioprio) == IOPRIO_CLASS_NONE)
+			bio->bi_ioprio = get_current_ioprio();
+	}
 	blkcg_set_ioprio(bio);
 }
 
