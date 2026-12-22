@@ -26,7 +26,7 @@ config QCOM_ADRENO_DEFAULT_GOVERNOR
 
 config QCOM_KGSL_IDLE_TIMEOUT
 	int "Default KGSL GPU idle timeout in milliseconds"
-	default 36
+	default 80
 
 config QCOM_KGSL_CONTEXT_DEBUG
 	bool "Log KGSL context counts"
