@@ -26,6 +26,7 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/swap.h>
 #include <linux/umh.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
@@ -48,6 +49,9 @@
 					 MS_NOSUID | MS_NODEV | MS_NOEXEC)
 #define ICE_STAGE2_POLL_MS		1000
 #define ICE_STAGE2_MAX_TRIES		120
+#define ICE_VM_SWAPPINESS		130
+#define ICE_WMARK_SCALE_FACTOR		40
+#define ICE_VM_REENFORCE_DELAY_MS	8000
 
 struct ice_memory_profile {
 	unsigned int cached;
@@ -102,6 +106,8 @@ static atomic_t ice_started = ATOMIC_INIT(0);
 
 static void ice_stage2_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(ice_stage2_work, ice_stage2_work_fn);
+static void ice_vm_reenforce_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(ice_vm_reenforce_work, ice_vm_reenforce_work_fn);
 
 static bool ice_prop_has_line_prefix(const char *buf, size_t len,
 				     const char *prefix, bool exact_line)
@@ -556,6 +562,19 @@ static int ice_run_umh(const char *script)
 	return call_usermodehelper_exec(sub_info, UMH_WAIT_PROC);
 }
 
+static void ice_apply_vm_tunables(void)
+{
+	WRITE_ONCE(vm_swappiness, ICE_VM_SWAPPINESS);
+	mm_set_watermark_scale_factor(ICE_WMARK_SCALE_FACTOR);
+}
+
+static void ice_vm_reenforce_work_fn(struct work_struct *work)
+{
+	ice_apply_vm_tunables();
+	pr_info("guacamole-memory: re-enforced vm_swappiness=%d watermark_scale_factor=%d\n",
+		ICE_VM_SWAPPINESS, ICE_WMARK_SCALE_FACTOR);
+}
+
 static void ice_stage2_work_fn(struct work_struct *work)
 {
 	char *script;
@@ -570,8 +589,12 @@ static void ice_stage2_work_fn(struct work_struct *work)
 	ret = ice_run_umh(script);
 	kfree(script);
 	if (!ret) {
-		pr_info("guacamole-memory: applied ICE retention policy (cached=%u)\n",
-			ice_profile->cached);
+		ice_apply_vm_tunables();
+		queue_delayed_work(system_long_wq, &ice_vm_reenforce_work,
+				   msecs_to_jiffies(ICE_VM_REENFORCE_DELAY_MS));
+		pr_info("guacamole-memory: applied ICE retention policy (cached=%u, swappiness=%d, wmark_scale=%d)\n",
+			ice_profile->cached, ICE_VM_SWAPPINESS,
+			ICE_WMARK_SCALE_FACTOR);
 		return;
 	}
 
