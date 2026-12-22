@@ -18,11 +18,18 @@
 #define TFD_SETTIME_FLAGS (TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET)
 
 struct alarm;
+struct file;
 
 #ifdef CONFIG_TIMERFD
 bool timerfd_alarm_owner_frozen(const struct alarm *alarm);
+bool timerfd_is_nonwakeup_freezing(struct file *file);
 #else
 static inline bool timerfd_alarm_owner_frozen(const struct alarm *alarm)
+{
+	return false;
+}
+
+static inline bool timerfd_is_nonwakeup_freezing(struct file *file)
 {
 	return false;
 }
