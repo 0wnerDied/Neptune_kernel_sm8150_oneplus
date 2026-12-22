@@ -17,4 +17,15 @@
 /* Flags for timerfd_settime.  */
 #define TFD_SETTIME_FLAGS (TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET)
 
+struct alarm;
+
+#ifdef CONFIG_TIMERFD
+bool timerfd_alarm_owner_frozen(const struct alarm *alarm);
+#else
+static inline bool timerfd_alarm_owner_frozen(const struct alarm *alarm)
+{
+	return false;
+}
+#endif
+
 #endif /* _LINUX_TIMERFD_H */

@@ -10,6 +10,7 @@
  */
 
 #include <linux/alarmtimer.h>
+#include <linux/cgroup.h>
 #include <linux/file.h>
 #include <linux/poll.h>
 #include <linux/init.h>
@@ -45,7 +46,9 @@ struct timerfd_ctx {
 	struct rcu_head rcu;
 	struct list_head clist;
 	spinlock_t cancel_lock;
+	struct pid *owner_pid;
 	bool might_cancel;
+	bool frozen_deferred;
 };
 
 static LIST_HEAD(cancel_list);
@@ -74,6 +77,8 @@ static void __timerfd_triggered(struct timerfd_ctx *ctx)
 static void timerfd_triggered(struct timerfd_ctx *ctx)
 {
 	guard(spinlock_irqsave)(&ctx->wqh.lock);
+	if (ctx->tintv && pid_is_cgroup_frozen(ctx->owner_pid))
+		ctx->frozen_deferred = true;
 	__timerfd_triggered(ctx);
 }
 
@@ -90,6 +95,17 @@ static void timerfd_alarmproc(struct alarm *alarm, ktime_t now)
 	struct timerfd_ctx *ctx = container_of(alarm, struct timerfd_ctx,
 					       t.alarm);
 	timerfd_triggered(ctx);
+}
+
+bool timerfd_alarm_owner_frozen(const struct alarm *alarm)
+{
+	const struct timerfd_ctx *ctx;
+
+	if (alarm->function != timerfd_alarmproc)
+		return false;
+
+	ctx = container_of(alarm, struct timerfd_ctx, t.alarm);
+	return pid_is_cgroup_frozen(ctx->owner_pid);
 }
 
 /*
@@ -242,6 +258,7 @@ static int timerfd_setup(struct timerfd_ctx *ctx, int flags,
 
 	texp = timespec64_to_ktime(ktmr->it_value);
 	ctx->expired = 0;
+	ctx->frozen_deferred = false;
 	ctx->ticks = 0;
 	ctx->tintv = timespec64_to_ktime(ktmr->it_interval);
 
@@ -280,6 +297,8 @@ static int timerfd_release(struct inode *inode, struct file *file)
 		alarm_cancel(&ctx->t.alarm);
 	else
 		hrtimer_cancel(&ctx->t.tmr);
+	put_pid(ctx->owner_pid);
+	ctx->owner_pid = NULL;
 	kfree_rcu(ctx, rcu);
 	return 0;
 }
@@ -324,14 +343,17 @@ static ssize_t timerfd_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (timerfd_canceled(ctx)) {
 		ctx->ticks = 0;
 		ctx->expired = 0;
+		ctx->frozen_deferred = false;
 		res = -ECANCELED;
 	}
 
 	if (ctx->ticks) {
 		unsigned int expired = ctx->expired;
+		bool deferred = ctx->frozen_deferred;
 
 		ticks = ctx->ticks;
 		ctx->expired = 0;
+		ctx->frozen_deferred = false;
 		ctx->ticks = 0;
 
 		/*
@@ -339,7 +361,7 @@ static ssize_t timerfd_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		 * re-armed. We avoid doing it in the timer callback to avoid
 		 * DoS attacks specifying a very short timer period.
 		 */
-		if (expired && ctx->tintv)
+		if ((expired || deferred) && ctx->tintv)
 			ticks += timerfd_restart(ctx);
 	}
 	spin_unlock_irq(&ctx->wqh.lock);
@@ -464,6 +486,7 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
 		hrtimer_setup(&ctx->t.tmr, timerfd_tmrproc, clockid, HRTIMER_MODE_ABS);
 
 	ctx->moffs = ktime_mono_to_real(0);
+	ctx->owner_pid = get_pid(task_tgid(current));
 
 	strscpy(file_name_buf, "[timerfd]", sizeof(file_name_buf));
 	trace_android_vh_timerfd_create(file_name_buf, sizeof(file_name_buf));
@@ -473,6 +496,8 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
 					      FMODE_NOWAIT));
 	if (ret >= 0)
 		retain_and_null_ptr(ctx);
+	else
+		put_pid(ctx->owner_pid);
 	return ret;
 }
 
@@ -529,7 +554,7 @@ static int do_timerfd_settime(int ufd, int flags,
 	 * We do not update "ticks" and "expired" since the timer will be
 	 * re-programmed again in the following timerfd_setup() call.
 	 */
-	if (ctx->expired && ctx->tintv) {
+	if ((ctx->expired || ctx->frozen_deferred) && ctx->tintv) {
 		if (isalarm(ctx))
 			alarm_forward_now(&ctx->t.alarm, ctx->tintv);
 		else
@@ -560,8 +585,9 @@ static int do_timerfd_gettime(int ufd, struct itimerspec64 *t)
 	ctx = fd_file(f)->private_data;
 
 	spin_lock_irq(&ctx->wqh.lock);
-	if (ctx->expired && ctx->tintv) {
+	if ((ctx->expired || ctx->frozen_deferred) && ctx->tintv) {
 		ctx->expired = 0;
+		ctx->frozen_deferred = false;
 		ctx->ticks += timerfd_restart(ctx);
 	}
 	t->it_value = ktime_to_timespec64(timerfd_get_remaining(ctx));
