@@ -1166,7 +1166,7 @@ static void hnc_dump_cpus(struct qca_napi_data *napid) { /* no-op */ };
  *         !0: error (at least one of lil/big clusters could not be found)
  */
 #define HNC_MIN_CLUSTER 0
-#define HNC_MAX_CLUSTER 1
+#define HNC_MAX_CLUSTER 2
 static int hnc_link_clusters(struct qca_napi_data *napid)
 {
 	int rc = 0;
@@ -1218,9 +1218,10 @@ static int hnc_link_clusters(struct qca_napi_data *napid)
 				if (cpus[i].max_freq != clfrq)
 					NAPI_DEBUG("WARN: frq(%d)!=clfrq(%d)\n",
 						   cpus[i].max_freq, clfrq);
-				if (clfrq >= bigfrq) {
+				if (clfrq >= bigfrq &&
+				    (curcl <= 1 || napid->bigcl_head < 0)) {
 					bigfrq = clfrq;
-					napid->bigcl_head  = curclhead;
+					napid->bigcl_head = curclhead;
 					NAPI_DEBUG("bigcl=%d\n", curclhead);
 				}
 				if (clfrq < lilfrq) {
@@ -1415,7 +1416,18 @@ int hif_napi_cpu_init(struct hif_opaque_softc *hif)
 					? QCA_NAPI_CPU_UP
 					: QCA_NAPI_CPU_DOWN));
 		cpus[i].core_id     = topology_core_id(i);
-		cpus[i].cluster_id  = topology_physical_package_id(i);
+		if (!cpumask_equal(cpu_lp_mask, cpu_perf_mask)) {
+			if (cpumask_test_cpu(i, cpu_lp_mask))
+				cpus[i].cluster_id = 0;
+			else if (cpumask_test_cpu(i, cpu_perf_mask))
+				cpus[i].cluster_id = 1;
+			else
+				cpus[i].cluster_id = 2;
+		} else {
+			cpus[i].cluster_id = clamp_t(int,
+						     topology_cluster_id(i),
+						     0, 2);
+		}
 		cpumask_copy(&(cpus[i].core_mask),
 			     topology_core_cpumask(i));
 		record_sibling_cpumask(cpus, i);
