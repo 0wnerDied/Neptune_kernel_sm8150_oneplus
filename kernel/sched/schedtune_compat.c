@@ -232,7 +232,9 @@ bool schedtune_compat_should_pack_silver(struct task_struct *p)
 	if (p->flags & PF_KTHREAD) {
 		if (p->flags & (PF_NO_SETAFFINITY | PF_PERF_CRITICAL))
 			return false;
-		if (task_is_vip(p) && guacamole_interaction_active())
+		if (atomic_read(&p->dynamic_vip) != 0)
+			return false;
+		if (READ_ONCE(p->static_vip) && guacamole_interaction_active())
 			return false;
 		return true;
 	}
