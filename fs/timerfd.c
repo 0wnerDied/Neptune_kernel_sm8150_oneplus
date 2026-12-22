@@ -127,12 +127,13 @@ static void timerfd_resume_work(struct work_struct *work)
 static DECLARE_WORK(timerfd_work, timerfd_resume_work);
 
 /*
- * Invoked from timekeeping_resume(). Defer the actual update to work so
- * timerfd_clock_was_set() runs in task context.
+ * Invoked from timekeeping_resume(). Defer the actual update to a freezable
+ * workqueue so timerfd_clock_was_set() runs after genuine suspend exit
+ * rather than inside s2idle_loop() on intermediate tick_unfreeze() wakeups.
  */
 void timerfd_resume(void)
 {
-	schedule_work(&timerfd_work);
+	queue_work(system_freezable_wq, &timerfd_work);
 }
 
 static void __timerfd_remove_cancel(struct timerfd_ctx *ctx)
