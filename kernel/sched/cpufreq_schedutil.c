@@ -18,8 +18,7 @@
 #define SUGOV_HISPEED_SILVER_KHZ	1113600U
 #define SUGOV_HISPEED_GOLD_KHZ		1497600U
 #define SUGOV_HISPEED_PRIME_KHZ		1612800U
-#define SUGOV_HISPEED_LOAD_PCT		80UL
-#define SUGOV_ABOVE_HISPEED_DELAY_NS	(4LL * NSEC_PER_MSEC)
+#define SUGOV_ABOVE_HISPEED_DELAY_NS	(2LL * NSEC_PER_MSEC)
 
 static DEFINE_STATIC_KEY_FALSE(sugov_screen_off);
 
@@ -320,27 +319,29 @@ static unsigned int sugov_sm8150_hispeed_freq(unsigned int cpu)
 }
 
 static unsigned int sugov_apply_hispeed(struct sugov_policy *sg_policy,
-					u64 time, unsigned long util,
-					unsigned long max, unsigned int freq,
+					u64 time, unsigned int freq,
 					bool bypass_hispeed)
 {
 	unsigned int hispeed = sg_policy->hispeed_freq;
 
-	if (!hispeed || !max)
+	if (!hispeed)
 		return freq;
 
-	if (util * 100 >= max * SUGOV_HISPEED_LOAD_PCT) {
-		if (!sg_policy->hispeed_enter_ns)
-			sg_policy->hispeed_enter_ns = time;
-	} else {
+	if (freq <= hispeed) {
 		sg_policy->hispeed_enter_ns = 0;
+		return freq;
 	}
 
-	if (freq <= hispeed || bypass_hispeed)
+	if (!sg_policy->hispeed_enter_ns)
+		sg_policy->hispeed_enter_ns = time;
+
+	if (bypass_hispeed)
 		return freq;
 
-	if (!sg_policy->hispeed_enter_ns ||
-	    (s64)(time - sg_policy->hispeed_enter_ns) <
+	if (guacamole_interaction_active() && sg_policy->policy->cpu < 7)
+		return freq;
+
+	if ((s64)(time - sg_policy->hispeed_enter_ns) <
 	    SUGOV_ABOVE_HISPEED_DELAY_NS)
 		return hispeed;
 
@@ -369,8 +370,7 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy, u64 time,
 		(sg_policy->hispeed_freq && bw_min &&
 		 map_util_freq(bw_min, ref_freq, max) >
 		 sg_policy->hispeed_freq);
-	freq = sugov_apply_hispeed(sg_policy, time, util, max, freq,
-				   bypass_hispeed);
+	freq = sugov_apply_hispeed(sg_policy, time, freq, bypass_hispeed);
 
 	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
 		return sg_policy->next_freq;
