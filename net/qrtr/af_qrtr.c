@@ -3,6 +3,7 @@
  * Copyright (c) 2015, Sony Mobile Communications Inc.
  * Copyright (c) 2013, The Linux Foundation. All rights reserved.
  */
+#include <linux/cgroup.h>
 #include <linux/cred.h>
 #include <linux/delay.h>
 #include <linux/module.h>
@@ -111,6 +112,7 @@ struct qrtr_sock {
 	struct sock sk;
 	struct sockaddr_qrtr us;
 	struct sockaddr_qrtr peer;
+	struct pid *owner_pid;
 	bool passive_ctrl;
 	enum qrtr_del_scope del_scope;
 	unsigned int del_node;
@@ -766,6 +768,14 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 		if (!ipc)
 			goto err;
 
+		if ((cb->type == QRTR_TYPE_NEW_SERVER ||
+		     cb->type == QRTR_TYPE_DEL_SERVER) &&
+		    pid_is_cgroup_frozen(ipc->owner_pid)) {
+			qrtr_port_put(ipc);
+			consume_skb(skb);
+			return 0;
+		}
+
 		if (sock_queue_rcv_skb(&ipc->sk, skb)) {
 			qrtr_port_put(ipc);
 			goto err;
@@ -1252,6 +1262,13 @@ static int qrtr_local_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 		return -ENODEV;
 	}
 
+	if ((type == QRTR_TYPE_NEW_SERVER || type == QRTR_TYPE_DEL_SERVER) &&
+	    pid_is_cgroup_frozen(ipc->owner_pid)) {
+		qrtr_port_put(ipc);
+		consume_skb(skb);
+		return 0;
+	}
+
 	cb = (struct qrtr_cb *)skb->cb;
 	cb->src_node = from->sq_node;
 	cb->src_port = from->sq_port;
@@ -1634,8 +1651,12 @@ static int qrtr_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
 
 static void qrtr_sock_destruct(struct sock *sk)
 {
+	struct qrtr_sock *ipc = qrtr_sk(sk);
+
 	/* A receiver holding a port reference can enqueue during close. */
 	skb_queue_purge(&sk->sk_receive_queue);
+	put_pid(ipc->owner_pid);
+	ipc->owner_pid = NULL;
 }
 
 static int qrtr_release(struct socket *sock)
@@ -1725,6 +1746,7 @@ static int qrtr_create(struct net *net, struct socket *sock,
 	ipc->us.sq_family = AF_QIPCRTR;
 	ipc->us.sq_node = qrtr_local_nid;
 	ipc->us.sq_port = 0;
+	ipc->owner_pid = kern ? NULL : get_pid(task_tgid(current));
 
 	return 0;
 }
