@@ -1583,6 +1583,65 @@ void kthread_flush_worker(struct kthread_worker *worker)
 EXPORT_SYMBOL_GPL(kthread_flush_worker);
 
 /**
+ * kthread_worker_set_cpus_allowed - Set persistent CPU affinity for a worker
+ * @worker: kthread worker created by kthread_run_worker()
+ * @mask: preferred CPU mask for @worker->task
+ *
+ * Flush @worker first so startup kthread_affine_node() has completed, then
+ * install @mask as preferred_affinity under kthread_affinity_lock and apply
+ * it to @worker->task so startup and CPU hotplug cannot reset the mask.
+ *
+ * Returns 0 on success or a negative error code.
+ */
+int kthread_worker_set_cpus_allowed(struct kthread_worker *worker,
+				    const struct cpumask *mask)
+{
+	struct task_struct *p;
+	struct kthread *kthread;
+	cpumask_var_t affinity;
+	struct cpumask *pref;
+	int ret = 0;
+
+	if (!worker || !worker->task || !mask)
+		return -EINVAL;
+
+	kthread_flush_worker(worker);
+
+	p = worker->task;
+	kthread = to_kthread(p);
+	if (!kthread)
+		return -EINVAL;
+
+	if (!zalloc_cpumask_var(&affinity, GFP_KERNEL))
+		return -ENOMEM;
+
+	pref = kzalloc_obj(struct cpumask);
+	if (!pref) {
+		ret = -ENOMEM;
+		goto out_free_affinity;
+	}
+	cpumask_copy(pref, mask);
+
+	mutex_lock(&kthread_affinity_lock);
+	if (kthread->preferred_affinity) {
+		cpumask_copy(kthread->preferred_affinity, mask);
+		kfree(pref);
+	} else {
+		kthread->preferred_affinity = pref;
+	}
+	if (list_empty(&kthread->affinity_node))
+		list_add_tail(&kthread->affinity_node, &kthread_affinity_list);
+	kthread_fetch_affinity(kthread, affinity);
+	ret = set_cpus_allowed_ptr(p, affinity);
+	mutex_unlock(&kthread_affinity_lock);
+
+out_free_affinity:
+	free_cpumask_var(affinity);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(kthread_worker_set_cpus_allowed);
+
+/**
  * kthread_destroy_worker - destroy a kthread worker
  * @worker: worker to be destroyed
  *
