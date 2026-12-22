@@ -24,6 +24,7 @@
 #include <linux/once.h>
 #include <linux/pm_runtime.h>
 #include <linux/pstore_ram.h>
+#include <linux/sched/vip.h>
 #include <linux/security.h>
 #include <linux/sort.h>
 #include <linux/string_helpers.h>
@@ -5460,9 +5461,16 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 		goto error_pwrctrl_close;
 	}
 
-	sched_set_fifo(device->events_worker->task);
-	device->events_worker->task->flags |= PF_PERF_CRITICAL;
-	set_cpus_allowed_ptr(device->events_worker->task, cpu_perf_mask);
+	{
+		struct cpumask allowed;
+
+		cpumask_or(&allowed, cpu_lp_mask, cpu_perf_mask);
+		sched_set_fifo(device->events_worker->task);
+		vip_set_static(device->events_worker->task, true);
+		if (!cpumask_empty(&allowed))
+			kthread_worker_set_cpus_allowed(device->events_worker,
+							&allowed);
+	}
 
 	status = kgsl_reclaim_init();
 	if (status)

@@ -6,6 +6,7 @@
 
 #include <linux/once.h>
 #include <linux/pstore_ram.h>
+#include <linux/sched/vip.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
 #include <soc/qcom/msm_performance.h>
@@ -2746,9 +2747,15 @@ int adreno_dispatcher_init(struct adreno_device *adreno_dev)
 		kobject_put(&dispatcher->kobj);
 		return PTR_ERR(adreno_dev->scheduler_worker);
 	}
-	adreno_dev->scheduler_worker->task->flags |= PF_PERF_CRITICAL;
-	set_cpus_allowed_ptr(adreno_dev->scheduler_worker->task,
-			     cpu_perf_mask);
+	{
+		struct cpumask allowed;
+
+		cpumask_or(&allowed, cpu_lp_mask, cpu_perf_mask);
+		vip_set_static(adreno_dev->scheduler_worker->task, true);
+		if (!cpumask_empty(&allowed))
+			kthread_worker_set_cpus_allowed(adreno_dev->scheduler_worker,
+							&allowed);
+	}
 
 	WARN_ON(sysfs_create_files(&device->dev->kobj, _dispatch_attr_list));
 
