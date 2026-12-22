@@ -240,7 +240,7 @@ L(copy64_from_start):
 	ret
 SYM_FUNC_END(__pi_memcpy_generic)
 
-#ifdef CONFIG_AS_HAS_MOPS
+#if defined(CONFIG_AS_HAS_MOPS) && !defined(CONFIG_ONEPLUS_BOOT_MODE)
 	.arch_extension mops
 SYM_FUNC_START(__pi_memcpy)
 alternative_if_not ARM64_HAS_MOPS

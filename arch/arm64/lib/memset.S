@@ -204,7 +204,7 @@ SYM_FUNC_START_LOCAL(__pi_memset_generic)
 	ret
 SYM_FUNC_END(__pi_memset_generic)
 
-#ifdef CONFIG_AS_HAS_MOPS
+#if defined(CONFIG_AS_HAS_MOPS) && !defined(CONFIG_ONEPLUS_BOOT_MODE)
 	.arch_extension mops
 SYM_FUNC_START(__pi_memset)
 alternative_if_not ARM64_HAS_MOPS
