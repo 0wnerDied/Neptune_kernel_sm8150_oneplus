@@ -62,7 +62,17 @@ static bool frame_rtg_match_render_comm(const char *comm)
 	    !strcmp(comm, "UnityMain") ||
 	    !strcmp(comm, "UnityGfxDeviceW") ||
 	    !strcmp(comm, "CrRendererMain") ||
-	    !strcmp(comm, "VizCompositorTh"))
+	    !strcmp(comm, "VizCompositorTh") ||
+	    !strcmp(comm, "1.ui") ||
+	    !strcmp(comm, "1.raster") ||
+	    !strncmp(comm, "io.flutter.", 11) ||
+	    !strcmp(comm, "Compositor") ||
+	    !strcmp(comm, "CrGpuMain") ||
+	    !strncmp(comm, "WMShell", 7) ||
+	    !strncmp(comm, "HwuiTask", 8) ||
+	    !strcmp(comm, "android.ui") ||
+	    !strncmp(comm, "android.anim", 12) ||
+	    !strcmp(comm, "android.display"))
 		return true;
 
 	return false;
