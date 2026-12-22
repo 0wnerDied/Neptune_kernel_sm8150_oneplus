@@ -467,6 +467,8 @@ struct binder_proc {
 	wait_queue_head_t freeze_wait;
 	struct dbitmap dmap;
 	struct list_head todo;
+	struct list_head fg_todo;
+	u8 fg_skip_cnt;
 	struct binder_stats stats;
 	struct list_head delivered_death;
 	struct list_head delivered_freeze;
