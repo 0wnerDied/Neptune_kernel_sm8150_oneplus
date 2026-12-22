@@ -446,6 +446,10 @@
 	};
 };
 
+&cpu7 {
+	capacity-dmips-mhz = <1088>;
+};
+
 &cluster_sleep_0 {
 	/* 6724 us residency + 3263 us entry latency = 9987 us total */
 	min-residency-us = <6724>;
