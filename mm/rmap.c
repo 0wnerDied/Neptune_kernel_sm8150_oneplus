@@ -54,7 +54,9 @@
 
 #include <linux/mm.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/rt.h>
 #include <linux/sched/task.h>
+#include <linux/zswapd.h>
 #include <linux/pagemap.h>
 #include <linux/swap.h>
 #include <linux/leafops.h>
@@ -922,6 +924,28 @@ struct folio_referenced_arg {
 /*
  * arg: folio_referenced_arg will be passed
  */
+static bool rmap_mm_is_protected(struct mm_struct *mm)
+{
+#ifdef CONFIG_MEMCG
+	struct task_struct *owner;
+	bool protected = false;
+
+	if (!mm)
+		return false;
+
+	rcu_read_lock();
+	owner = rcu_dereference(mm->owner);
+	if (owner)
+		protected = rt_task(owner) ||
+			    schedtune_compat_prefer_idle(owner);
+	rcu_read_unlock();
+
+	return protected;
+#else
+	return false;
+#endif
+}
+
 static bool folio_referenced_one(struct folio *folio,
 		struct vm_area_struct *vma, unsigned long address, void *arg)
 {
@@ -965,6 +989,13 @@ static bool folio_referenced_one(struct folio *folio,
 		 * the exiting or OOM-reaped process. This avoids redundant
 		 * swap-out followed by an immediate unmap.
 		 */
+		if (current_is_zswapd() && folio_test_anon(folio) &&
+		    rmap_mm_is_protected(vma->vm_mm)) {
+			pra->referenced = -1;
+			page_vma_mapped_walk_done(&pvmw);
+			return false;
+		}
+
 		if ((!atomic_read(&vma->vm_mm->mm_users) ||
 		    check_stable_address_space(vma->vm_mm)) &&
 		    folio_test_anon(folio) && folio_test_swapbacked(folio) &&

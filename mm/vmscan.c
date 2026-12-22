@@ -59,6 +59,7 @@
 #include <linux/mmu_notifier.h>
 #include <linux/parser.h>
 #include <linux/swap_ops.h>
+#include <linux/zswapd.h>
 
 #include <asm/tlbflush.h>
 #include <asm/div64.h>
@@ -5444,7 +5445,8 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 
 	need_rotate = try_to_shrink_lruvec(lruvec, sc);
 
-	shrink_slab(sc->gfp_mask, pgdat->node_id, memcg, sc->priority);
+	if (!current_is_zswapd())
+		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg, sc->priority);
 
 	if (!sc->proactive)
 		vmpressure(sc->gfp_mask, sc->order, memcg, false,
@@ -6556,8 +6558,9 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 
 		shrink_lruvec(lruvec, sc);
 
-		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
-			    sc->priority);
+		if (!current_is_zswapd())
+			shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
+				    sc->priority);
 
 		/* Record the group's reclaim efficiency */
 		if (!sc->proactive)
@@ -7920,6 +7923,8 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 	if (!cpuset_zone_allowed(zone, gfp_flags))
 		return;
 
+	wake_all_zswapd();
+
 	pgdat = zone->zone_pgdat;
 	curr_idx = READ_ONCE(pgdat->kswapd_highest_zoneidx);
 
@@ -7952,6 +7957,47 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 				      gfp_flags);
 	wake_up_interruptible(&pgdat->kswapd_wait);
 }
+
+#ifdef CONFIG_SWAP
+unsigned long zswapd_reclaim_anon(unsigned long nr_to_reclaim)
+{
+	int swappiness = SWAPPINESS_ANON_ONLY;
+	unsigned long total_reclaimed = 0;
+	pg_data_t *pgdat;
+
+	for_each_online_pgdat(pgdat) {
+		struct scan_control sc = {
+			.nr_to_reclaim = max(nr_to_reclaim - total_reclaimed,
+					     SWAP_CLUSTER_MAX),
+			.gfp_mask = GFP_KERNEL,
+			.reclaim_idx = MAX_NR_ZONES - 1,
+			.proactive_swappiness = &swappiness,
+			.priority = DEF_PRIORITY / 2,
+			.may_writepage = 1,
+			.may_unmap = 1,
+			.may_swap = 1,
+			.proactive = 1,
+		};
+		unsigned int noreclaim_flag;
+
+		fs_reclaim_acquire(sc.gfp_mask);
+		noreclaim_flag = memalloc_noreclaim_save();
+		set_task_reclaim_state(current, &sc.reclaim_state);
+
+		shrink_node(pgdat, &sc);
+
+		set_task_reclaim_state(current, NULL);
+		memalloc_noreclaim_restore(noreclaim_flag);
+		fs_reclaim_release(sc.gfp_mask);
+
+		total_reclaimed += sc.nr_reclaimed;
+		if (total_reclaimed >= nr_to_reclaim)
+			break;
+	}
+
+	return total_reclaimed;
+}
+#endif
 
 void kswapd_clear_hopeless(pg_data_t *pgdat, enum kswapd_clear_hopeless_reason reason)
 {

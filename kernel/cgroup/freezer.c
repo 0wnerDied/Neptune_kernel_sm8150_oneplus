@@ -8,6 +8,7 @@
 #include <linux/sched/signal.h>
 #include <linux/spinlock.h>
 #include <linux/swap.h>
+#include <linux/zswapd.h>
 
 #include "cgroup-internal.h"
 
