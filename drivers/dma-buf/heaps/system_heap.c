@@ -10,25 +10,39 @@
  *	Andrew F. Davis <afd@ti.com>
  */
 
+#include <linux/atomic.h>
 #include <linux/cc_platform.h>
+#include <linux/cpumask.h>
+#include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-direct.h>
 #include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-heap.h>
 #include <linux/err.h>
+#include <linux/freezer.h>
 #include <linux/highmem.h>
 #include <linux/iommu.h>
 #include <linux/iommu-dma.h>
+#include <linux/kthread.h>
 #include <linux/mem_encrypt.h>
 #include <linux/mm.h>
+#include <linux/mmzone.h>
 #include <linux/set_memory.h>
 #include <linux/module.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/pgtable.h>
 #include <linux/printk.h>
 #include <linux/scatterlist.h>
+#include <linux/sched.h>
+#include <linux/shrinker.h>
+#include <linux/spinlock.h>
+#include <linux/swap.h>
 #include <linux/swiotlb.h>
 #include <linux/vmalloc.h>
+#include <linux/vmstat.h>
+#include <linux/wait.h>
+#include <uapi/linux/sched/types.h>
 
 struct system_heap_priv {
 	bool uncached;
@@ -72,6 +86,335 @@ static gfp_t order_flags[] = {HIGH_ORDER_GFP, HIGH_ORDER_GFP, LOW_ORDER_GFP};
  */
 static const unsigned int orders[] = {8, 4, 0};
 #define NUM_ORDERS ARRAY_SIZE(orders)
+
+/* Cap pooled and deferred-free pages at 48 MiB total across all orders. */
+#define SYSTEM_HEAP_POOL_MAX_PAGES		(48UL << (20 - PAGE_SHIFT))
+#define SYSTEM_HEAP_POOL_LOWMEM_MAX_PAGES	(16UL << (20 - PAGE_SHIFT))
+
+struct system_heap_page_pool {
+	spinlock_t lock; /* protects items list */
+	struct list_head items;
+	unsigned int order;
+};
+
+static struct system_heap_page_pool cached_pools[NUM_ORDERS];
+static struct system_heap_page_pool uncached_pools[NUM_ORDERS];
+static DEFINE_SPINLOCK(deferred_free_lock);
+static LIST_HEAD(deferred_free_list);
+static DECLARE_WAIT_QUEUE_HEAD(deferred_free_wq);
+static atomic_long_t pool_ready_pages = ATOMIC_LONG_INIT(0);
+static atomic_long_t pool_deferred_pages = ATOMIC_LONG_INIT(0);
+static struct task_struct *deferred_free_task;
+static struct device *system_uncached_dev;
+
+static int system_heap_order_to_index(unsigned int order)
+{
+	int i;
+
+	for (i = 0; i < NUM_ORDERS; i++) {
+		if (orders[i] == order)
+			return i;
+	}
+	return -1;
+}
+
+static bool system_heap_flush_uncached_page(struct device *dev,
+					    struct page *page,
+					    unsigned int order)
+{
+	size_t size = PAGE_SIZE << order;
+	dma_addr_t addr;
+	bool bounced;
+
+	if (!dev)
+		return false;
+
+	addr = dma_map_page(dev, page, 0, size, DMA_BIDIRECTIONAL);
+	if (dma_mapping_error(dev, addr))
+		return false;
+
+	bounced = !!swiotlb_find_pool(dev, dma_to_phys(dev, addr));
+	dma_unmap_page(dev, addr, size, DMA_BIDIRECTIONAL);
+	return !bounced;
+}
+
+static void system_heap_zero_pages(struct page *page, unsigned int order)
+{
+	unsigned int i, nr = 1U << order;
+
+	for (i = 0; i < nr; i++) {
+		clear_highpage(page + i);
+		if ((i & 15) == 15)
+			cond_resched();
+	}
+}
+
+static struct page *system_heap_pool_pop(struct system_heap_page_pool *pool)
+{
+	struct page *page = NULL;
+	unsigned long flags;
+	long nr;
+
+	spin_lock_irqsave(&pool->lock, flags);
+	if (!list_empty(&pool->items)) {
+		page = list_first_entry(&pool->items, struct page, lru);
+		list_del_init(&page->lru);
+	}
+	spin_unlock_irqrestore(&pool->lock, flags);
+
+	if (page) {
+		nr = 1L << pool->order;
+		atomic_long_sub(nr, &pool_ready_pages);
+		mod_node_page_state(page_pgdat(page),
+				    NR_KERNEL_MISC_RECLAIMABLE, -nr);
+	}
+
+	return page;
+}
+
+static void system_heap_pool_push(struct system_heap_page_pool *pool,
+				  struct page *page)
+{
+	unsigned long flags;
+	long nr = 1L << pool->order;
+
+	spin_lock_irqsave(&pool->lock, flags);
+	list_add(&page->lru, &pool->items);
+	spin_unlock_irqrestore(&pool->lock, flags);
+
+	atomic_long_add(nr, &pool_ready_pages);
+}
+
+static unsigned long system_heap_usable_free_pages(void)
+{
+	unsigned long free_pages = global_zone_page_state(NR_FREE_PAGES);
+	unsigned long cma_pages = global_zone_page_state(NR_FREE_CMA_PAGES);
+
+	return free_pages > cma_pages ? free_pages - cma_pages : 0;
+}
+
+static bool system_heap_bypass_pool(unsigned int order, long pool_pages)
+{
+	unsigned long usable_free = system_heap_usable_free_pages();
+
+	if (pool_pages > SYSTEM_HEAP_POOL_MAX_PAGES)
+		return true;
+
+	if (usable_free <= totalreserve_pages / 2)
+		return true;
+
+	if (usable_free <= totalreserve_pages) {
+		if (order == 0)
+			return true;
+		if (pool_pages > SYSTEM_HEAP_POOL_LOWMEM_MAX_PAGES)
+			return true;
+	}
+
+	return false;
+}
+
+static void system_heap_deferred_free(struct page *page, bool uncached)
+{
+	unsigned int order = compound_order(page);
+	long nr = 1L << order;
+	long pool_pages;
+	unsigned long flags;
+	bool wake = false;
+	int idx;
+
+	if (unlikely(page_ref_count(page) != 1)) {
+		__free_pages(page, order);
+		return;
+	}
+
+	idx = system_heap_order_to_index(order);
+	pool_pages = atomic_long_read(&pool_ready_pages) +
+		     atomic_long_read(&pool_deferred_pages) + nr;
+	if (idx < 0 || !READ_ONCE(deferred_free_task) ||
+	    system_heap_bypass_pool(order, pool_pages)) {
+		__free_pages(page, order);
+		return;
+	}
+
+	set_page_private(page, uncached ? 1 : 0);
+	atomic_long_add(nr, &pool_deferred_pages);
+	mod_node_page_state(page_pgdat(page), NR_KERNEL_MISC_RECLAIMABLE, nr);
+
+	spin_lock_irqsave(&deferred_free_lock, flags);
+	wake = list_empty(&deferred_free_list);
+	list_add_tail(&page->lru, &deferred_free_list);
+	spin_unlock_irqrestore(&deferred_free_lock, flags);
+
+	if (wake)
+		wake_up(&deferred_free_wq);
+}
+
+static int system_heap_deferred_free_thread(void *data)
+{
+	const struct sched_param param = { .sched_priority = 0 };
+
+	set_freezable();
+	set_cpus_allowed_ptr(current, cpu_lp_mask);
+	sched_setscheduler_nocheck(current, SCHED_IDLE, &param);
+
+	while (!kthread_should_stop()) {
+		struct page *page = NULL;
+		unsigned long flags;
+		unsigned int order;
+		bool uncached;
+		long nr;
+		int idx;
+
+		wait_event_freezable(deferred_free_wq,
+				     kthread_should_stop() ||
+				     !list_empty_careful(&deferred_free_list));
+		if (kthread_should_stop())
+			break;
+
+		if (guacamole_interaction_active()) {
+			msleep_interruptible(120);
+			try_to_freeze();
+			continue;
+		}
+
+		spin_lock_irqsave(&deferred_free_lock, flags);
+		if (!list_empty(&deferred_free_list)) {
+			page = list_first_entry(&deferred_free_list,
+						struct page, lru);
+			list_del_init(&page->lru);
+		}
+		spin_unlock_irqrestore(&deferred_free_lock, flags);
+
+		if (!page)
+			continue;
+
+		uncached = !!page_private(page);
+		set_page_private(page, 0);
+		order = compound_order(page);
+		nr = 1L << order;
+		atomic_long_sub(nr, &pool_deferred_pages);
+
+		idx = system_heap_order_to_index(order);
+		if (unlikely(page_ref_count(page) != 1) || idx < 0 ||
+		    system_heap_bypass_pool(order,
+					    atomic_long_read(&pool_ready_pages) + nr)) {
+			mod_node_page_state(page_pgdat(page),
+					    NR_KERNEL_MISC_RECLAIMABLE, -nr);
+			__free_pages(page, order);
+			continue;
+		}
+
+		system_heap_zero_pages(page, order);
+		if (uncached) {
+			struct device *dev = READ_ONCE(system_uncached_dev);
+
+			if (!system_heap_flush_uncached_page(dev, page, order)) {
+				mod_node_page_state(page_pgdat(page),
+						    NR_KERNEL_MISC_RECLAIMABLE,
+						    -nr);
+				__free_pages(page, order);
+				continue;
+			}
+			system_heap_pool_push(&uncached_pools[idx], page);
+		} else {
+			system_heap_pool_push(&cached_pools[idx], page);
+		}
+	}
+
+	return 0;
+}
+
+static unsigned long system_heap_pool_shrink_count(struct shrinker *shrinker,
+						   struct shrink_control *sc)
+{
+	long total = atomic_long_read(&pool_deferred_pages) +
+		     atomic_long_read(&pool_ready_pages);
+
+	return total > 0 ? total : SHRINK_EMPTY;
+}
+
+static unsigned long system_heap_pool_shrink_scan(struct shrinker *shrinker,
+						  struct shrink_control *sc)
+{
+	unsigned long freed = 0;
+	unsigned long flags;
+	int i;
+
+	while (freed < sc->nr_to_scan) {
+		struct page *page = NULL;
+		unsigned int order;
+		long nr;
+
+		spin_lock_irqsave(&deferred_free_lock, flags);
+		if (!list_empty(&deferred_free_list)) {
+			page = list_first_entry(&deferred_free_list,
+						struct page, lru);
+			list_del_init(&page->lru);
+		}
+		spin_unlock_irqrestore(&deferred_free_lock, flags);
+
+		if (!page)
+			break;
+
+		set_page_private(page, 0);
+		order = compound_order(page);
+		nr = 1L << order;
+		atomic_long_sub(nr, &pool_deferred_pages);
+		mod_node_page_state(page_pgdat(page),
+				    NR_KERNEL_MISC_RECLAIMABLE, -nr);
+		__free_pages(page, order);
+		freed += nr;
+	}
+
+	for (i = NUM_ORDERS - 1; i >= 0 && freed < sc->nr_to_scan; i--) {
+		struct page *page;
+
+		while (freed < sc->nr_to_scan) {
+			page = system_heap_pool_pop(&cached_pools[i]);
+			if (!page)
+				page = system_heap_pool_pop(&uncached_pools[i]);
+			if (!page)
+				break;
+			__free_pages(page, orders[i]);
+			freed += 1UL << orders[i];
+		}
+	}
+
+	return freed ?: SHRINK_STOP;
+}
+
+static void __init system_heap_pool_init(void)
+{
+	struct shrinker *shrinker;
+	struct task_struct *task;
+	int i;
+
+	for (i = 0; i < NUM_ORDERS; i++) {
+		spin_lock_init(&cached_pools[i].lock);
+		INIT_LIST_HEAD(&cached_pools[i].items);
+		cached_pools[i].order = orders[i];
+
+		spin_lock_init(&uncached_pools[i].lock);
+		INIT_LIST_HEAD(&uncached_pools[i].items);
+		uncached_pools[i].order = orders[i];
+	}
+
+	shrinker = shrinker_alloc(0, "dmabuf-system-heap-pool");
+	if (shrinker) {
+		shrinker->count_objects = system_heap_pool_shrink_count;
+		shrinker->scan_objects = system_heap_pool_shrink_scan;
+		shrinker->seeks = 1;
+		shrinker_register(shrinker);
+	}
+
+	task = kthread_run(system_heap_deferred_free_thread, NULL,
+			   "dmabuf_sys_pool");
+	if (!IS_ERR(task))
+		WRITE_ONCE(deferred_free_task, task);
+	else
+		pr_warn("dma-buf system heap: deferred free worker failed: %ld\n",
+			PTR_ERR(task));
+}
 
 static int system_heap_set_page_decrypted(struct page *page)
 {
@@ -447,11 +790,15 @@ static void system_heap_dma_buf_release(struct dma_buf *dmabuf)
 		 * Intentionally leak pages that cannot be re-encrypted
 		 * to prevent shared memory from being reused.
 		 */
-		if (cc_shared_buffer(buffer) &&
-		    system_heap_set_page_encrypted(page))
-			continue;
-
-		__free_pages(page, compound_order(page));
+		if (cc_shared_buffer(buffer)) {
+			if (system_heap_set_page_encrypted(page))
+				continue;
+			__free_pages(page, compound_order(page));
+		} else if (mem_accounting) {
+			__free_pages(page, compound_order(page));
+		} else {
+			system_heap_deferred_free(page, buffer->uncached);
+		}
 	}
 	sg_free_table(table);
 	kfree(buffer);
@@ -471,17 +818,37 @@ static const struct dma_buf_ops system_heap_buf_ops = {
 };
 
 static struct page *alloc_largest_available(unsigned long size,
-					    unsigned int max_order)
+					    unsigned int max_order,
+					    bool uncached, bool cc_shared,
+					    bool *from_pool)
 {
 	struct page *page;
 	int i;
 	gfp_t flags;
 
+	*from_pool = false;
 	for (i = 0; i < NUM_ORDERS; i++) {
-		if (size <  (PAGE_SIZE << orders[i]))
+		if (size < (PAGE_SIZE << orders[i]))
 			continue;
 		if (max_order < orders[i])
 			continue;
+		if (!mem_accounting && !cc_shared) {
+			if (uncached) {
+				page = system_heap_pool_pop(&uncached_pools[i]);
+			} else {
+				page = system_heap_pool_pop(&cached_pools[i]);
+				if (!page) {
+					struct system_heap_page_pool *up;
+
+					up = &uncached_pools[i];
+					page = system_heap_pool_pop(up);
+				}
+			}
+			if (page) {
+				*from_pool = true;
+				return page;
+			}
+		}
 		flags = order_flags[i];
 		if (mem_accounting)
 			flags |= __GFP_ACCOUNT;
@@ -505,6 +872,7 @@ static struct dma_buf *system_heap_allocate(struct dma_heap *heap,
 	struct system_heap_priv *priv = dma_heap_get_drvdata(heap);
 	bool uncached = priv->uncached;
 	bool cc_shared = priv->cc_shared;
+	bool need_uncached_flush = false;
 	struct dma_buf *dmabuf;
 	struct sg_table *table;
 	struct scatterlist *sg;
@@ -535,9 +903,18 @@ static struct dma_buf *system_heap_allocate(struct dma_heap *heap,
 			goto free_buffer;
 		}
 
-		page = alloc_largest_available(size_remaining, max_order);
+		bool from_pool = false;
+
+		page = alloc_largest_available(size_remaining, max_order,
+					       uncached, cc_shared,
+					       &from_pool);
 		if (!page)
 			goto free_buffer;
+		if (uncached && !from_pool &&
+		    !system_heap_flush_uncached_page(dma_heap_get_dev(heap),
+						     page,
+						     compound_order(page)))
+			need_uncached_flush = true;
 
 		list_add_tail(&page->lru, &pages);
 		size_remaining -= page_size(page);
@@ -570,7 +947,7 @@ static struct dma_buf *system_heap_allocate(struct dma_heap *heap,
 	 * cpu and thus it is likely cached. Map (and implicitly flush) and
 	 * unmap it now so we don't get corruption later on.
 	 */
-	if (buffer->uncached) {
+	if (buffer->uncached && need_uncached_flush) {
 		struct device *dev = dma_heap_get_dev(heap);
 
 		ret = dma_map_sgtable(dev, table, DMA_BIDIRECTIONAL, 0);
@@ -666,6 +1043,8 @@ static int __init system_heap_create(void)
 		return PTR_ERR(sys_uncached_heap);
 
 	dma_coerce_mask_and_coherent(dma_heap_get_dev(sys_uncached_heap), DMA_BIT_MASK(64));
+	WRITE_ONCE(system_uncached_dev, dma_heap_get_dev(sys_uncached_heap));
+	system_heap_pool_init();
 	mb(); /* make sure we only set allocate after dma_mask is set */
 	system_uncached_heap_ops.allocate = system_heap_allocate;
 
