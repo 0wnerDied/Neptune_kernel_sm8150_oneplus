@@ -5,7 +5,9 @@
  */
 #include <linux/cgroup.h>
 #include <linux/cred.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/netlink.h>
 #include <linux/oneplus/guacamole.h>
@@ -14,7 +16,9 @@
 #include <linux/soc/qcom/qmi.h>
 #include <linux/rcupdate.h>
 #include <linux/refcount.h>
+#include <linux/seq_file.h>
 #include <linux/sock_diag.h>
+#include <linux/suspend.h>
 #include <linux/termios.h>	/* For TIOCINQ/OUTQ */
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
@@ -117,6 +121,64 @@ struct qrtr_sock {
 	enum qrtr_del_scope del_scope;
 	unsigned int del_node;
 };
+
+#define QRTR_WAKEUP_RING_SIZE	32
+
+struct qrtr_wakeup_event {
+	u64 ts_ns;
+	u32 src_node;
+	u32 src_port;
+	u32 dst_port;
+	u32 type;
+};
+
+static struct qrtr_wakeup_event qrtr_wakeup_ring[QRTR_WAKEUP_RING_SIZE];
+static atomic_t qrtr_wakeup_seq = ATOMIC_INIT(0);
+#ifdef CONFIG_DEBUG_FS
+static struct dentry *qrtr_wakeup_dentry;
+#endif
+
+static void qrtr_record_wakeup(const struct qrtr_cb *cb)
+{
+	struct qrtr_wakeup_event *ev;
+	unsigned int idx;
+
+	if (likely(pm_suspend_target_state == PM_SUSPEND_ON))
+		return;
+
+	idx = (unsigned int)atomic_fetch_inc_relaxed(&qrtr_wakeup_seq) &
+	      (QRTR_WAKEUP_RING_SIZE - 1);
+	ev = &qrtr_wakeup_ring[idx];
+	WRITE_ONCE(ev->ts_ns, ktime_get_boottime_ns());
+	WRITE_ONCE(ev->src_node, cb->src_node);
+	WRITE_ONCE(ev->src_port, cb->src_port);
+	WRITE_ONCE(ev->dst_port, cb->dst_port);
+	WRITE_ONCE(ev->type, cb->type);
+}
+
+#ifdef CONFIG_DEBUG_FS
+static int qrtr_wakeup_stats_show(struct seq_file *m, void *v)
+{
+	unsigned int total = (unsigned int)atomic_read(&qrtr_wakeup_seq);
+	unsigned int count = min_t(unsigned int, total, QRTR_WAKEUP_RING_SIZE);
+	unsigned int start = total - count;
+	unsigned int i;
+
+	seq_printf(m, "total_wakeups: %u\n", total);
+	for (i = 0; i < count; i++) {
+		unsigned int idx = (start + i) & (QRTR_WAKEUP_RING_SIZE - 1);
+		const struct qrtr_wakeup_event *ev = &qrtr_wakeup_ring[idx];
+
+		seq_printf(m, "ts_ns=%llu src_node=%u src_port=%u dst_port=%u type=%u\n",
+			   READ_ONCE(ev->ts_ns), READ_ONCE(ev->src_node),
+			   READ_ONCE(ev->src_port), READ_ONCE(ev->dst_port),
+			   READ_ONCE(ev->type));
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(qrtr_wakeup_stats);
+#endif
 
 static inline struct qrtr_sock *qrtr_sk(struct sock *sk)
 {
@@ -700,6 +762,8 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 	if (cb->dst_port != QRTR_PORT_CTRL && cb->type != QRTR_TYPE_DATA &&
 	    cb->type != QRTR_TYPE_RESUME_TX)
 		goto err;
+
+	qrtr_record_wakeup(cb);
 
 	skb_put_data(skb, data + hdrlen, size);
 
@@ -1780,6 +1844,12 @@ static int __init qrtr_proto_init(void)
 	if (rc)
 		goto err_sock;
 
+#ifdef CONFIG_DEBUG_FS
+	qrtr_wakeup_dentry = debugfs_create_file("qrtr_wakeup_stats", 0444,
+						 NULL, NULL,
+						 &qrtr_wakeup_stats_fops);
+#endif
+
 	return 0;
 
 err_sock:
@@ -1792,6 +1862,10 @@ postcore_initcall(qrtr_proto_init);
 
 static void __exit qrtr_proto_fini(void)
 {
+#ifdef CONFIG_DEBUG_FS
+	debugfs_remove(qrtr_wakeup_dentry);
+	qrtr_wakeup_dentry = NULL;
+#endif
 	qrtr_ns_remove();
 	qrtr_unregister_family();
 	proto_unregister(&qrtr_proto);
