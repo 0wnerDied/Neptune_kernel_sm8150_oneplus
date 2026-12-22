@@ -10,6 +10,7 @@
 #include <linux/kthread.h>
 #include <linux/oneplus/sm8150.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/vip.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <uapi/linux/sched/types.h>
@@ -367,8 +368,9 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 		/* initialize commit thread */
 		commit_thread = &kms->commit_thread[crtc_idx];
 		commit_thread->dev = ddev;
-		commit_thread->worker = kthread_run_worker(0, "crtc_commit:%d",
-							   crtc->base.id);
+		commit_thread->worker = kthread_create_worker(0,
+							      "crtc_commit:%d",
+							      crtc->base.id);
 		if (IS_ERR(commit_thread->worker)) {
 			ret = PTR_ERR(commit_thread->worker);
 			DRM_DEV_ERROR(dev, "failed to create crtc_commit kthread\n");
@@ -377,12 +379,17 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 		}
 		sched_set_fifo(commit_thread->worker->task);
 		commit_thread->worker->task->flags |= PF_PERF_CRITICAL;
-		set_cpus_allowed_ptr(commit_thread->worker->task, cpu_prime_mask);
+		vip_set_static(commit_thread->worker->task, true);
+		wake_up_process(commit_thread->worker->task);
+		if (!cpumask_empty(cpu_perf_mask))
+			kthread_worker_set_cpus_allowed(commit_thread->worker,
+							cpu_perf_mask);
 
 		/* initialize event thread */
 		ev_thread = &kms->event_thread[crtc_idx];
 		ev_thread->dev = ddev;
-		ev_thread->worker = kthread_run_worker(0, "crtc_event:%d", crtc->base.id);
+		ev_thread->worker = kthread_create_worker(0, "crtc_event:%d",
+							  crtc->base.id);
 		if (IS_ERR(ev_thread->worker)) {
 			ret = PTR_ERR(ev_thread->worker);
 			DRM_DEV_ERROR(dev, "failed to create crtc_event kthread\n");
@@ -392,7 +399,11 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 
 		sched_set_fifo(ev_thread->worker->task);
 		ev_thread->worker->task->flags |= PF_PERF_CRITICAL;
-		set_cpus_allowed_ptr(ev_thread->worker->task, cpu_prime_mask);
+		vip_set_static(ev_thread->worker->task, true);
+		wake_up_process(ev_thread->worker->task);
+		if (!cpumask_empty(cpu_perf_mask))
+			kthread_worker_set_cpus_allowed(ev_thread->worker,
+							cpu_perf_mask);
 	}
 
 	ret = drm_vblank_init(ddev, ddev->mode_config.num_crtc);
