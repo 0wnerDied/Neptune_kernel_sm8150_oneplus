@@ -49,6 +49,11 @@ static inline bool vip_comm_is_static(const char *comm)
 {
 	return !strcmp(comm, "surfaceflinger") ||
 	       !strcmp(comm, "RenderEngine") ||
+	       !strncmp(comm, "composer@", 9) ||
+	       !strcmp(comm, "SDM_EventThread") ||
+	       !strcmp(comm, "TimerDispatch") ||
+	       !strcmp(comm, "app") ||
+	       !strcmp(comm, "appSf") ||
 	       !strcmp(comm, "audioserver") ||
 	       !strcmp(comm, "FastMixer");
 }
