@@ -244,7 +244,7 @@
  */
 #define CFG_PMO_MOD_DTIM_ON_SYS_SUSPEND CFG_INI_BOOL( \
 	"enable_mod_dtim_on_system_suspend", \
-	1, \
+	0, \
 	"Modulated DTIM on System suspend wow")
 
 /*
