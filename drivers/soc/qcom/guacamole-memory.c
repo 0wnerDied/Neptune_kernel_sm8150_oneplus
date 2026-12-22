@@ -50,7 +50,7 @@
 #define ICE_STAGE2_POLL_MS		1000
 #define ICE_STAGE2_MAX_TRIES		120
 #define ICE_VM_SWAPPINESS		100
-#define ICE_WMARK_SCALE_FACTOR		40
+#define ICE_WMARK_SCALE_FACTOR		65
 #define ICE_VM_REENFORCE_DELAY_MS	8000
 
 struct ice_memory_profile {
