@@ -1725,6 +1725,9 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	hba->ahit = FIELD_PREP(UFSHCI_AHIBERN8_TIMER_MASK, 5) |
 		    FIELD_PREP(UFSHCI_AHIBERN8_SCALE_MASK, 3);
 
+	/* Drop NAND VCC quickly after short standby wakes instead of 2000 ms. */
+	hba->host->rpm_autosuspend_delay = 100;
+
 	return 0;
 
 out_phy_exit:
