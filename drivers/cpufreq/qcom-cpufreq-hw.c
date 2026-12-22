@@ -7,11 +7,13 @@
 #include <linux/bitfield.h>
 #include <linux/clk-provider.h>
 #include <linux/cpufreq.h>
+#include <linux/energy_model.h>
 #include <linux/init.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/oneplus/guacamole.h>
@@ -279,18 +281,6 @@ static unsigned int qcom_cpufreq_sm8150_max_freq(unsigned int cpu)
 	if (cpu < 7)
 		return 2227200;
 	return 2419200;
-}
-
-static unsigned int qcom_cpufreq_sm8150_min_eff_freq(unsigned int cpu)
-{
-	if (!oneplus_sm8150_machine())
-		return 0;
-
-	if (cpu < 4)
-		return 672000;
-	if (cpu < 7)
-		return 1401600;
-	return 940800;
 }
 
 static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
@@ -739,19 +729,67 @@ static void qcom_cpufreq_hw_cpu_exit(struct cpufreq_policy *policy)
 	kfree(policy->freq_table);
 }
 
+static int __maybe_unused qcom_cpufreq_sm8150_em_power(struct device *dev,
+						       unsigned long *uW,
+						       unsigned long *kHz)
+{
+	struct device_node *np __free(device_node) = of_node_get(dev->of_node);
+	unsigned long freq_hz, freq_khz, uncore_khz, mV;
+	struct dev_pm_opp *opp;
+	u64 core_uW, uncore_uW;
+	u32 cap;
+	int ret;
+
+	if (!np)
+		return -EINVAL;
+
+	ret = of_property_read_u32(np, "dynamic-power-coefficient", &cap);
+	if (ret)
+		return -EINVAL;
+
+	freq_hz = *kHz * 1000;
+	opp = dev_pm_opp_find_freq_ceil(dev, &freq_hz);
+	if (IS_ERR(opp))
+		return -EINVAL;
+
+	mV = dev_pm_opp_get_voltage(opp) / 1000;
+	dev_pm_opp_put(opp);
+	if (!mV)
+		return -EINVAL;
+
+	freq_khz = freq_hz / 1000;
+	core_uW = div64_u64((u64)cap * mV * mV * freq_khz, 1000000000ULL);
+	uncore_khz = (dev->id < 4 && freq_khz < 672000) ? 672000 : freq_khz;
+	uncore_uW = div64_u64((u64)cap * uncore_khz * uncore_khz,
+			      16000000000ULL);
+
+	*uW = (unsigned long)(core_uW + uncore_uW);
+	*kHz = freq_khz;
+
+	return 0;
+}
+
 static void qcom_cpufreq_register_em(struct cpufreq_policy *policy)
 {
-	unsigned int min_eff = qcom_cpufreq_sm8150_min_eff_freq(policy->cpu);
-	struct cpufreq_frequency_table *pos;
+	struct em_data_callback em_cb = EM_DATA_CB(qcom_cpufreq_sm8150_em_power);
+	struct device *cpu_dev;
+	int nr_opp;
 
-	cpufreq_register_em_with_opp(policy);
-	if (!min_eff)
+	if (!oneplus_sm8150_machine()) {
+		cpufreq_register_em_with_opp(policy);
+		return;
+	}
+
+	cpu_dev = get_cpu_device(policy->cpu);
+	if (!cpu_dev)
 		return;
 
-	cpufreq_for_each_valid_entry(pos, policy->freq_table) {
-		if (pos->frequency < min_eff)
-			cpufreq_table_set_inefficient(policy, pos->frequency);
-	}
+	nr_opp = dev_pm_opp_get_opp_count(cpu_dev);
+	if (nr_opp <= 0)
+		return;
+
+	em_dev_register_perf_domain(cpu_dev, nr_opp, &em_cb,
+				    policy->related_cpus, true);
 }
 
 static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
