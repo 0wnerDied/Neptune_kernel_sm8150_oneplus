@@ -95,6 +95,17 @@ static const char ice_stage2_script_fmt[] =
 	"/system/bin/cmd device_config put lmkd_native thrashing_limit_decay 10 &&\n"
 	"/system/bin/cmd device_config put lmkd_native kill_heaviest_task false &&\n"
 	"/system/bin/cmd device_config put lmkd_native kill_timeout_ms 100 &&\n"
+	"/system/bin/cmd device_config put device_idle light_after_inactive_to 60000 &&\n"
+	"/system/bin/cmd device_config put device_idle light_idle_to 300000 &&\n"
+	"/system/bin/cmd device_config put device_idle inactive_to 300000 &&\n"
+	"/system/bin/cmd device_config put device_idle sensing_to 0 &&\n"
+	"/system/bin/cmd device_config put device_idle locating_to 0 &&\n"
+	"/system/bin/cmd device_config put device_idle location_accuracy 20.0 &&\n"
+	"/system/bin/cmd device_config put device_idle motion_inactive_to 120000 &&\n"
+	"/system/bin/cmd device_config put device_idle idle_after_inactive_to 300000 &&\n"
+	"/system/bin/cmd device_config put device_idle idle_pending_to 120000 &&\n"
+	"/system/bin/cmd device_config put device_idle max_idle_pending_to 300000 &&\n"
+	"/system/bin/cmd device_config put device_idle idle_to 3600000 &&\n"
 	"/system/bin/setprop lmkd.reinit 1\n";
 
 static const struct ice_memory_profile *ice_profile;
