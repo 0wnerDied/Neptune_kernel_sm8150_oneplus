@@ -484,6 +484,9 @@ static bool debug_low_async_space_locked(struct binder_alloc *alloc)
 		return false;
 	}
 
+	if (alloc->oneway_spam_detected)
+		return false;
+
 	for (n = rb_first(&alloc->allocated_buffers); n != NULL;
 		 n = rb_next(n)) {
 		buffer = rb_entry(n, struct binder_buffer, rb_node);
