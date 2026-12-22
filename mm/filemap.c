@@ -20,6 +20,7 @@
 #include <linux/kernel_stat.h>
 #include <linux/gfp.h>
 #include <linux/mm.h>
+#include <linux/sizes.h>
 #include <linux/swap.h>
 #include <linux/mm_inline.h>
 #include <linux/leafops.h>
@@ -3434,12 +3435,19 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
 		struct vm_area_struct *vma = vmf->vma;
 		const unsigned long start = vma_start_pgoff(vma);
 		const unsigned long end = vma_end_pgoff(vma);
-		unsigned long ra_end;
+		unsigned long max_ra_pages = min_t(unsigned long, ra->ra_pages,
+						   SZ_64K >> PAGE_SHIFT);
+		unsigned long order_pages, aligned_start, ra_end;
 
 		ra->order = exec_folio_order();
-		ra->start = round_down(vmf->pgoff, 1UL << ra->order);
-		ra->start = max(ra->start, start);
-		ra_end = round_up(ra->start + ra->ra_pages, 1UL << ra->order);
+		if (!max_ra_pages)
+			max_ra_pages = 1;
+		if ((1UL << ra->order) > max_ra_pages)
+			ra->order = ilog2(max_ra_pages);
+		order_pages = 1UL << ra->order;
+		aligned_start = round_down(vmf->pgoff, order_pages);
+		ra->start = max(aligned_start, start);
+		ra_end = aligned_start + round_down(max_ra_pages, order_pages);
 		ra_end = min(ra_end, end);
 		ra->size = ra_end - ra->start;
 		ra->async_size = 0;
