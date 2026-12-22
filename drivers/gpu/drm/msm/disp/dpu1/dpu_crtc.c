@@ -17,6 +17,7 @@
 #include <linux/bits.h>
 #include <linux/math64.h>
 #include <linux/of.h>
+#include <linux/frame_rtg.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/pstore_ram.h>
 #include <linux/uaccess.h>
@@ -706,6 +707,7 @@ void dpu_crtc_vblank_callback(struct drm_crtc *crtc)
 
 	dpu_crtc_get_crc(crtc);
 
+	frame_rtg_on_vblank(drm_mode_vrefresh(&crtc->mode));
 	drm_crtc_handle_vblank(crtc);
 	trace_dpu_crtc_vblank_cb(DRMID(crtc));
 }
@@ -1794,9 +1796,12 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 
 		if (!cstate->dc_internal_commit) {
 			u64 now_ns = ktime_get_mono_fast_ns();
+			unsigned int vrefresh =
+				drm_mode_vrefresh(&crtc->state->adjusted_mode);
 
 			atomic64_set(&dpu_crtc->last_sf_commit_ns, now_ns);
 			atomic64_set(&dpu_kms->last_sf_commit_ns, now_ns);
+			frame_rtg_on_commit_kickoff(vrefresh);
 		}
 
 		if (dpu_kms->plane_cust)
@@ -1974,6 +1979,7 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 
 	trace_dpu_crtc_disable(DRMID(crtc), false, dpu_crtc);
 	dpu_crtc->enabled = false;
+	frame_rtg_set_display_active(false);
 	dpu_crtc->applied_dc_pcc = (struct msm_dpu_dc_dimming){};
 	dpu_crtc->applied_dc_gc = (struct msm_dpu_dc_dimming){};
 	dpu_crtc->applied_dc_dither = 0;
@@ -2027,6 +2033,7 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 
 	trace_dpu_crtc_enable(DRMID(crtc), true, dpu_crtc);
 	dpu_crtc->enabled = true;
+	frame_rtg_set_display_active(true);
 	dpu_core_perf_crtc_reset_idle(crtc);
 	dpu_crtc->applied_dc_pcc = (struct msm_dpu_dc_dimming){};
 	dpu_crtc->applied_dc_gc = (struct msm_dpu_dc_dimming){};
