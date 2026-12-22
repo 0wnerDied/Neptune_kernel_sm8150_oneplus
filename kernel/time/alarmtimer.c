@@ -19,6 +19,8 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/debug.h>
 #include <linux/alarmtimer.h>
+#include <linux/cgroup.h>
+#include <linux/timerfd.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/posix-timers.h>
@@ -215,6 +217,24 @@ EXPORT_SYMBOL_GPL(alarm_expires_remaining);
  * set an rtc timer to fire that far into the future, which
  * will wake us from suspend.
  */
+#ifdef CONFIG_POSIX_TIMERS
+static void alarm_handle_timer(struct alarm *alarm, ktime_t now);
+#endif
+
+static bool alarmtimer_is_frozen(const struct alarm *alarm)
+{
+#ifdef CONFIG_POSIX_TIMERS
+	if (alarm->function == alarm_handle_timer) {
+		const struct k_itimer *timr = container_of(alarm,
+							   struct k_itimer,
+							   it.alarm.alarmtimer);
+
+		return pid_is_cgroup_frozen(timr->it_pid);
+	}
+#endif
+	return timerfd_alarm_owner_frozen(alarm);
+}
+
 static int alarmtimer_suspend(struct device *dev)
 {
 	ktime_t min, now, expires;
@@ -243,8 +263,16 @@ static int alarmtimer_suspend(struct device *dev)
 
 		scoped_guard(spinlock_irqsave, &base->lock) {
 			next = timerqueue_getnext(&base->timerqueue);
-			if (next)
-				next_expires = next->expires;
+			while (next) {
+				struct alarm *alarm;
+
+				alarm = container_of(next, struct alarm, node);
+				if (!alarmtimer_is_frozen(alarm)) {
+					next_expires = next->expires;
+					break;
+				}
+				next = timerqueue_iterate_next(next);
+			}
 		}
 		if (!next)
 			continue;
@@ -725,7 +753,8 @@ static int alarmtimer_do_nsleep(struct alarm *alarm, ktime_t absexp,
 	if (!alarm->data)
 		return 0;
 
-	if (freezing(current))
+	if (freezing(current) && !cgroup_task_frozen(current) &&
+	    !(READ_ONCE(current->jobctl) & JOBCTL_TRAP_FREEZE))
 		alarmtimer_freezerset(absexp, type);
 	restart = &current->restart_block;
 	if (restart->nanosleep.type != TT_NONE) {
