@@ -297,6 +297,7 @@ struct s6sy761_data {
 	struct notifier_block vrefresh_notifier;
 	struct work_struct vrefresh_work;
 	atomic_t target_vrefresh;
+	bool vrefresh_nb_registered;
 	enum msm_dpu_panel_power_state panel_state;
 	bool panel_blanked;
 	bool hold_enabled;
@@ -1947,7 +1948,7 @@ static void s6sy761_panel_notifier_unregister(void *data)
 	sdata->panel_nb_registered = false;
 	samsung_oneplus_panel_unregister_notifier(&sdata->panel_notifier);
 	if (sdata->panel_wq)
-		flush_work(&sdata->panel_work);
+		flush_workqueue(sdata->panel_wq);
 }
 
 static void s6sy761_panel_wq_destroy(void *data)
@@ -1956,7 +1957,7 @@ static void s6sy761_panel_wq_destroy(void *data)
 
 	if (!sdata->panel_wq)
 		return;
-	flush_work(&sdata->panel_work);
+	flush_workqueue(sdata->panel_wq);
 	destroy_workqueue(sdata->panel_wq);
 	sdata->panel_wq = NULL;
 }
@@ -1981,7 +1982,8 @@ static int s6sy761_vrefresh_notify(struct notifier_block *nb,
 						  vrefresh_notifier);
 
 	atomic_set(&sdata->target_vrefresh, vrefresh >= 90 ? 90 : 60);
-	schedule_work(&sdata->vrefresh_work);
+	if (sdata->panel_wq)
+		queue_work(sdata->panel_wq, &sdata->vrefresh_work);
 	return NOTIFY_OK;
 }
 
@@ -1989,7 +1991,11 @@ static void s6sy761_vrefresh_notifier_unregister(void *data)
 {
 	struct s6sy761_data *sdata = data;
 
+	if (!sdata->vrefresh_nb_registered)
+		return;
+	sdata->vrefresh_nb_registered = false;
 	samsung_oneplus_panel_unregister_vrefresh_notifier(&sdata->vrefresh_notifier);
+	cancel_work_sync(&sdata->vrefresh_work);
 }
 
 static void s6sy761_adapter_rpm_cleanup(void *data)
@@ -2976,35 +2982,32 @@ static int s6sy761_probe(struct i2c_client *client)
 	if (err)
 		return err;
 
-	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)) {
-		err = devm_work_autocancel(&client->dev, &sdata->vrefresh_work,
-					   s6sy761_vrefresh_work_fn);
-		if (err)
-			return err;
+	sdata->panel_wq = alloc_workqueue("s6sy761_panel_wq",
+					  WQ_HIGHPRI | WQ_UNBOUND |
+					  WQ_MEM_RECLAIM, 1);
+	if (!sdata->panel_wq)
+		return -ENOMEM;
+	INIT_WORK(&sdata->panel_work, s6sy761_panel_work_fn);
+	INIT_WORK(&sdata->vrefresh_work, s6sy761_vrefresh_work_fn);
+	err = devm_add_action_or_reset(&client->dev,
+				       s6sy761_panel_wq_destroy,
+				       sdata);
+	if (err)
+		return err;
 
+	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)) {
 		sdata->vrefresh_notifier.notifier_call = s6sy761_vrefresh_notify;
 		err = samsung_oneplus_panel_register_vrefresh_notifier(&sdata->vrefresh_notifier);
 		if (err)
 			return err;
+		sdata->vrefresh_nb_registered = true;
 		err = devm_add_action_or_reset(&client->dev,
 					       s6sy761_vrefresh_notifier_unregister,
 					       sdata);
 		if (err)
 			return err;
 
-		sdata->panel_wq = alloc_workqueue("s6sy761_panel_wq",
-						  WQ_HIGHPRI | WQ_UNBOUND |
-						  WQ_MEM_RECLAIM, 1);
-		if (!sdata->panel_wq)
-			return -ENOMEM;
-		INIT_WORK(&sdata->panel_work, s6sy761_panel_work_fn);
 		atomic_set(&sdata->target_panel_state, sdata->panel_state);
-		err = devm_add_action_or_reset(&client->dev,
-					       s6sy761_panel_wq_destroy,
-					       sdata);
-		if (err)
-			return err;
-
 		sdata->panel_notifier.notifier_call = s6sy761_panel_notify;
 		err = samsung_oneplus_panel_register_notifier(&sdata->panel_notifier);
 		if (err)
@@ -3038,6 +3041,7 @@ static void s6sy761_remove(struct i2c_client *client)
 {
 	struct s6sy761_data *sdata = i2c_get_clientdata(client);
 
+	s6sy761_vrefresh_notifier_unregister(sdata);
 	s6sy761_panel_notifier_unregister(sdata);
 	s6sy761_cancel_single_tap(sdata);
 	cancel_delayed_work_sync(&sdata->single_tap_work);
@@ -3056,7 +3060,7 @@ static int s6sy761_suspend(struct device *dev)
 	int ret = 0;
 
 	if (sdata->panel_wq)
-		flush_work(&sdata->panel_work);
+		flush_workqueue(sdata->panel_wq);
 
 	guard(mutex)(&sdata->input->mutex);
 
