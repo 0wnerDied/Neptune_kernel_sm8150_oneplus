@@ -1666,7 +1666,7 @@ static int ufshcd_devfreq_target(struct device *dev,
 
 		/* Skip scaling clock when clock scaling is suspended */
 		if (hba->clk_scaling.is_suspended) {
-			dev_warn(hba->dev, "clock scaling is suspended, skip");
+			dev_dbg(hba->dev, "clock scaling is suspended, skip");
 			return 0;
 		}
 
