@@ -14,6 +14,7 @@
 #include <linux/freezer.h>
 #include <linux/sched/signal.h>
 #include <linux/random.h>
+#include <linux/ioprio.h>
 #include <linux/sched/mm.h>
 #include <uapi/linux/sched/types.h>
 
@@ -39,12 +40,22 @@ static void f2fs_gc_set_sched_policy(unsigned int policy)
 	sched_setscheduler_nocheck(current, policy, &param);
 }
 
+static void f2fs_gc_set_ioprio(unsigned short *cur, unsigned short ioprio)
+{
+	if (*cur == ioprio)
+		return;
+
+	if (!set_task_ioprio(current, ioprio))
+		*cur = ioprio;
+}
+
 static int gc_thread_func(void *data)
 {
 	struct f2fs_sb_info *sbi = data;
 	struct f2fs_gc_kthread *gc_th = &sbi->gc_thread;
 	wait_queue_head_t *wq = &sbi->gc_thread.gc_wait_queue_head;
 	wait_queue_head_t *fggc_wq = &sbi->gc_thread.fggc_wq;
+	unsigned short cur_ioprio = 0;
 	unsigned int wait_ms;
 	struct f2fs_gc_control gc_control = {
 		.victim_segno = NULL_SEGNO,
@@ -56,10 +67,14 @@ static int gc_thread_func(void *data)
 
 	set_freezable();
 	f2fs_gc_set_sched_policy(SCHED_IDLE);
+	f2fs_gc_set_ioprio(&cur_ioprio,
+			   IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 7));
 	do {
 		bool sync_mode, foreground = false, gc_boost = false;
 
 		f2fs_gc_set_sched_policy(SCHED_IDLE);
+		f2fs_gc_set_ioprio(&cur_ioprio,
+				   IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 7));
 		wait_event_freezable_timeout(*wq,
 				kthread_should_stop() ||
 				waitqueue_active(fggc_wq) ||
@@ -96,6 +111,11 @@ static int gc_thread_func(void *data)
 
 		if (foreground || sbi->gc_mode == GC_URGENT_HIGH)
 			f2fs_gc_set_sched_policy(SCHED_NORMAL);
+		if (foreground || sbi->gc_mode == GC_URGENT_HIGH ||
+		    sbi->gc_mode == GC_URGENT_MID)
+			f2fs_gc_set_ioprio(&cur_ioprio,
+					   IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE,
+							     4));
 
 		if (!sb_start_write_trylock(sbi->sb)) {
 			stat_other_skip_bggc_count(sbi);
