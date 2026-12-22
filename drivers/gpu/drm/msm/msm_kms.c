@@ -10,6 +10,7 @@
 #include <linux/kthread.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/vip.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <uapi/linux/sched/types.h>
@@ -375,24 +376,35 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 			commit_thread->worker = NULL;
 			goto err_msm_uninit;
 		}
-		sched_set_fifo(commit_thread->worker->task);
-		commit_thread->worker->task->flags |= PF_PERF_CRITICAL;
-		set_cpus_allowed_ptr(commit_thread->worker->task, cpu_perf_mask);
+		{
+			struct cpumask allowed;
 
-		/* initialize event thread */
-		ev_thread = &kms->event_thread[crtc_idx];
-		ev_thread->dev = ddev;
-		ev_thread->worker = kthread_run_worker(0, "crtc_event:%d", crtc->base.id);
-		if (IS_ERR(ev_thread->worker)) {
-			ret = PTR_ERR(ev_thread->worker);
-			DRM_DEV_ERROR(dev, "failed to create crtc_event kthread\n");
-			ev_thread->worker = NULL;
-			goto err_msm_uninit;
+			cpumask_or(&allowed, cpu_lp_mask, cpu_perf_mask);
+			sched_set_fifo(commit_thread->worker->task);
+			vip_set_static(commit_thread->worker->task, true);
+			if (!cpumask_empty(&allowed))
+				kthread_worker_set_cpus_allowed(commit_thread->worker,
+								&allowed);
+
+			/* initialize event thread */
+			ev_thread = &kms->event_thread[crtc_idx];
+			ev_thread->dev = ddev;
+			ev_thread->worker = kthread_run_worker(0,
+							       "crtc_event:%d",
+							       crtc->base.id);
+			if (IS_ERR(ev_thread->worker)) {
+				ret = PTR_ERR(ev_thread->worker);
+				DRM_DEV_ERROR(dev, "failed to create crtc_event kthread\n");
+				ev_thread->worker = NULL;
+				goto err_msm_uninit;
+			}
+
+			sched_set_fifo(ev_thread->worker->task);
+			vip_set_static(ev_thread->worker->task, true);
+			if (!cpumask_empty(&allowed))
+				kthread_worker_set_cpus_allowed(ev_thread->worker,
+								&allowed);
 		}
-
-		sched_set_fifo(ev_thread->worker->task);
-		ev_thread->worker->task->flags |= PF_PERF_CRITICAL;
-		set_cpus_allowed_ptr(ev_thread->worker->task, cpu_perf_mask);
 	}
 
 	ret = drm_vblank_init(ddev, ddev->mode_config.num_crtc);
