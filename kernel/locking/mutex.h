@@ -15,6 +15,7 @@
 struct mutex_waiter {
 	struct list_head	list;
 	struct task_struct	*task;
+	struct task_struct	*vip_owner;
 	struct ww_acquire_ctx	*ww_ctx;
 #ifdef CONFIG_DEBUG_MUTEXES
 	void			*magic;
