@@ -1636,6 +1636,7 @@ static int ufshcd_devfreq_target(struct device *dev,
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 	ktime_t start;
 	bool scale_up = false, sched_clk_scaling_suspend_work = false;
+	bool defer_clkgate = false;
 	struct list_head *clk_list = &hba->clk_list_head;
 	struct ufs_clk_info *clki;
 
@@ -1701,6 +1702,15 @@ static int ufshcd_devfreq_target(struct device *dev,
 			ret = 0;
 			goto out; /* no state change required */
 		}
+
+		if (!scale_up && guacamole_interaction_active()) {
+			*freq = hba->use_pm_opp ? hba->clk_scaling.target_freq :
+				clki->curr_freq;
+			sched_clk_scaling_suspend_work = false;
+			defer_clkgate = !hba->clk_scaling.active_reqs;
+			ret = 0;
+			goto out;
+		}
 	}
 
 	start = ktime_get();
@@ -1713,6 +1723,22 @@ static int ufshcd_devfreq_target(struct device *dev,
 		ktime_to_us(ktime_sub(ktime_get(), start)), ret);
 
 out:
+	if (defer_clkgate && ufshcd_is_clkgating_allowed(hba) &&
+	    hba->clk_gating.is_initialized) {
+		scoped_guard(spinlock_irqsave, &hba->clk_gating.lock) {
+			unsigned long delay =
+				msecs_to_jiffies(hba->clk_gating.delay_ms);
+
+			if (hba->clk_gating.state == REQ_CLKS_OFF &&
+			    !hba->clk_gating.active_reqs &&
+			    !hba->clk_gating.is_suspended &&
+			    cancel_delayed_work(&hba->clk_gating.gate_work))
+				queue_delayed_work(hba->clk_gating.clk_gating_workq,
+						   &hba->clk_gating.gate_work,
+						   delay);
+		}
+	}
+
 	if (sched_clk_scaling_suspend_work &&
 	    (!scale_up ||
 	     (hba->clk_scaling.suspend_on_no_request &&
