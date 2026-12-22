@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Composite-buffer anonymous memory reclaim daemon (zswapd).
+ * Background anonymous memory reclaim daemon (zswapd).
  *
- * Tracks composite available memory (free pages above reserve plus weighted
- * inactive/active file page cache) and wakes asynchronously on memory
- * pressure without accruing PSI_MEM_SOME stalls. Drains bounded chunks from
- * oldest-frozen cgroups first, then falls back gently to anon-only MGLRU
- * reclaim while skipping top-app and RT tasks.
+ * Tracks available memory via si_mem_available() and wakes asynchronously on
+ * real memory pressure without accruing PSI_MEM_SOME stalls. Drains bounded
+ * chunks from oldest-frozen cgroups first, then falls back gently to anon-only
+ * MGLRU reclaim while skipping top-app and RT tasks.
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
@@ -39,11 +38,9 @@
 #define ZSWAPD_SWAPIN_WINDOW_MS		250U
 #define ZSWAPD_SWAPIN_BURST_PAGES	512UL
 
-static unsigned long zswapd_min_avail_mb = 700;
-static unsigned long zswapd_target_avail_mb = 800;
-static unsigned long zswapd_high_avail_mb = 900;
-static unsigned long zswapd_free_low_gap_mb = 64;
-static unsigned long zswapd_free_high_gap_mb = 128;
+static unsigned long zswapd_min_avail_mb = 750;
+static unsigned long zswapd_target_avail_mb = 850;
+static unsigned long zswapd_high_avail_mb = 950;
 
 static atomic_long_t zswapd_reclaimed_pages = ATOMIC_LONG_INIT(0);
 static atomic_long_t zswapd_wakeups = ATOMIC_LONG_INIT(0);
@@ -62,49 +59,13 @@ struct zswapd_refault_state {
 struct zswapd_abort_ctx {
 	struct zswapd_refault_state *refault;
 	unsigned long high_mb;
-	unsigned long free_high_mb;
 };
-
-static unsigned long zswapd_usable_free_pages(void)
-{
-	unsigned long free_pages = global_zone_page_state(NR_FREE_PAGES);
-	unsigned long cma_pages = global_zone_page_state(NR_FREE_CMA_PAGES);
-
-	return free_pages > cma_pages ? free_pages - cma_pages : 0;
-}
-
-static unsigned long zswapd_free_gap_pages(void)
-{
-	unsigned long usable_free = zswapd_usable_free_pages();
-
-	return usable_free > totalreserve_pages ?
-	       usable_free - totalreserve_pages : 0;
-}
-
-static unsigned long zswapd_free_gap_mb(void)
-{
-	return zswapd_free_gap_pages() >> (20 - PAGE_SHIFT);
-}
-
-static unsigned long zswapd_avail_pages(void)
-{
-	unsigned long inactive_file = global_node_page_state(NR_INACTIVE_FILE);
-	unsigned long active_file = global_node_page_state(NR_ACTIVE_FILE);
-	unsigned long mapped_file = global_node_page_state(NR_FILE_MAPPED);
-	unsigned long total_file = inactive_file + active_file;
-	unsigned long unmapped_file;
-	unsigned long avail;
-
-	unmapped_file = total_file > mapped_file ? total_file - mapped_file : 0;
-	avail = zswapd_free_gap_pages();
-	avail += (unmapped_file * 9) / 10 + min(inactive_file, mapped_file) / 4;
-
-	return avail;
-}
 
 static unsigned long zswapd_avail_mb(void)
 {
-	return zswapd_avail_pages() >> (20 - PAGE_SHIFT);
+	long avail = si_mem_available();
+
+	return avail > 0 ? (unsigned long)avail >> (20 - PAGE_SHIFT) : 0;
 }
 
 static bool zswapd_swap_headroom_ok(void)
@@ -179,8 +140,7 @@ static bool zswapd_should_abort(void *priv)
 	if (!zswapd_swap_headroom_ok() || !guacamole_vbswap_reclaim_ok())
 		return true;
 
-	if (zswapd_avail_mb() >= ctx->high_mb &&
-	    zswapd_free_gap_mb() >= ctx->free_high_mb)
+	if (zswapd_avail_mb() >= ctx->high_mb)
 		return true;
 
 	return zswapd_swapin_high(ctx->refault);
@@ -213,9 +173,7 @@ void wake_all_zswapd(void)
 	if (!zswapd_swap_headroom_ok())
 		return;
 
-	if (!((zswapd_free_gap_mb() < READ_ONCE(zswapd_free_low_gap_mb) &&
-	       cgroup_freezer_reclaim_ready()) ||
-	      zswapd_avail_mb() < READ_ONCE(zswapd_min_avail_mb)))
+	if (zswapd_avail_mb() >= READ_ONCE(zswapd_min_avail_mb))
 		return;
 
 	if (atomic_cmpxchg(&zswapd_wake_pending, 0, 1) == 0) {
@@ -236,7 +194,6 @@ static int zswapd_fn(void *unused)
 
 	while (!kthread_should_stop()) {
 		unsigned long min_mb, target_mb, high_mb, avail_mb;
-		unsigned long free_low_mb, free_high_mb, free_gap_mb;
 		unsigned long round_reclaimed = 0;
 		unsigned int next_delay_ms;
 
@@ -249,9 +206,6 @@ static int zswapd_fn(void *unused)
 		min_mb = READ_ONCE(zswapd_min_avail_mb);
 		target_mb = max(READ_ONCE(zswapd_target_avail_mb), min_mb);
 		high_mb = max(READ_ONCE(zswapd_high_avail_mb), target_mb);
-		free_low_mb = READ_ONCE(zswapd_free_low_gap_mb);
-		free_high_mb = max(READ_ONCE(zswapd_free_high_gap_mb),
-				   free_low_mb);
 
 		if (!zswapd_swap_headroom_ok() ||
 		    !guacamole_vbswap_reclaim_ok()) {
@@ -261,10 +215,7 @@ static int zswapd_fn(void *unused)
 		}
 
 		avail_mb = zswapd_avail_mb();
-		free_gap_mb = zswapd_free_gap_mb();
-		if (avail_mb >= high_mb &&
-		    (free_gap_mb >= free_high_mb ||
-		     !cgroup_freezer_reclaim_ready())) {
+		if (avail_mb >= high_mb) {
 			backoff_ms = ZSWAPD_MIN_BACKOFF_MS;
 			next_delay_ms = ZSWAPD_MIN_BACKOFF_MS;
 			goto sleep_again;
@@ -284,7 +235,7 @@ static int zswapd_fn(void *unused)
 
 		/* Phase 1: pressure-gated chunks from oldest-frozen cgroups. */
 		while (!refault.aborted &&
-		       (free_gap_mb < free_high_mb || avail_mb < high_mb) &&
+		       avail_mb < high_mb &&
 		       round_reclaimed < ZSWAPD_MAX_ROUND_PAGES &&
 		       zswapd_swap_headroom_ok() &&
 		       guacamole_vbswap_reclaim_ok() &&
@@ -292,19 +243,13 @@ static int zswapd_fn(void *unused)
 			struct zswapd_abort_ctx abort_ctx = {
 				.refault = &refault,
 				.high_mb = high_mb,
-				.free_high_mb = free_high_mb,
 			};
-			unsigned long avail_need, free_need, need_pages;
-			unsigned long chunk, reclaimed;
+			unsigned long need_pages, chunk, reclaimed;
 
 			if (zswapd_swapin_high(&refault))
 				break;
 
-			avail_need = avail_mb < high_mb ?
-				(high_mb - avail_mb) << (20 - PAGE_SHIFT) : 0;
-			free_need = free_gap_mb < free_high_mb ?
-				(free_high_mb - free_gap_mb) << (20 - PAGE_SHIFT) : 0;
-			need_pages = max(avail_need, free_need);
+			need_pages = (high_mb - avail_mb) << (20 - PAGE_SHIFT);
 			chunk = min_t(unsigned long, need_pages,
 				      ZSWAPD_FREEZER_CHUNK_PAGES);
 			chunk = min_t(unsigned long, chunk,
@@ -319,7 +264,6 @@ static int zswapd_fn(void *unused)
 			round_reclaimed += reclaimed;
 			atomic_long_add(reclaimed, &zswapd_reclaimed_pages);
 			avail_mb = zswapd_avail_mb();
-			free_gap_mb = zswapd_free_gap_mb();
 			cond_resched();
 		}
 
@@ -351,9 +295,7 @@ static int zswapd_fn(void *unused)
 			backoff_ms = ZSWAPD_MIN_BACKOFF_MS;
 			next_delay_ms = ZSWAPD_REFAULT_BACKOFF_MS;
 		} else if (!round_reclaimed &&
-			   (zswapd_avail_mb() < target_mb ||
-			    (zswapd_free_gap_mb() < free_low_mb &&
-			     cgroup_freezer_reclaim_ready()))) {
+			   zswapd_avail_mb() < target_mb) {
 			next_delay_ms = backoff_ms;
 			backoff_ms = min(backoff_ms * 2, ZSWAPD_MAX_BACKOFF_MS);
 		} else {
@@ -505,23 +447,17 @@ static int __init zswapd_init(void)
 	struct task_struct *tsk;
 
 	if (ram_mb < 6500) {
-		zswapd_min_avail_mb = 550;
-		zswapd_target_avail_mb = 650;
-		zswapd_high_avail_mb = 750;
-		zswapd_free_low_gap_mb = 48;
-		zswapd_free_high_gap_mb = 96;
+		zswapd_min_avail_mb = 600;
+		zswapd_target_avail_mb = 700;
+		zswapd_high_avail_mb = 800;
 	} else if (ram_mb < 9500) {
-		zswapd_min_avail_mb = 700;
-		zswapd_target_avail_mb = 800;
-		zswapd_high_avail_mb = 900;
-		zswapd_free_low_gap_mb = 64;
-		zswapd_free_high_gap_mb = 128;
+		zswapd_min_avail_mb = 750;
+		zswapd_target_avail_mb = 850;
+		zswapd_high_avail_mb = 950;
 	} else {
-		zswapd_min_avail_mb = 900;
-		zswapd_target_avail_mb = 1050;
-		zswapd_high_avail_mb = 1200;
-		zswapd_free_low_gap_mb = 96;
-		zswapd_free_high_gap_mb = 192;
+		zswapd_min_avail_mb = 950;
+		zswapd_target_avail_mb = 1100;
+		zswapd_high_avail_mb = 1250;
 	}
 
 	zswapd_sysfs_init();
