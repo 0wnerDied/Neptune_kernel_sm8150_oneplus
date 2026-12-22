@@ -490,6 +490,9 @@ struct cgroup_freezer_state {
 	/* Earliest time proactive reclaim of the cgroup may start */
 	unsigned long reclaim_due_jiffies;
 
+	/* Virtual address cursor for resuming partial single-mm reclaim */
+	unsigned long reclaim_addr;
+
 	/* Has the cgroup been proactively reclaimed since it froze? */
 	bool reclaim_done;
 };

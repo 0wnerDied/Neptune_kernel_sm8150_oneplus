@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/cgroup.h>
 #include <linux/jiffies.h>
-#include <linux/notifier.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
@@ -9,73 +8,60 @@
 #include <linux/sched/signal.h>
 #include <linux/spinlock.h>
 #include <linux/swap.h>
-#include <linux/workqueue.h>
-#include <drm/panel-samsung-oneplus.h>
 
 #include "cgroup-internal.h"
 
 #include <trace/events/cgroup.h>
 
 /*
- * Frozen cgroups keep their anonymous memory resident although their tasks
- * cannot touch it until they are thawed. Once a cgroup with tasks has stayed
- * frozen for FREEZER_RECLAIM_DELAY_MS, page out the private anonymous memory
- * of its processes into swap from a deferrable worker.
- *
- * Reclaim only runs while the panel is on, so a frozen system in DOZE or
- * s2idle is never woken up for it. Work interrupted by the panel turning off
- * is resumed once the panel is back on.
+ * Frozen cgroups are tracked on freezer_reclaim_list ordered oldest-frozen
+ * first instead of paging out 100% of private anonymous memory on an
+ * unconditional timer. zswapd drains bounded chunks on memory pressure once a
+ * cgroup has stayed frozen for FREEZER_RECLAIM_MIN_FROZEN_MS, while preserving
+ * a FREEZER_RECLAIM_COOLDOWN_MS cooldown across transient thaws.
  *
  * Lock order: cgroup_mutex -> css_set_lock -> freezer_reclaim_lock.
  * freezer_reclaim_lock is a leaf lock taken with interrupts disabled, and
- * cgroup_put() is never called under it. Each queued cgroup holds a
- * reference which is owned by whoever unlinks it from freezer_reclaim_list.
+ * css_put() is never called under it. Each cgroup linked on
+ * freezer_reclaim_list owns a css reference transferred when unlinked.
  */
-#define FREEZER_RECLAIM_DELAY_MS	8000
+#define FREEZER_RECLAIM_MIN_FROZEN_MS	15000
+#define FREEZER_RECLAIM_COOLDOWN_MS	30000
 #define FREEZER_RECLAIM_MAX_MMS		16
 #define FREEZER_RECLAIM_MIN_SWAP	((long)(SWAP_CLUSTER_MAX * 64))
-
-static void freezer_reclaim_work_fn(struct work_struct *work);
+#define FREEZER_RECLAIM_MAX_SCAN_CGRPS	64
 
 static DEFINE_SPINLOCK(freezer_reclaim_lock);
 static LIST_HEAD(freezer_reclaim_list);
-static DECLARE_DEFERRABLE_WORK(freezer_reclaim_work, freezer_reclaim_work_fn);
+static unsigned long freezer_reclaim_next_jiffies;
 
-static bool freezer_reclaim_panel_on(void)
+static void freezer_reclaim_update_next_locked(void)
 {
-	return samsung_oneplus_panel_get_power_state() == MSM_DPU_PANEL_ON;
-}
-
-/* Arm the worker for the first queued cgroup while the panel is on */
-static void freezer_reclaim_kick(void)
-{
-	struct cgroup *cgrp;
-	unsigned long delay = 0;
+	struct cgroup *iter;
+	unsigned long earliest = 0;
+	bool found = false;
 
 	lockdep_assert_held(&freezer_reclaim_lock);
 
-	if (!freezer_reclaim_panel_on())
-		return;
+	list_for_each_entry(iter, &freezer_reclaim_list, freezer.reclaim_node) {
+		if (!found ||
+		    time_before(iter->freezer.reclaim_due_jiffies, earliest)) {
+			earliest = iter->freezer.reclaim_due_jiffies;
+			found = true;
+		}
+	}
 
-	cgrp = list_first_entry_or_null(&freezer_reclaim_list, struct cgroup,
-					freezer.reclaim_node);
-	if (!cgrp)
-		return;
-
-	if (time_before(jiffies, cgrp->freezer.reclaim_due_jiffies))
-		delay = cgrp->freezer.reclaim_due_jiffies - jiffies;
-
-	queue_delayed_work(system_power_efficient_wq, &freezer_reclaim_work,
-			   delay);
+	if (found)
+		WRITE_ONCE(freezer_reclaim_next_jiffies, earliest);
 }
 
 /*
- * Queue @cgrp for proactive reclaim. Entries are appended with the same
- * delay, so freezer_reclaim_list stays sorted by reclaim_due_jiffies.
+ * Queue @cgrp onto freezer_reclaim_list oldest-frozen first while preserving
+ * any active re-freeze cooldown from a prior reclaim pass.
  */
 static void freezer_reclaim_queue(struct cgroup *cgrp)
 {
-	unsigned long flags;
+	unsigned long flags, now, due;
 
 	lockdep_assert_held(&css_set_lock);
 
@@ -83,21 +69,38 @@ static void freezer_reclaim_queue(struct cgroup *cgrp)
 	    cgrp->freezer.nr_frozen_tasks <= 0)
 		return;
 
+	now = jiffies;
+	due = now + msecs_to_jiffies(FREEZER_RECLAIM_MIN_FROZEN_MS);
+
 	spin_lock_irqsave(&freezer_reclaim_lock, flags);
-	if (!cgrp->freezer.reclaim_done &&
-	    list_empty(&cgrp->freezer.reclaim_node) && cgroup_tryget(cgrp)) {
-		cgrp->freezer.reclaim_due_jiffies = jiffies +
-			msecs_to_jiffies(FREEZER_RECLAIM_DELAY_MS);
+	if (list_empty(&cgrp->freezer.reclaim_node) &&
+	    css_tryget(&cgrp->self)) {
+		if (cgrp->freezer.reclaim_done &&
+		    time_after(cgrp->freezer.reclaim_due_jiffies, now) &&
+		    time_before(cgrp->freezer.reclaim_due_jiffies,
+				now + msecs_to_jiffies(FREEZER_RECLAIM_COOLDOWN_MS) + HZ)) {
+			if (time_after(cgrp->freezer.reclaim_due_jiffies, due))
+				due = cgrp->freezer.reclaim_due_jiffies;
+		} else {
+			cgrp->freezer.reclaim_done = false;
+		}
+		cgrp->freezer.reclaim_addr = 0;
+		cgrp->freezer.reclaim_due_jiffies = due;
+		if (list_empty(&freezer_reclaim_list)) {
+			WRITE_ONCE(freezer_reclaim_next_jiffies, due);
+			/* Publish deadline before list becomes non-empty. */
+			smp_wmb();
+		}
 		list_add_tail(&cgrp->freezer.reclaim_node,
 			      &freezer_reclaim_list);
-		freezer_reclaim_kick();
+		freezer_reclaim_update_next_locked();
 	}
 	spin_unlock_irqrestore(&freezer_reclaim_lock, flags);
 }
 
 /*
- * Forget about proactive reclaim of @cgrp, because it was thawed or is being
- * removed.
+ * Unlink @cgrp on thaw or destruction without wiping its cooldown deadline
+ * so brief binder/broadcast thaws do not trigger repeat pageout churn.
  */
 void cgroup_freezer_reclaim_cancel(struct cgroup *cgrp)
 {
@@ -105,39 +108,68 @@ void cgroup_freezer_reclaim_cancel(struct cgroup *cgrp)
 	bool queued;
 
 	spin_lock_irqsave(&freezer_reclaim_lock, flags);
-	cgrp->freezer.reclaim_done = false;
+	cgrp->freezer.reclaim_addr = 0;
 	queued = !list_empty(&cgrp->freezer.reclaim_node);
-	if (queued)
+	if (queued) {
 		list_del_init(&cgrp->freezer.reclaim_node);
+		freezer_reclaim_update_next_locked();
+	}
 	spin_unlock_irqrestore(&freezer_reclaim_lock, flags);
 
 	if (queued)
-		cgroup_put(cgrp);
+		css_put(&cgrp->self);
 }
+
+#ifdef CONFIG_SWAP
+struct freezer_reclaim_abort_ctx {
+	struct cgroup *cgrp;
+	bool (*caller_abort)(void *priv);
+	void *caller_priv;
+};
 
 static long freezer_reclaim_min_swap(void)
 {
-	return max_t(long, READ_ONCE(total_swap_pages) / 4,
+	return max_t(long, READ_ONCE(total_swap_pages) / 16,
 		     FREEZER_RECLAIM_MIN_SWAP);
 }
 
 static bool freezer_reclaim_should_abort(void *priv)
 {
-	struct cgroup *cgrp = priv;
+	struct freezer_reclaim_abort_ctx *ctx = priv;
+	struct cgroup *cgrp = ctx->cgrp;
 
-	return !test_bit(CGRP_FROZEN, &cgrp->flags) || cgroup_is_dead(cgrp) ||
-	       !freezer_reclaim_panel_on() ||
-	       get_nr_swap_pages() < freezer_reclaim_min_swap();
+	if (!test_bit(CGRP_FROZEN, &cgrp->flags) || cgroup_is_dead(cgrp) ||
+	    get_nr_swap_pages() < freezer_reclaim_min_swap())
+		return true;
+
+	return ctx->caller_abort && ctx->caller_abort(ctx->caller_priv);
 }
 
-/* Page out @cgrp's processes and drop the reference owned by the caller */
-static void freezer_reclaim_cgroup(struct cgroup *cgrp)
+/*
+ * Reclaim up to @max_pages from @cgrp and either transfer the caller's css
+ * reference back to freezer_reclaim_list or drop it once done.
+ */
+static unsigned long
+freezer_reclaim_cgroup_chunk(struct cgroup *cgrp, unsigned long max_pages,
+			     bool (*caller_abort)(void *priv),
+			     void *caller_priv, bool *caller_stopped)
 {
+	struct freezer_reclaim_abort_ctx ctx = {
+		.cgrp = cgrp,
+		.caller_abort = caller_abort,
+		.caller_priv = caller_priv,
+	};
 	struct mm_struct *mms[FREEZER_RECLAIM_MAX_MMS];
 	unsigned int nr_mms = 0, i, j;
+	unsigned long reclaimed = 0;
+	unsigned long next_addr = 0;
 	struct css_task_iter it;
 	struct task_struct *task;
+	bool all_completed = true;
 	bool aborted = false;
+
+	if (!test_bit(CGRP_FROZEN, &cgrp->flags) || cgroup_is_dead(cgrp))
+		goto out_put;
 
 	css_task_iter_start(&cgrp->self, CSS_TASK_ITER_PROCS, &it);
 	while (nr_mms < ARRAY_SIZE(mms) && (task = css_task_iter_next(&it))) {
@@ -159,81 +191,133 @@ static void freezer_reclaim_cgroup(struct cgroup *cgrp)
 	css_task_iter_end(&it);
 
 	for (i = 0; i < nr_mms; i++) {
-		if (!aborted && guacamole_vbswap_reclaim_ok()) {
-			mm_proactive_pageout_anon(mms[i], 0, 0, NULL, NULL,
-						  freezer_reclaim_should_abort,
-						  cgrp);
-			aborted = freezer_reclaim_should_abort(cgrp);
+		if (!aborted && reclaimed < max_pages &&
+		    guacamole_vbswap_reclaim_ok()) {
+			unsigned long start_addr = nr_mms == 1 ?
+				READ_ONCE(cgrp->freezer.reclaim_addr) : 0;
+			unsigned long mm_next = 0;
+			bool mm_done = false;
+
+			reclaimed += mm_proactive_pageout_anon(mms[i],
+						start_addr,
+						max_pages - reclaimed,
+						&mm_done, &mm_next,
+						freezer_reclaim_should_abort,
+						&ctx);
+			if (!mm_done) {
+				all_completed = false;
+				if (nr_mms == 1)
+					next_addr = mm_next;
+			}
+			aborted = freezer_reclaim_should_abort(&ctx);
+		} else {
+			all_completed = false;
 		}
 		mmput(mms[i]);
 	}
+	if (aborted)
+		all_completed = false;
+
+	if (caller_abort && caller_abort(caller_priv))
+		*caller_stopped = true;
+	if (get_nr_swap_pages() < freezer_reclaim_min_swap() ||
+	    !guacamole_vbswap_reclaim_ok())
+		*caller_stopped = true;
 
 	spin_lock_irq(&freezer_reclaim_lock);
-	if (test_bit(CGRP_FROZEN, &cgrp->flags) && !cgroup_is_dead(cgrp)) {
-		if (aborted && !freezer_reclaim_panel_on()) {
-			/* Finish on the next screen-on, keep the reference */
-			if (list_empty(&cgrp->freezer.reclaim_node)) {
-				cgrp->freezer.reclaim_due_jiffies = jiffies +
-					msecs_to_jiffies(FREEZER_RECLAIM_DELAY_MS);
+	if (test_bit(CGRP_FROZEN, &cgrp->flags) && !cgroup_is_dead(cgrp) &&
+	    list_empty(&cgrp->freezer.reclaim_node)) {
+		if (all_completed) {
+			cgrp->freezer.reclaim_done = true;
+			cgrp->freezer.reclaim_addr = 0;
+			cgrp->freezer.reclaim_due_jiffies =
+				jiffies + msecs_to_jiffies(FREEZER_RECLAIM_COOLDOWN_MS);
+		} else {
+			unsigned long due = reclaimed > 0 ? jiffies :
+				jiffies + msecs_to_jiffies(1000);
+
+			cgrp->freezer.reclaim_done = false;
+			cgrp->freezer.reclaim_addr = nr_mms == 1 ? next_addr : 0;
+			cgrp->freezer.reclaim_due_jiffies = due;
+			if (list_empty(&freezer_reclaim_list)) {
+				WRITE_ONCE(freezer_reclaim_next_jiffies, due);
+				/* Publish deadline before list becomes non-empty. */
+				smp_wmb();
+			}
+			if (reclaimed > 0)
+				list_add(&cgrp->freezer.reclaim_node,
+					 &freezer_reclaim_list);
+			else
 				list_add_tail(&cgrp->freezer.reclaim_node,
 					      &freezer_reclaim_list);
-				cgrp = NULL;
-			}
-		} else {
-			cgrp->freezer.reclaim_done = true;
+			freezer_reclaim_update_next_locked();
+			cgrp = NULL;
 		}
 	}
 	spin_unlock_irq(&freezer_reclaim_lock);
 
+out_put:
 	if (cgrp)
-		cgroup_put(cgrp);
+		css_put(&cgrp->self);
+
+	return reclaimed;
 }
 
-static void freezer_reclaim_work_fn(struct work_struct *work)
+bool cgroup_freezer_reclaim_ready(void)
 {
-	struct cgroup *cgrp;
+	if (list_empty_careful(&freezer_reclaim_list))
+		return false;
 
-	if (!freezer_reclaim_panel_on())
-		return;
-
-	spin_lock_irq(&freezer_reclaim_lock);
-	cgrp = list_first_entry_or_null(&freezer_reclaim_list, struct cgroup,
-					freezer.reclaim_node);
-	if (cgrp && time_after_eq(jiffies, cgrp->freezer.reclaim_due_jiffies))
-		list_del_init(&cgrp->freezer.reclaim_node);
-	else
-		cgrp = NULL;
-	spin_unlock_irq(&freezer_reclaim_lock);
-
-	if (cgrp)
-		freezer_reclaim_cgroup(cgrp);
-
-	spin_lock_irq(&freezer_reclaim_lock);
-	freezer_reclaim_kick();
-	spin_unlock_irq(&freezer_reclaim_lock);
+	/* Pair with smp_wmb() publishing freezer_reclaim_next_jiffies. */
+	smp_rmb();
+	return time_after_eq(jiffies, READ_ONCE(freezer_reclaim_next_jiffies));
 }
 
-static int freezer_reclaim_panel_notify(struct notifier_block *nb,
-					unsigned long state, void *data)
+unsigned long cgroup_freezer_reclaim_chunk(unsigned long max_pages,
+					   bool (*should_abort)(void *priv),
+					   void *priv)
 {
-	if (state == MSM_DPU_PANEL_ON) {
+	unsigned int scanned = 0;
+
+	if (!max_pages || !guacamole_vbswap_reclaim_ok() ||
+	    get_nr_swap_pages() < freezer_reclaim_min_swap())
+		return 0;
+
+	while (scanned++ < FREEZER_RECLAIM_MAX_SCAN_CGRPS) {
+		struct cgroup *iter, *cgrp = NULL;
+		unsigned long now = jiffies;
+		bool caller_stopped = false;
+		unsigned long reclaimed;
+
+		if (should_abort && should_abort(priv))
+			break;
+
 		spin_lock_irq(&freezer_reclaim_lock);
-		freezer_reclaim_kick();
+		list_for_each_entry(iter, &freezer_reclaim_list,
+				    freezer.reclaim_node) {
+			if (time_after_eq(now,
+					  iter->freezer.reclaim_due_jiffies)) {
+				list_del_init(&iter->freezer.reclaim_node);
+				freezer_reclaim_update_next_locked();
+				cgrp = iter;
+				break;
+			}
+		}
 		spin_unlock_irq(&freezer_reclaim_lock);
+
+		if (!cgrp)
+			break;
+
+		reclaimed = freezer_reclaim_cgroup_chunk(cgrp, max_pages,
+							 should_abort, priv,
+							 &caller_stopped);
+		if (reclaimed || caller_stopped)
+			return reclaimed;
 	}
 
-	return NOTIFY_OK;
+	return 0;
 }
-
-static struct notifier_block freezer_reclaim_panel_nb = {
-	.notifier_call = freezer_reclaim_panel_notify,
-};
-
-static int __init freezer_reclaim_init(void)
-{
-	return samsung_oneplus_panel_register_notifier(&freezer_reclaim_panel_nb);
-}
-late_initcall(freezer_reclaim_init);
+#endif /* CONFIG_SWAP */
 
 /*
  * Update CGRP_FROZEN of cgroup.flag

@@ -948,6 +948,25 @@ static inline bool cgroup_task_frozen(struct task_struct *task)
 
 #endif /* !CONFIG_CGROUPS */
 
+#if defined(CONFIG_CGROUPS) && defined(CONFIG_SWAP)
+bool cgroup_freezer_reclaim_ready(void);
+unsigned long cgroup_freezer_reclaim_chunk(unsigned long max_pages,
+					   bool (*should_abort)(void *priv),
+					   void *priv);
+#else
+static inline bool cgroup_freezer_reclaim_ready(void)
+{
+	return false;
+}
+
+static inline unsigned long
+cgroup_freezer_reclaim_chunk(unsigned long max_pages,
+			     bool (*should_abort)(void *priv), void *priv)
+{
+	return 0;
+}
+#endif /* CONFIG_CGROUPS && CONFIG_SWAP */
+
 #ifdef CONFIG_CGROUP_BPF
 static inline void cgroup_bpf_get(struct cgroup *cgrp)
 {
