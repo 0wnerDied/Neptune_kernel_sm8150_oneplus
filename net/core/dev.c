@@ -5128,6 +5128,314 @@ use_local_napi:
 
 struct static_key_false rps_needed __read_mostly;
 EXPORT_SYMBOL(rps_needed);
+
+#define ARGOS_RPS_MAX_DEVS	16
+#define ARGOS_RPS_HIGH_BYTES	(180ULL * 1000 * 1000 / 8)
+#define ARGOS_RPS_LOW_BYTES	(100ULL * 1000 * 1000 / 8)
+
+struct argos_rps_entry {
+	struct net_device __rcu *dev;
+	atomic64_t rx_bytes;
+	unsigned long window_start;
+	atomic_t state;
+	atomic_t target;
+	atomic_t user_override;
+	struct delayed_work work;
+};
+
+static struct argos_rps_entry argos_rps_table[ARGOS_RPS_MAX_DEVS];
+static atomic_t argos_rps_nr_devs = ATOMIC_INIT(0);
+/* Lock order: rtnl_mutex -> kn->active -> argos_rps_lock -> rps_map_mutex */
+static DEFINE_MUTEX(argos_rps_lock);
+
+static struct net_device *argos_rps_dev_locked(struct argos_rps_entry *entry)
+{
+	return rcu_dereference_protected(entry->dev,
+					 lockdep_is_held(&argos_rps_lock));
+}
+
+static bool argos_rps_is_target_dev(const struct net_device *dev)
+{
+	if (!dev)
+		return false;
+
+	return !strncmp(dev->name, "wlan", 4) ||
+	       !strncmp(dev->name, "rmnet_ipa", 9) ||
+	       !strncmp(dev->name, "rmnet_data", 10);
+}
+
+static bool argos_rps_has_user_mask(const struct net_device *dev)
+{
+	unsigned int i, nqueues;
+
+	if (!dev || !dev->_rx)
+		return false;
+
+	nqueues = READ_ONCE(dev->real_num_rx_queues);
+	for (i = 0; i < nqueues; i++) {
+		if (rcu_access_pointer(dev->_rx[i].rps_map))
+			return true;
+	}
+
+	return false;
+}
+
+static void argos_rps_apply_dev(struct net_device *dev, bool enable)
+{
+	const struct cpumask *mask = enable ? cpu_perf_mask : cpu_none_mask;
+	unsigned int i, nqueues;
+
+	if (!dev || !dev->_rx)
+		return;
+
+	nqueues = READ_ONCE(dev->real_num_rx_queues);
+	for (i = 0; i < nqueues; i++)
+		netdev_rx_queue_set_rps_mask(&dev->_rx[i], mask);
+}
+
+int argos_rps_set_user_mask(struct netdev_rx_queue *queue,
+			    const struct cpumask *mask)
+{
+	struct net_device *dev = queue->dev;
+	int err, i;
+
+	guard(mutex)(&argos_rps_lock);
+
+	err = netdev_rx_queue_set_rps_mask(queue, mask);
+	if (err)
+		return err;
+
+	if (!dev)
+		return 0;
+
+	for (i = 0; i < ARGOS_RPS_MAX_DEVS; i++) {
+		struct argos_rps_entry *entry = &argos_rps_table[i];
+
+		if (argos_rps_dev_locked(entry) != dev)
+			continue;
+
+		if (atomic_xchg(&entry->state, 0) && dev->_rx) {
+			unsigned int nqueues =
+				READ_ONCE(dev->real_num_rx_queues);
+			unsigned int q;
+
+			for (q = 0; q < nqueues; q++) {
+				if (&dev->_rx[q] != queue)
+					netdev_rx_queue_set_rps_mask(&dev->_rx[q],
+								     cpu_none_mask);
+			}
+		}
+
+		if (!cpumask_empty(mask) || argos_rps_has_user_mask(dev)) {
+			atomic_set(&entry->user_override, 1);
+			atomic_set(&entry->target, 0);
+			cancel_delayed_work(&entry->work);
+		} else {
+			atomic_set(&entry->target, 0);
+			atomic64_set(&entry->rx_bytes, 0);
+			WRITE_ONCE(entry->window_start, jiffies);
+			cancel_delayed_work(&entry->work);
+			atomic_set(&entry->user_override, 0);
+		}
+		break;
+	}
+
+	return 0;
+}
+
+static void argos_rps_work_locked(struct argos_rps_entry *entry)
+{
+	struct net_device *dev;
+	int state, target;
+
+	guard(mutex)(&argos_rps_lock);
+
+	dev = argos_rps_dev_locked(entry);
+	if (!dev || dev->reg_state != NETREG_REGISTERED ||
+	    atomic_read(&entry->user_override))
+		return;
+
+	target = atomic_read(&entry->target);
+	if (target &&
+	    time_after_eq(jiffies, READ_ONCE(entry->window_start) + 2 * HZ)) {
+		u64 bytes = (u64)atomic64_xchg(&entry->rx_bytes, 0);
+
+		WRITE_ONCE(entry->window_start, jiffies);
+		if (bytes < ARGOS_RPS_LOW_BYTES) {
+			target = 0;
+			atomic_set(&entry->target, 0);
+		}
+	}
+
+	state = atomic_read(&entry->state);
+	if (state != target) {
+		if (!state && target && argos_rps_has_user_mask(dev)) {
+			atomic_set(&entry->user_override, 1);
+			atomic_set(&entry->target, 0);
+			return;
+		}
+		argos_rps_apply_dev(dev, !!target);
+		atomic_set(&entry->state, target);
+	}
+
+	if (target)
+		mod_delayed_work(system_wq, &entry->work, 2 * HZ);
+}
+
+static void argos_rps_work_fn(struct work_struct *work)
+{
+	struct argos_rps_entry *entry =
+		container_of(to_delayed_work(work), struct argos_rps_entry, work);
+
+	if (atomic_read(&entry->user_override))
+		return;
+
+	if (!rtnl_trylock()) {
+		if (rcu_access_pointer(entry->dev) &&
+		    !atomic_read(&entry->user_override))
+			schedule_delayed_work(&entry->work, msecs_to_jiffies(50));
+		return;
+	}
+
+	argos_rps_work_locked(entry);
+	rtnl_unlock();
+}
+
+static void argos_rps_account(struct net_device *dev, unsigned int len)
+{
+	unsigned long now, start;
+	int i;
+
+	if (!dev || !len || !atomic_read(&argos_rps_nr_devs))
+		return;
+	if (dev->name[0] != 'w' && dev->name[0] != 'r')
+		return;
+
+	for (i = 0; i < ARGOS_RPS_MAX_DEVS; i++) {
+		struct argos_rps_entry *entry = &argos_rps_table[i];
+		u64 bytes, bps;
+		int cur_target;
+
+		if (rcu_dereference(entry->dev) != dev)
+			continue;
+
+		if (atomic_read(&entry->user_override))
+			return;
+
+		atomic64_add(len, &entry->rx_bytes);
+		start = READ_ONCE(entry->window_start);
+		now = jiffies;
+		if (time_before(now, start + HZ))
+			return;
+
+		if (cmpxchg(&entry->window_start, start, now) != start)
+			return;
+
+		bytes = (u64)atomic64_xchg(&entry->rx_bytes, 0);
+		bps = div_u64(bytes * HZ, max_t(unsigned long, now - start, 1));
+		cur_target = atomic_read(&entry->target);
+		if (!cur_target && bps >= ARGOS_RPS_HIGH_BYTES) {
+			atomic_set(&entry->target, 1);
+			mod_delayed_work(system_wq, &entry->work, 0);
+		} else if (cur_target && bps < ARGOS_RPS_LOW_BYTES) {
+			atomic_set(&entry->target, 0);
+			mod_delayed_work(system_wq, &entry->work, 0);
+		}
+		return;
+	}
+}
+
+static void argos_rps_attach(struct net_device *dev)
+{
+	int i, free_idx = -1;
+
+	guard(mutex)(&argos_rps_lock);
+
+	for (i = 0; i < ARGOS_RPS_MAX_DEVS; i++) {
+		struct net_device *cur =
+			argos_rps_dev_locked(&argos_rps_table[i]);
+
+		if (cur == dev)
+			return;
+		if (!cur && free_idx < 0 &&
+		    !delayed_work_pending(&argos_rps_table[i].work))
+			free_idx = i;
+	}
+
+	if (free_idx < 0)
+		return;
+
+	atomic64_set(&argos_rps_table[free_idx].rx_bytes, 0);
+	WRITE_ONCE(argos_rps_table[free_idx].window_start, jiffies);
+	atomic_set(&argos_rps_table[free_idx].state, 0);
+	atomic_set(&argos_rps_table[free_idx].target, 0);
+	atomic_set(&argos_rps_table[free_idx].user_override,
+		   argos_rps_has_user_mask(dev) ? 1 : 0);
+	rcu_assign_pointer(argos_rps_table[free_idx].dev, dev);
+	atomic_inc(&argos_rps_nr_devs);
+}
+
+static void argos_rps_detach(struct net_device *dev)
+{
+	struct argos_rps_entry *entry = NULL;
+	int i;
+
+	scoped_guard(mutex, &argos_rps_lock) {
+		for (i = 0; i < ARGOS_RPS_MAX_DEVS; i++) {
+			if (argos_rps_dev_locked(&argos_rps_table[i]) != dev)
+				continue;
+
+			entry = &argos_rps_table[i];
+			RCU_INIT_POINTER(entry->dev, NULL);
+			atomic_dec(&argos_rps_nr_devs);
+			if (atomic_xchg(&entry->state, 0))
+				argos_rps_apply_dev(dev, false);
+			atomic_set(&entry->target, 0);
+			atomic_set(&entry->user_override, 0);
+			break;
+		}
+	}
+
+	if (entry)
+		cancel_delayed_work_sync(&entry->work);
+}
+
+static int argos_rps_netdev_event(struct notifier_block *nb,
+				  unsigned long event, void *ptr)
+{
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+
+	switch (event) {
+	case NETDEV_REGISTER:
+		if (argos_rps_is_target_dev(dev))
+			argos_rps_attach(dev);
+		break;
+	case NETDEV_CHANGENAME:
+		if (argos_rps_is_target_dev(dev))
+			argos_rps_attach(dev);
+		else
+			argos_rps_detach(dev);
+		break;
+	case NETDEV_UNREGISTER:
+		argos_rps_detach(dev);
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block argos_rps_notifier = {
+	.notifier_call = argos_rps_netdev_event,
+};
+
+static void __init argos_rps_init(void)
+{
+	int i;
+
+	for (i = 0; i < ARGOS_RPS_MAX_DEVS; i++)
+		INIT_DELAYED_WORK(&argos_rps_table[i].work, argos_rps_work_fn);
+	register_netdevice_notifier(&argos_rps_notifier);
+}
 struct static_key_false rfs_needed __read_mostly;
 EXPORT_SYMBOL(rfs_needed);
 
@@ -6540,6 +6848,7 @@ static int netif_receive_skb_internal(struct sk_buff *skb)
 
 	rcu_read_lock();
 #ifdef CONFIG_RPS
+	argos_rps_account(skb->dev, skb->len);
 	if (static_branch_unlikely(&rps_needed)) {
 		struct rps_dev_flow voidflow, *rflow = &voidflow;
 		int cpu = get_rps_cpu(skb->dev, skb, &rflow);
@@ -6572,6 +6881,23 @@ void netif_receive_skb_list_internal(struct list_head *head)
 
 	rcu_read_lock();
 #ifdef CONFIG_RPS
+	{
+		struct net_device *argos_dev = NULL;
+		unsigned int argos_bytes = 0;
+
+		list_for_each_entry(skb, head, list) {
+			if (skb->dev == argos_dev) {
+				argos_bytes += skb->len;
+			} else {
+				if (argos_bytes)
+					argos_rps_account(argos_dev, argos_bytes);
+				argos_dev = skb->dev;
+				argos_bytes = skb->len;
+			}
+		}
+		if (argos_bytes)
+			argos_rps_account(argos_dev, argos_bytes);
+	}
 	if (static_branch_unlikely(&rps_needed)) {
 		list_for_each_entry_safe(skb, next, head, list) {
 			struct rps_dev_flow voidflow, *rflow = &voidflow;
@@ -13699,6 +14025,9 @@ static int __init net_dev_init(void)
 	/* avoid static key IPIs to isolated CPUs */
 	if (housekeeping_enabled(HK_TYPE_MISC))
 		net_enable_timestamp();
+#ifdef CONFIG_RPS
+	argos_rps_init();
+#endif
 out:
 	if (rc < 0) {
 		for_each_possible_cpu(i) {

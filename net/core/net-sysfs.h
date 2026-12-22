@@ -14,5 +14,24 @@ int netdev_change_owner(struct net_device *, const struct net *net_old,
 
 extern struct mutex rps_default_mask_mutex;
 
+#ifdef CONFIG_RPS
+int netdev_rx_queue_set_rps_mask(struct netdev_rx_queue *queue,
+				 const struct cpumask *mask);
+int argos_rps_set_user_mask(struct netdev_rx_queue *queue,
+			    const struct cpumask *mask);
+#else
+static inline int netdev_rx_queue_set_rps_mask(struct netdev_rx_queue *queue,
+					       const struct cpumask *mask)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int argos_rps_set_user_mask(struct netdev_rx_queue *queue,
+					  const struct cpumask *mask)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
 DECLARE_STATIC_KEY_FALSE(skb_defer_disable_key);
 #endif
