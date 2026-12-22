@@ -735,6 +735,15 @@ void signal_wake_up_state(struct task_struct *t, unsigned int state)
 	set_tsk_thread_flag(t, TIF_SIGPENDING);
 
 	/*
+	 * Leave non-fatal signals queued for tasks already trapped in the
+	 * cgroup v2 freezer instead of waking them out of do_freezer_trap().
+	 */
+	if (cgroup_task_frozen(t) && !(state & TASK_WAKEKILL) &&
+	    (t->jobctl & JOBCTL_TRAP_FREEZE) &&
+	    !(t->jobctl & ~JOBCTL_TRAP_FREEZE))
+		return;
+
+	/*
 	 * TASK_WAKEKILL also means wake it up in the stopped/traced/killable
 	 * case. We don't check t->state here because there is a race with it
 	 * executing another processor and just now entering stopped state.
