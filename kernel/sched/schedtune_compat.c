@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <drm/panel-samsung-oneplus.h>
+#include <linux/bio.h>
 #include <linux/cgroup.h>
+#include <linux/ioprio.h>
 #include <linux/export.h>
 #include <linux/mutex.h>
 #include <linux/oneplus/guacamole.h>
@@ -184,6 +186,55 @@ static bool schedtune_compat_is_top_app(struct task_struct *p)
 	css = task_css(p, schedtune_cgrp_id);
 	return css_schedtune(css)->is_top_app;
 }
+
+#ifdef CONFIG_BLOCK
+u16 schedtune_compat_bio_ioprio(struct bio *bio)
+{
+	struct task_struct *p;
+	bool is_top_app = false, is_fg = false, is_bg = false;
+
+	if (!in_task())
+		return bio->bi_ioprio;
+	if (IOPRIO_PRIO_CLASS(bio->bi_ioprio) != IOPRIO_CLASS_NONE)
+		return bio->bi_ioprio;
+
+	p = current;
+	if (p->io_context) {
+		u16 prio = READ_ONCE(p->io_context->ioprio);
+
+		if (ioprio_valid(prio))
+			return prio;
+	}
+
+	if (static_branch_unlikely(&schedtune_compat_used)) {
+		struct cgroup_subsys_state *css;
+		struct schedtune_compat *st;
+
+		guard(rcu)();
+		css = task_css(p, schedtune_cgrp_id);
+		st = css_schedtune(css);
+		is_top_app = st->is_top_app;
+		is_fg = st->is_foreground;
+		is_bg = st->is_background;
+	}
+
+	if (is_top_app || (rt_task(p) && !(p->flags & PF_KTHREAD)) ||
+	    p->in_execve || READ_ONCE(p->binder_uc_min) > 0)
+		return IOPRIO_PRIO_VALUE(IOPRIO_CLASS_RT, 1);
+
+	if (is_fg &&
+	    ((bio_op(bio) == REQ_OP_READ && !(bio->bi_opf & REQ_RAHEAD)) ||
+	     (bio->bi_opf & (REQ_SYNC | REQ_FUA | REQ_PREFLUSH))))
+		return IOPRIO_PRIO_VALUE(IOPRIO_CLASS_RT, 1);
+
+	if (is_bg &&
+	    !(bio->bi_opf & (REQ_META | REQ_PRIO | REQ_PREFLUSH | REQ_FUA)))
+		return IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 7);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(schedtune_compat_bio_ioprio);
+#endif
 
 void schedtune_compat_on_exec(struct task_struct *p)
 {

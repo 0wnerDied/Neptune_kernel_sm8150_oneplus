@@ -2587,12 +2587,22 @@ extern void migrate_enable(void);
 
 DEFINE_LOCK_GUARD_0(migrate, migrate_disable(), migrate_enable())
 
+struct bio;
+
 #ifdef CONFIG_SCHEDTUNE_COMPAT
 u16 schedtune_compat_binder_uc_min(struct task_struct *p);
 bool schedtune_compat_prefer_idle(struct task_struct *p);
 bool schedtune_compat_binder_prefer_idle(struct task_struct *p);
 void schedtune_compat_binder_set_boost(struct task_struct *p, u16 uc_min,
 				       bool prefer_idle);
+#ifdef CONFIG_BLOCK
+u16 schedtune_compat_bio_ioprio(struct bio *bio);
+#else
+static inline u16 schedtune_compat_bio_ioprio(struct bio *bio)
+{
+	return 0;
+}
+#endif
 #else
 static inline u16 schedtune_compat_binder_uc_min(struct task_struct *p)
 {
@@ -2613,6 +2623,11 @@ static inline void schedtune_compat_binder_set_boost(struct task_struct *p,
 						     u16 uc_min,
 						     bool prefer_idle)
 {
+}
+
+static inline u16 schedtune_compat_bio_ioprio(struct bio *bio)
+{
+	return 0;
 }
 #endif
 
