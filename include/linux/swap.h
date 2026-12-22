@@ -289,6 +289,8 @@ static inline swp_entry_t page_swap_entry(struct page *page)
 
 /* linux/mm/page_alloc.c */
 extern unsigned long totalreserve_pages;
+extern int vm_swappiness;
+void mm_set_watermark_scale_factor(int factor);
 
 /* Definition of global_zone_page_state not available yet */
 #define nr_free_pages() global_zone_page_state(NR_FREE_PAGES)
