@@ -44,6 +44,7 @@
 
 #include <linux/fdtable.h>
 #include <linux/file.h>
+#include <linux/frame_rtg.h>
 #include <linux/freezer.h>
 #include <linux/sched/vip.h>
 #include <linux/fs.h>
@@ -769,6 +770,28 @@ static void binder_apply_uclamp_boost(struct task_struct *task,
 #endif
 }
 
+static void binder_apply_vip_rtg_boost(struct binder_thread *thread,
+				       const struct binder_priority *desired)
+{
+	struct task_struct *task = thread->task;
+
+	if (desired->vip && !thread->vip_boosted) {
+		if (vip_dynamic_inc(task, VIP_BINDER, desired->vip_depth))
+			thread->vip_boosted = true;
+	} else if (!desired->vip && thread->vip_boosted) {
+		vip_dynamic_dec(task, VIP_BINDER);
+		thread->vip_boosted = false;
+	}
+
+	if (desired->rtg && !thread->rtg_boosted) {
+		frame_rtg_binder_inc(task);
+		thread->rtg_boosted = true;
+	} else if (!desired->rtg && thread->rtg_boosted) {
+		frame_rtg_binder_dec(task);
+		thread->rtg_boosted = false;
+	}
+}
+
 static void binder_do_set_priority(struct binder_thread *thread,
 				   const struct binder_priority *desired,
 				   bool verify)
@@ -788,6 +811,7 @@ static void binder_do_set_priority(struct binder_thread *thread,
 			return;
 		}
 		binder_apply_uclamp_boost(task, desired);
+		binder_apply_vip_rtg_boost(thread, desired);
 		if (thread->prio_state == BINDER_PRIO_PENDING)
 			thread->prio_state = BINDER_PRIO_SET;
 		spin_unlock(&thread->prio_lock);
@@ -815,6 +839,11 @@ static void binder_do_set_priority(struct binder_thread *thread,
 		if (min_nice > MAX_NICE) {
 			binder_user_error("%d RLIMIT_NICE not set\n",
 					  task->pid);
+			spin_lock(&thread->prio_lock);
+			binder_apply_uclamp_boost(task, desired);
+			binder_apply_vip_rtg_boost(thread, desired);
+			thread->prio_state = BINDER_PRIO_SET;
+			spin_unlock(&thread->prio_lock);
 			return;
 		} else if (priority < min_nice) {
 			priority = min_nice;
@@ -860,6 +889,7 @@ static void binder_do_set_priority(struct binder_thread *thread,
 		set_user_nice(task, priority);
 
 	binder_apply_uclamp_boost(task, desired);
+	binder_apply_vip_rtg_boost(thread, desired);
 	thread->prio_state = BINDER_PRIO_SET;
 	spin_unlock(&thread->prio_lock);
 }
@@ -932,6 +962,9 @@ static void binder_transaction_priority(struct binder_thread *thread,
 		t->saved_priority.prefer_idle =
 			READ_ONCE(task->binder_prefer_idle);
 #endif
+		t->saved_priority.vip = thread->vip_boosted;
+		t->saved_priority.vip_depth = task_vip_depth(task);
+		t->saved_priority.rtg = thread->rtg_boosted;
 	}
 	spin_unlock(&thread->prio_lock);
 
@@ -3687,6 +3720,16 @@ static void binder_transaction(struct binder_proc *proc,
 		t->priority.prefer_idle = false;
 	}
 #endif
+	if (!reply && !(t->flags & TF_ONE_WAY)) {
+		t->priority.vip = task_is_vip(current) || rt_task(current) ||
+				  schedtune_compat_is_top_app(current);
+		t->priority.vip_depth = task_vip_depth(current);
+		t->priority.rtg = frame_rtg_task_active(current);
+	} else {
+		t->priority.vip = false;
+		t->priority.vip_depth = 0;
+		t->priority.rtg = false;
+	}
 
 	if (target_node && target_node->txn_security_ctx) {
 		u32 secid;
@@ -5765,11 +5808,19 @@ static int binder_thread_release(struct binder_proc *proc,
 
 	binder_inner_proc_unlock(thread->proc);
 
-#ifdef CONFIG_SCHEDTUNE_COMPAT
 	spin_lock(&thread->prio_lock);
+#ifdef CONFIG_SCHEDTUNE_COMPAT
 	schedtune_compat_binder_set_boost(thread->task, 0, false);
-	spin_unlock(&thread->prio_lock);
 #endif
+	if (thread->vip_boosted) {
+		vip_dynamic_dec(thread->task, VIP_BINDER);
+		thread->vip_boosted = false;
+	}
+	if (thread->rtg_boosted) {
+		frame_rtg_binder_dec(thread->task);
+		thread->rtg_boosted = false;
+	}
+	spin_unlock(&thread->prio_lock);
 
 	/*
 	 * This is needed to avoid races between wake_up_pollfree() above and
