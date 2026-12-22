@@ -9,6 +9,8 @@
 #include <linux/f2fs_fs.h>
 #include <linux/bio.h>
 #include <linux/blkdev.h>
+#include <linux/ioprio.h>
+#include <uapi/linux/sched/types.h>
 #include <linux/sched/mm.h>
 #include <linux/prefetch.h>
 #include <linux/kthread.h>
@@ -2028,10 +2030,13 @@ static int issue_discard_thread(void *data)
 	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
 	wait_queue_head_t *q = &dcc->discard_wait_queue;
 	struct discard_policy dpolicy;
+	const struct sched_param param = { .sched_priority = 0 };
 	unsigned int wait_ms = dcc->min_discard_issue_time;
 	int issued;
 
 	set_freezable();
+	sched_setscheduler_nocheck(current, SCHED_IDLE, &param);
+	set_task_ioprio(current, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 7));
 
 	do {
 		wait_event_freezable_timeout(*q,
