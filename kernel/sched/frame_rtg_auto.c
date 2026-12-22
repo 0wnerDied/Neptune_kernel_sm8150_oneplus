@@ -307,10 +307,9 @@ static enum frame_rtg_cluster frame_rtg_select_cluster(unsigned long util,
 	return FRAME_RTG_SILVER;
 }
 
-static bool frame_rtg_refresh_state(u64 now)
+static bool frame_rtg_eval_state(u64 now)
 {
 	u64 frame_time = READ_ONCE(rtg_frame_time_ns);
-	u64 win_start = READ_ONCE(rtg_window_start_ns);
 	enum frame_rtg_state state = READ_ONCE(rtg_frame_state);
 	u64 curr_load = (u64)atomic64_read(&rtg_curr_window_load);
 	u64 curr_exec = (u64)atomic64_read(&rtg_curr_window_exec);
@@ -321,27 +320,8 @@ static bool frame_rtg_refresh_state(u64 now)
 	enum frame_rtg_cluster new_cl;
 	bool prime_emergency = false;
 
-	if (!atomic_read(&rtg_display_active))
-		return false;
-
 	if (!frame_time)
 		frame_time = FRAME_RTG_DEFAULT_TIME_NS;
-
-	if (state == FRAME_RTG_START && win_start && now > win_start &&
-	    now - win_start > frame_time + (frame_time >> 1)) {
-		unsigned long flags;
-
-		if (raw_spin_trylock_irqsave(&rtg_lock, flags)) {
-			win_start = READ_ONCE(rtg_window_start_ns);
-			state = READ_ONCE(rtg_frame_state);
-			if (state == FRAME_RTG_START && win_start &&
-			    now > win_start &&
-			    now - win_start > frame_time + (frame_time >> 1))
-				frame_rtg_reset_idle_locked();
-			raw_spin_unlock_irqrestore(&rtg_lock, flags);
-		}
-		return false;
-	}
 
 	curr_load = min(curr_load, frame_time);
 	curr_util = div64_u64(curr_load << SCHED_CAPACITY_SHIFT, frame_time);
@@ -377,14 +357,7 @@ static bool frame_rtg_refresh_state(u64 now)
 	return new_cl > old_cl || util > old_util + 64;
 }
 
-static void frame_rtg_update_vrefresh_locked(unsigned int vrefresh)
-{
-	if (vrefresh >= 30 && vrefresh <= 144)
-		WRITE_ONCE(rtg_frame_time_ns,
-			   div_u64(NSEC_PER_SEC, vrefresh));
-}
-
-static void frame_rtg_roll_window_locked(u64 now, enum frame_rtg_state next_state)
+static bool frame_rtg_roll_window_locked(u64 now, enum frame_rtg_state next_state)
 {
 	u64 frame_time = READ_ONCE(rtg_frame_time_ns);
 	u64 curr_load = (u64)atomic64_xchg(&rtg_curr_window_load, 0);
@@ -410,7 +383,113 @@ static void frame_rtg_roll_window_locked(u64 now, enum frame_rtg_state next_stat
 		     (next_state == FRAME_RTG_START &&
 		      frame_rtg_any_runnable()) ? (s64)now : 0);
 	WRITE_ONCE(rtg_frame_state, next_state);
-	frame_rtg_refresh_state(now);
+	return frame_rtg_eval_state(now);
+}
+
+static bool frame_rtg_handle_stale_window_locked(u64 now, u64 frame_time,
+						 bool *handled)
+{
+	enum frame_rtg_state state;
+	u64 win_start, age;
+	bool changed = false;
+
+	lockdep_assert_held(&rtg_lock);
+
+	win_start = READ_ONCE(rtg_window_start_ns);
+	state = READ_ONCE(rtg_frame_state);
+	if (win_start && now > win_start) {
+		age = now - win_start;
+		if (frame_rtg_any_runnable() &&
+		    state == FRAME_RTG_START &&
+		    age > frame_time + (frame_time >> 1)) {
+			changed = frame_rtg_roll_window_locked(now,
+							       FRAME_RTG_START);
+			*handled = true;
+		} else if (!frame_rtg_any_runnable() &&
+			   age > (frame_time << 2)) {
+			frame_rtg_reset_idle_locked();
+			*handled = true;
+		}
+	}
+
+	return changed;
+}
+
+static bool frame_rtg_handle_stale_window(u64 now, u64 frame_time,
+					  bool *handled)
+{
+	unsigned long flags;
+	bool changed;
+
+	if (!raw_spin_trylock_irqsave(&rtg_lock, flags))
+		return false;
+
+	changed = frame_rtg_handle_stale_window_locked(now, frame_time,
+						       handled);
+	raw_spin_unlock_irqrestore(&rtg_lock, flags);
+
+	return changed;
+}
+
+static bool frame_rtg_refresh_state_locked(u64 now)
+{
+	u64 frame_time = READ_ONCE(rtg_frame_time_ns);
+	bool handled = false;
+	bool changed;
+
+	lockdep_assert_held(&rtg_lock);
+
+	if (!atomic_read(&rtg_display_active))
+		return false;
+
+	if (!frame_time)
+		frame_time = FRAME_RTG_DEFAULT_TIME_NS;
+
+	changed = frame_rtg_handle_stale_window_locked(now, frame_time,
+						       &handled);
+	if (handled)
+		return changed;
+
+	return frame_rtg_eval_state(now);
+}
+
+static bool frame_rtg_refresh_state(u64 now)
+{
+	u64 frame_time = READ_ONCE(rtg_frame_time_ns);
+	u64 win_start = READ_ONCE(rtg_window_start_ns);
+	enum frame_rtg_state state = READ_ONCE(rtg_frame_state);
+
+	if (!atomic_read(&rtg_display_active))
+		return false;
+
+	if (!frame_time)
+		frame_time = FRAME_RTG_DEFAULT_TIME_NS;
+
+	if (win_start && now > win_start) {
+		u64 age = now - win_start;
+		bool stale_idle = age > (frame_time << 2);
+		bool stale_roll = state == FRAME_RTG_START &&
+				  age > frame_time + (frame_time >> 1);
+
+		if (stale_idle || (stale_roll && frame_rtg_any_runnable())) {
+			bool handled = false;
+			bool changed;
+
+			changed = frame_rtg_handle_stale_window(now, frame_time,
+								&handled);
+			if (handled)
+				return changed;
+		}
+	}
+
+	return frame_rtg_eval_state(now);
+}
+
+static void frame_rtg_update_vrefresh_locked(unsigned int vrefresh)
+{
+	if (vrefresh >= 30 && vrefresh <= 144)
+		WRITE_ONCE(rtg_frame_time_ns,
+			   div_u64(NSEC_PER_SEC, vrefresh));
 }
 
 void frame_rtg_on_vblank(unsigned int vrefresh)
@@ -447,7 +526,7 @@ void frame_rtg_on_commit_kickoff(unsigned int vrefresh)
 		atomic64_set(&rtg_active_start_ns, 0);
 		WRITE_ONCE(rtg_frame_state, FRAME_RTG_END);
 	}
-	frame_rtg_refresh_state(now);
+	frame_rtg_refresh_state_locked(now);
 	raw_spin_unlock_irqrestore(&rtg_lock, flags);
 }
 EXPORT_SYMBOL_GPL(frame_rtg_on_commit_kickoff);
