@@ -14,8 +14,8 @@ struct z_erofs_gbuf {
 };
 
 static struct z_erofs_gbuf *z_erofs_gbufpool, *z_erofs_rsvbuf;
-static unsigned int z_erofs_gbuf_count, z_erofs_gbuf_nrpages,
-		z_erofs_rsv_nrpages;
+static unsigned int z_erofs_gbuf_count, z_erofs_gbuf_nrpages;
+static unsigned int z_erofs_rsv_nrpages = 64;
 
 module_param_named(global_buffers, z_erofs_gbuf_count, uint, 0444);
 module_param_named(reserved_pages, z_erofs_rsv_nrpages, uint, 0444);
