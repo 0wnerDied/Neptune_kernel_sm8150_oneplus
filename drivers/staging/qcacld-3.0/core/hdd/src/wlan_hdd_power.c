@@ -80,7 +80,6 @@
 #include <dp_txrx.h>
 #include "wlan_ipa_ucfg_api.h"
 #include <wlan_cfg80211_mc_cp_stats.h>
-#include <wlan_cp_stats_mc_ucfg_api.h>
 #include "wlan_p2p_ucfg_api.h"
 #include "wlan_mlme_ucfg_api.h"
 #include "wlan_osif_request_manager.h"
@@ -1187,28 +1186,7 @@ static void hdd_update_conn_state_mask(struct hdd_adapter *adapter,
 		*conn_state_mask |= (1 << adapter->vdev_id);
 }
 
-#define HDD_WOW_DATA_COALESCE_MS 250
-
-static u32 hdd_wow_data_wakes;
-static bool hdd_wow_data_wakes_valid;
-
-static u32 hdd_get_wow_data_wakes(struct wlan_objmgr_psoc *psoc)
-{
-	struct wake_lock_stats wow_stats = { 0 };
-	QDF_STATUS status;
-
-	if (!psoc)
-		return 0;
-
-	status = ucfg_mc_cp_stats_get_psoc_wake_lock_stats(psoc, &wow_stats);
-	if (QDF_IS_STATUS_ERROR(status))
-		return 0;
-
-	return wow_stats.ucast_wake_up_count +
-	       wow_stats.bcast_wake_up_count +
-	       wow_stats.ipv4_mcast_wake_up_count +
-	       wow_stats.ipv6_mcast_wake_up_count;
-}
+#define HDD_WOW_DATA_COALESCE_MS 450
 
 /**
  * hdd_suspend_wlan() - Driver suspend function
@@ -1281,9 +1259,6 @@ hdd_suspend_wlan(void)
 
 	hdd_wlan_suspend_resume_event(HDD_WLAN_EARLY_SUSPEND);
 
-	hdd_wow_data_wakes = hdd_get_wow_data_wakes(hdd_ctx->psoc);
-	hdd_wow_data_wakes_valid = true;
-
 	return 0;
 }
 
@@ -1298,9 +1273,7 @@ static int hdd_resume_wlan(void)
 	struct hdd_adapter *adapter, *next_adapter = NULL;
 	QDF_STATUS status;
 	bool keep_offloads = false;
-#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
-	bool screen_low_power;
-#endif
+	bool screen_low_power = false;
 
 	hdd_info("WLAN being resumed by OS");
 
@@ -1360,11 +1333,9 @@ static int hdd_resume_wlan(void)
 
 	hdd_configure_sar_resume_index(hdd_ctx);
 
-	if (hdd_wow_data_wakes_valid) {
-		u32 data_wakes = hdd_get_wow_data_wakes(hdd_ctx->psoc);
-
-		hdd_wow_data_wakes_valid = false;
-		if (data_wakes != hdd_wow_data_wakes && hdd_ctx->parent_dev)
+	if (screen_low_power) {
+		WRITE_ONCE(hdd_ctx->last_wow_resume_jiffies, jiffies);
+		if (hdd_ctx->parent_dev)
 			pm_wakeup_dev_event(hdd_ctx->parent_dev,
 					    HDD_WOW_DATA_COALESCE_MS, false);
 	}

@@ -1962,6 +1962,7 @@ struct hdd_context {
 	atomic_t panel_state;
 	bool panel_offload_active;
 #endif
+	unsigned long last_wow_resume_jiffies;
 	/* number of rf chains supported by target */
 	uint32_t  num_rf_chains;
 	/* Is htTxSTBC supported by target */
