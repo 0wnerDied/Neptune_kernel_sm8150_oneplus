@@ -118,23 +118,27 @@ struct uclamp_se schedtune_compat_max(struct task_struct *p)
 	guard(rcu)();
 	css = task_css(p, schedtune_cgrp_id);
 	st = css_schedtune(css);
-	if (st->is_top_app)
+	if (st->is_top_app || task_cpu_cgrp_role(p) == SCHED_CGRP_TOP_APP)
 		return uc_max;
 
 	cap = READ_ONCE(st->uc_max).value;
 
 #ifdef CONFIG_CPUSETS
-	css = task_css(p, cpuset_cgrp_id);
-	if (css && css->parent && css->cgroup && css->cgroup->kn) {
-		const char *name = rcu_dereference(css->cgroup->kn->name);
+	if (!st->is_foreground &&
+	    task_cpu_cgrp_role(p) != SCHED_CGRP_FOREGROUND) {
+		css = task_css(p, cpuset_cgrp_id);
+		if (css && css->parent && css->cgroup && css->cgroup->kn) {
+			const char *name =
+				rcu_dereference(css->cgroup->kn->name);
 
-		if (name) {
-			if (!strcmp(name, "background") ||
-			    !strcmp(name, "restricted"))
-				cap = min(cap, 250U);
-			else if (!strcmp(name, "system-background") ||
-				 !strcmp(name, "dex2oat"))
-				cap = min(cap, 320U);
+			if (name) {
+				if (!strcmp(name, "background") ||
+				    !strcmp(name, "restricted"))
+					cap = min(cap, 250U);
+				else if (!strcmp(name, "system-background") ||
+					 !strcmp(name, "dex2oat"))
+					cap = min(cap, 320U);
+			}
 		}
 	}
 #endif
