@@ -7,6 +7,7 @@
 #include <trace/hooks/sched.h>
 #undef TRACE_INCLUDE_PATH
 #include <linux/oneplus/guacamole.h>
+#include <linux/sched/vip.h>
 
 #include "sched.h"
 #include "pelt.h"
@@ -1573,6 +1574,8 @@ static int select_silver_rt_cpu(struct task_struct *p, int cpu)
 		return cpu;
 
 	if (guacamole_interaction_active() ||
+	    task_is_vip(p) || (p->flags & PF_PERF_CRITICAL) ||
+	    p->prio <= 50 ||
 	    cpumask_test_cpu(cpu, cpu_lp_mask) ||
 	    uclamp_eff_value(p, UCLAMP_MIN) != 0)
 		return cpu;
