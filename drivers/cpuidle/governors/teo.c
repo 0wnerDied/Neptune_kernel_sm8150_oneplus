@@ -234,16 +234,16 @@ static void teo_update(struct cpuidle_driver *drv, struct cpuidle_device *dev)
 	if (cpu_data->tick_wakeup) {
 		cpu_data->total_tick += PULSE;
 		/*
-		 * A full uninterrupted tick sleep with sleep_length_ns reaching
-		 * a deeper idle state indicates that any preceding short-idle
-		 * burst has ended; fast-decay shallower intercepts so the CPU
-		 * exits WFI demotion promptly instead of burning multiple ticks.
+		 * Once tick wakeups dominate recent idle history, halve
+		 * shallower intercepts on full-tick deep sleeps so the CPU
+		 * exits WFI demotion without wiping history on a single tick.
 		 */
-		if (idx_timer > 0) {
+		if (idx_timer > 0 &&
+		    2 * cpu_data->total_tick > cpu_data->total) {
 			for (i = 0; i < idx_timer; i++) {
 				unsigned int old =
 					cpu_data->state_bins[i].intercepts;
-				unsigned int decayed = old >> 2;
+				unsigned int decayed = old >> 1;
 
 				cpu_data->state_bins[i].intercepts = decayed;
 				cpu_data->total -= old - decayed;
