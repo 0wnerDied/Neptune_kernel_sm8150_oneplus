@@ -5372,6 +5372,9 @@ int kgsl_request_irq(struct platform_device *pdev, const char *name,
 		return num;
 	}
 
+	if (name && !strcmp(name, "kgsl_3d0_irq"))
+		irqflags |= IRQF_PERF_AFFINE;
+
 	ret = devm_request_irq(&pdev->dev, num, handler,
 			       irqflags, irq_name, data);
 
