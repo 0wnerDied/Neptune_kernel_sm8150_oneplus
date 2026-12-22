@@ -127,7 +127,7 @@ module_param_named(debug_mask, binder_debug_mask, uint, 0644);
 char *binder_devices_param = CONFIG_ANDROID_BINDER_DEVICES;
 module_param_named(devices, binder_devices_param, charp, 0444);
 
-static u32 binder_frozen_sync_wait_ms = 250;
+static u32 binder_frozen_sync_wait_ms = 30;
 module_param_named(frozen_sync_wait_ms, binder_frozen_sync_wait_ms,
 		   uint, 0644);
 
@@ -3656,6 +3656,10 @@ static void binder_transaction(struct binder_proc *proc,
 		if (!(tr->flags & TF_ONE_WAY) &&
 		    proc->tsk != READ_ONCE(binder_freezer_mgr_tsk)) {
 			u32 wait_ms = READ_ONCE(binder_frozen_sync_wait_ms);
+
+			if (schedtune_compat_is_top_app(current) ||
+			    task_is_vip(current) || rt_task(current))
+				wait_ms = 0;
 
 			if (wait_ms &&
 			    !binder_target_unfrozen_or_dead(target_proc,
