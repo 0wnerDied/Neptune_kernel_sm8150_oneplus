@@ -26,6 +26,7 @@
 #include <linux/oneplus/guacamole.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
+#include <linux/power_supply.h>
 #include <linux/proc_fs.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
@@ -298,6 +299,9 @@ struct s6sy761_data {
 	struct work_struct vrefresh_work;
 	atomic_t target_vrefresh;
 	bool vrefresh_nb_registered;
+	struct notifier_block charger_notifier;
+	struct work_struct charger_work;
+	bool charger_nb_registered;
 	enum msm_dpu_panel_power_state panel_state;
 	bool panel_blanked;
 	bool hold_enabled;
@@ -313,6 +317,7 @@ struct s6sy761_data {
 	unsigned int reject_point;
 	unsigned int game_mode;
 	bool charge_detect;
+	bool charge_detect_manual;
 	spinlock_t coord_lock; /* Protect gesture coordinate string. */
 	char coord_buf[128];
 	spinlock_t single_tap_lock; /* Protect deferred single-tap gesture state. */
@@ -1597,8 +1602,9 @@ static void s6sy761_restore_runtime_modes(struct s6sy761_data *sdata, bool panel
 	s6sy761_restore_proximity(sdata, panel_on);
 	if (sdata->game_mode)
 		s6sy761_write_u8(sdata, S6SY761_GAME_FAST_SLIDE, 1);
-	if (sdata->charge_detect)
-		s6sy761_write_u8(sdata, S6SY761_CHARGER_MODE, 0x02);
+	if (panel_on)
+		s6sy761_write_u8(sdata, S6SY761_CHARGER_MODE,
+				 sdata->charge_detect ? 0x02 : 0x01);
 	if (sdata->edge_limit)
 		s6sy761_apply_edge_limit(sdata);
 	else if (READ_ONCE(sdata->reject_point))
@@ -1998,6 +2004,57 @@ static void s6sy761_vrefresh_notifier_unregister(void *data)
 	cancel_work_sync(&sdata->vrefresh_work);
 }
 
+static void s6sy761_charger_work_fn(struct work_struct *work)
+{
+	struct s6sy761_data *sdata = container_of(work, struct s6sy761_data,
+						  charger_work);
+	int supplied = power_supply_is_system_supplied();
+	bool plugged;
+	int ret;
+
+	if (supplied < 0)
+		return;
+	plugged = supplied > 0;
+
+	guard(mutex)(&sdata->input->mutex);
+	if (sdata->charge_detect_manual || sdata->charge_detect == plugged)
+		return;
+
+	sdata->charge_detect = plugged;
+	if (sdata->suspended || !sdata->powered ||
+	    READ_ONCE(sdata->panel_blanked))
+		return;
+
+	ret = s6sy761_write_u8(sdata, S6SY761_CHARGER_MODE,
+			       plugged ? 0x02 : 0x01);
+	if (ret)
+		dev_warn_ratelimited(&sdata->client->dev,
+				     "failed to sync charger mode: %d\n", ret);
+}
+
+static int s6sy761_charger_notify(struct notifier_block *nb,
+				  unsigned long event, void *data)
+{
+	struct s6sy761_data *sdata = container_of(nb, struct s6sy761_data,
+						  charger_notifier);
+
+	if (event == PSY_EVENT_PROP_CHANGED && sdata->panel_wq)
+		queue_work(sdata->panel_wq, &sdata->charger_work);
+
+	return NOTIFY_OK;
+}
+
+static void s6sy761_charger_notifier_unregister(void *data)
+{
+	struct s6sy761_data *sdata = data;
+
+	if (!sdata->charger_nb_registered)
+		return;
+	sdata->charger_nb_registered = false;
+	power_supply_unreg_notifier(&sdata->charger_notifier);
+	cancel_work_sync(&sdata->charger_work);
+}
+
 static void s6sy761_adapter_rpm_cleanup(void *data)
 {
 	struct s6sy761_data *sdata = data;
@@ -2276,6 +2333,7 @@ static ssize_t s6sy761_charge_detect_write(struct file *file,
 		return ret;
 
 	guard(mutex)(&sdata->input->mutex);
+	sdata->charge_detect_manual = true;
 	sdata->charge_detect = !!val;
 	if (!sdata->suspended && sdata->powered && !READ_ONCE(sdata->panel_blanked)) {
 		ret = s6sy761_write_u8(sdata, S6SY761_CHARGER_MODE,
@@ -2989,6 +3047,7 @@ static int s6sy761_probe(struct i2c_client *client)
 		return -ENOMEM;
 	INIT_WORK(&sdata->panel_work, s6sy761_panel_work_fn);
 	INIT_WORK(&sdata->vrefresh_work, s6sy761_vrefresh_work_fn);
+	INIT_WORK(&sdata->charger_work, s6sy761_charger_work_fn);
 	err = devm_add_action_or_reset(&client->dev,
 				       s6sy761_panel_wq_destroy,
 				       sdata);
@@ -3020,6 +3079,18 @@ static int s6sy761_probe(struct i2c_client *client)
 			return err;
 	}
 
+	sdata->charger_notifier.notifier_call = s6sy761_charger_notify;
+	err = power_supply_reg_notifier(&sdata->charger_notifier);
+	if (err)
+		return err;
+	sdata->charger_nb_registered = true;
+	err = devm_add_action_or_reset(&client->dev,
+				       s6sy761_charger_notifier_unregister,
+				       sdata);
+	if (err)
+		return err;
+	queue_work(sdata->panel_wq, &sdata->charger_work);
+
 	if (!sdata->panel_nb_registered &&
 	    device_property_present(&client->dev, "panel")) {
 		sdata->panel_follower.funcs = &s6sy761_panel_funcs;
@@ -3041,6 +3112,7 @@ static void s6sy761_remove(struct i2c_client *client)
 {
 	struct s6sy761_data *sdata = i2c_get_clientdata(client);
 
+	s6sy761_charger_notifier_unregister(sdata);
 	s6sy761_vrefresh_notifier_unregister(sdata);
 	s6sy761_panel_notifier_unregister(sdata);
 	s6sy761_cancel_single_tap(sdata);
