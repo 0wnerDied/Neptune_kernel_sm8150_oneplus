@@ -156,10 +156,8 @@ bool schedtune_compat_prefer_idle(struct task_struct *p)
 	guard(rcu)();
 	css = task_css(p, schedtune_cgrp_id);
 	st = css_schedtune(css);
-	if (READ_ONCE(st->flags[SCHEDTUNE_PREFER_IDLE]))
-		return true;
-
-	return st->is_foreground && guacamole_interaction_active();
+	return READ_ONCE(st->flags[SCHEDTUNE_PREFER_IDLE]) ||
+	       task_cpu_cgrp_role(p) == SCHED_CGRP_TOP_APP;
 }
 EXPORT_SYMBOL_GPL(schedtune_compat_prefer_idle);
 
@@ -211,31 +209,42 @@ bool schedtune_compat_should_pack_silver(struct task_struct *p)
 {
 	struct cgroup_subsys_state *css;
 	struct schedtune_compat *st;
+	enum sched_cgrp_role role;
+	bool is_top, is_fg, is_bg;
 
 	if (!static_branch_unlikely(&schedtune_compat_used))
 		return false;
 
-	if (guacamole_interaction_active() || rt_task(p) || dl_task(p) ||
-	    p->in_execve)
+	if (rt_task(p) || dl_task(p) || p->in_execve)
 		return false;
 
 	if (READ_ONCE(p->binder_uc_min) || READ_ONCE(p->binder_prefer_idle))
 		return false;
 
 	if (p->flags & PF_KTHREAD)
-		return !(p->flags & PF_NO_SETAFFINITY);
+		return !(p->flags & (PF_NO_SETAFFINITY | PF_PERF_CRITICAL));
 
 	guard(rcu)();
 	css = task_css(p, schedtune_cgrp_id);
 	st = css_schedtune(css);
-	if (st->is_background)
+	role = task_cpu_cgrp_role(p);
+
+	is_top = st->is_top_app || role == SCHED_CGRP_TOP_APP;
+	is_fg = st->is_foreground || role == SCHED_CGRP_FOREGROUND;
+	is_bg = st->is_background ||
+		role == SCHED_CGRP_BACKGROUND ||
+		role == SCHED_CGRP_SYS_BACKGROUND ||
+		role == SCHED_CGRP_DEX2OAT;
+
+	if (is_top)
+		return false;
+	if (is_bg)
 		return true;
 
 	if (task_nice(p) < 0)
 		return false;
 
-	return !st->is_top_app && !st->is_foreground &&
-	       !READ_ONCE(st->uc_min).value &&
+	return !is_fg && !READ_ONCE(st->uc_min).value &&
 	       !READ_ONCE(st->flags[SCHEDTUNE_PREFER_IDLE]);
 }
 
