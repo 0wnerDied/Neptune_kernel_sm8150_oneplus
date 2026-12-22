@@ -471,8 +471,14 @@ static inline int ra_alloc_folio(struct readahead_control *ractl, pgoff_t index,
 		pgoff_t mark, unsigned int order, gfp_t gfp)
 {
 	int err;
-	struct folio *folio = ractl_alloc_folio(ractl, gfp, order);
+	gfp_t folio_gfp = gfp;
+	struct folio *folio;
 
+	if (order > mapping_min_folio_order(ractl->mapping))
+		folio_gfp = (gfp & ~__GFP_RECLAIM) | __GFP_NORETRY |
+			    __GFP_NOWARN;
+
+	folio = ractl_alloc_folio(ractl, folio_gfp, order);
 	if (!folio)
 		return -ENOMEM;
 	mark = round_down(mark, 1UL << order);
