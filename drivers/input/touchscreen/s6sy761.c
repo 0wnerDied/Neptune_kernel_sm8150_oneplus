@@ -195,6 +195,8 @@
 #define S6SY761_MAX_FINGERS		10
 
 #define S6SY761_DEV_NAME	"s6sy761"
+#define S6SY761_AVDD_ACTIVE_LOAD_UA	30000
+#define S6SY761_AVDD_LPWG_LOAD_UA	0
 
 enum s6sy761_regulators {
 	S6SY761_REGULATOR_VDD,
@@ -278,6 +280,7 @@ struct s6sy761_data {
 	bool guacamole;
 	bool powered;
 	bool vdd_enabled;
+	int avdd_load_uA;
 	bool suspended;
 	bool resume_pending;
 	bool lpwg_active;
@@ -1197,6 +1200,25 @@ static ssize_t s6sy761_sysfs_devid(struct device *dev,
 
 static DEVICE_ATTR(devid, 0444, s6sy761_sysfs_devid, NULL);
 
+static void s6sy761_set_avdd_load(struct s6sy761_data *sdata, int load_uA)
+{
+	struct regulator *avdd = sdata->regulators[S6SY761_REGULATOR_AVDD].consumer;
+	int ret;
+
+	if (!sdata->powered || sdata->avdd_load_uA == load_uA)
+		return;
+
+	ret = regulator_set_load(avdd, load_uA);
+	if (ret) {
+		dev_warn_ratelimited(&sdata->client->dev,
+				     "failed to set AVDD load %d uA: %d\n",
+				     load_uA, ret);
+		return;
+	}
+
+	sdata->avdd_load_uA = load_uA;
+}
+
 static int s6sy761_disable_supplies(struct s6sy761_data *sdata)
 {
 	struct regulator *avdd = sdata->regulators[S6SY761_REGULATOR_AVDD].consumer;
@@ -1217,6 +1239,7 @@ static int s6sy761_disable_supplies(struct s6sy761_data *sdata)
 		ret = regulator_disable(sdata->regulators[S6SY761_REGULATOR_VDD].consumer);
 		if (ret) {
 			if (sdata->powered && regulator_enable(avdd)) {
+				sdata->avdd_load_uA = -1;
 				sdata->powered = false;
 				dev_err(&sdata->client->dev, "failed to restore AVDD\n");
 			}
@@ -1229,6 +1252,7 @@ static int s6sy761_disable_supplies(struct s6sy761_data *sdata)
 			return ret;
 	}
 
+	sdata->avdd_load_uA = -1;
 	sdata->powered = false;
 	if (sdata->reset_gpio) {
 		ret = gpiod_direction_output(sdata->reset_gpio, 1);
@@ -1413,6 +1437,7 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
 			return ret;
 	}
 	sdata->powered = true;
+	s6sy761_set_avdd_load(sdata, S6SY761_AVDD_ACTIVE_LOAD_UA);
 
 	if (sdata->reset_gpio) {
 		ret = gpiod_direction_output(sdata->reset_gpio, 0);
@@ -1686,6 +1711,7 @@ static int s6sy761_sync_idle_locked(struct s6sy761_data *sdata)
 	s6sy761_reset_doze_tap(sdata);
 
 	if (doze) {
+		s6sy761_set_avdd_load(sdata, S6SY761_AVDD_ACTIVE_LOAD_UA);
 		if (READ_ONCE(sdata->lpwg_active)) {
 			ret = s6sy761_gesture_mode(sdata, false);
 			if (!ret) {
@@ -1735,6 +1761,8 @@ static int s6sy761_sync_idle_locked(struct s6sy761_data *sdata)
 				sdata->sleep_active = true;
 		}
 	}
+	if (!ret)
+		s6sy761_set_avdd_load(sdata, S6SY761_AVDD_LPWG_LOAD_UA);
 	enable_irq(client->irq);
 	return ret;
 }
@@ -1810,6 +1838,7 @@ static int s6sy761_panel_resume_locked(struct s6sy761_data *sdata, bool from_doz
 	}
 
 	disable_irq(client->irq);
+	s6sy761_set_avdd_load(sdata, S6SY761_AVDD_ACTIVE_LOAD_UA);
 	sdata->active_slots = 0;
 	s6sy761_reset_doze_tap(sdata);
 	sdata->has_last_tap = false;
@@ -2909,6 +2938,7 @@ static int s6sy761_probe(struct i2c_client *client)
 		sdata->gesture_master = true;
 	}
 
+	sdata->avdd_load_uA = -1;
 	sdata->regulators[S6SY761_REGULATOR_VDD].supply = "vdd";
 	sdata->regulators[S6SY761_REGULATOR_AVDD].supply = "avdd";
 	err = devm_regulator_bulk_get(&client->dev,
@@ -3206,6 +3236,9 @@ static int s6sy761_suspend(struct device *dev)
 				sdata->irq_wake_enabled = true;
 		}
 		if (!ret) {
+			if (sdata->panel_state == MSM_DPU_PANEL_OFF)
+				s6sy761_set_avdd_load(sdata,
+						      S6SY761_AVDD_LPWG_LOAD_UA);
 			s6sy761_adapter_rpm_put(sdata);
 			sdata->suspended = true;
 			return 0;
@@ -3255,6 +3288,7 @@ static int s6sy761_resume_locked(struct s6sy761_data *sdata)
 
 	if (sdata->powered && !sdata->resume_pending) {
 		if (!READ_ONCE(sdata->panel_blanked)) {
+			s6sy761_set_avdd_load(sdata, S6SY761_AVDD_ACTIVE_LOAD_UA);
 			if (READ_ONCE(sdata->lpwg_active)) {
 				ret = s6sy761_gesture_mode(sdata, false);
 				if (!ret) {
