@@ -1806,7 +1806,7 @@ uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
 	if (task_group(p) == &root_task_group)
 		return uc_req;
 
-	if (clamp_id == UCLAMP_MAX && task_is_vip(p))
+	if (clamp_id == UCLAMP_MAX && (rt_task(p) || task_is_vip(p)))
 		return uc_req;
 #ifdef CONFIG_SCHEDTUNE_COMPAT
 	if (clamp_id == UCLAMP_MAX &&
