@@ -5,8 +5,8 @@
  */
 #include <linux/cgroup.h>
 #include <linux/cred.h>
-#include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/kobject.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/netlink.h>
@@ -16,9 +16,9 @@
 #include <linux/soc/qcom/qmi.h>
 #include <linux/rcupdate.h>
 #include <linux/refcount.h>
-#include <linux/seq_file.h>
 #include <linux/sock_diag.h>
 #include <linux/suspend.h>
+#include <linux/sysfs.h>
 #include <linux/termios.h>	/* For TIOCINQ/OUTQ */
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
@@ -134,8 +134,8 @@ struct qrtr_wakeup_event {
 
 static struct qrtr_wakeup_event qrtr_wakeup_ring[QRTR_WAKEUP_RING_SIZE];
 static atomic_t qrtr_wakeup_seq = ATOMIC_INIT(0);
-#ifdef CONFIG_DEBUG_FS
-static struct dentry *qrtr_wakeup_dentry;
+#ifdef CONFIG_SYSFS
+static bool qrtr_wakeup_sysfs_created;
 #endif
 
 static void qrtr_record_wakeup(const struct qrtr_cb *cb)
@@ -156,28 +156,35 @@ static void qrtr_record_wakeup(const struct qrtr_cb *cb)
 	WRITE_ONCE(ev->type, cb->type);
 }
 
-#ifdef CONFIG_DEBUG_FS
-static int qrtr_wakeup_stats_show(struct seq_file *m, void *v)
+#ifdef CONFIG_SYSFS
+static ssize_t qrtr_wakeup_stats_show(struct kobject *kobj,
+				      struct kobj_attribute *attr, char *buf)
 {
 	unsigned int total = (unsigned int)atomic_read(&qrtr_wakeup_seq);
 	unsigned int count = min_t(unsigned int, total, QRTR_WAKEUP_RING_SIZE);
 	unsigned int start = total - count;
 	unsigned int i;
+	int len = 0;
 
-	seq_printf(m, "total_wakeups: %u\n", total);
+	len += sysfs_emit_at(buf, len, "total_wakeups: %u\n", total);
 	for (i = 0; i < count; i++) {
 		unsigned int idx = (start + i) & (QRTR_WAKEUP_RING_SIZE - 1);
 		const struct qrtr_wakeup_event *ev = &qrtr_wakeup_ring[idx];
 
-		seq_printf(m, "ts_ns=%llu src_node=%u src_port=%u dst_port=%u type=%u\n",
-			   READ_ONCE(ev->ts_ns), READ_ONCE(ev->src_node),
-			   READ_ONCE(ev->src_port), READ_ONCE(ev->dst_port),
-			   READ_ONCE(ev->type));
+		len += sysfs_emit_at(buf, len,
+				     "ts_ns=%llu src_node=%u src_port=%u dst_port=%u type=%u\n",
+				     READ_ONCE(ev->ts_ns),
+				     READ_ONCE(ev->src_node),
+				     READ_ONCE(ev->src_port),
+				     READ_ONCE(ev->dst_port),
+				     READ_ONCE(ev->type));
 	}
 
-	return 0;
+	return len;
 }
-DEFINE_SHOW_ATTRIBUTE(qrtr_wakeup_stats);
+
+static struct kobj_attribute qrtr_wakeup_stats_attr =
+	__ATTR_RO(qrtr_wakeup_stats);
 #endif
 
 static inline struct qrtr_sock *qrtr_sk(struct sock *sk)
@@ -1844,10 +1851,9 @@ static int __init qrtr_proto_init(void)
 	if (rc)
 		goto err_sock;
 
-#ifdef CONFIG_DEBUG_FS
-	qrtr_wakeup_dentry = debugfs_create_file("qrtr_wakeup_stats", 0444,
-						 NULL, NULL,
-						 &qrtr_wakeup_stats_fops);
+#ifdef CONFIG_SYSFS
+	if (!sysfs_create_file(kernel_kobj, &qrtr_wakeup_stats_attr.attr))
+		qrtr_wakeup_sysfs_created = true;
 #endif
 
 	return 0;
@@ -1862,9 +1868,11 @@ postcore_initcall(qrtr_proto_init);
 
 static void __exit qrtr_proto_fini(void)
 {
-#ifdef CONFIG_DEBUG_FS
-	debugfs_remove(qrtr_wakeup_dentry);
-	qrtr_wakeup_dentry = NULL;
+#ifdef CONFIG_SYSFS
+	if (qrtr_wakeup_sysfs_created) {
+		sysfs_remove_file(kernel_kobj, &qrtr_wakeup_stats_attr.attr);
+		qrtr_wakeup_sysfs_created = false;
+	}
 #endif
 	qrtr_ns_remove();
 	qrtr_unregister_family();
