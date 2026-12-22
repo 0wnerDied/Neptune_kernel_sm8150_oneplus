@@ -112,13 +112,14 @@ kthread_run_on_cpu(int (*threadfn)(void *data), void *data,
  */
 #define kthread_run_perf_critical(perfmask, threadfn, data, namefmt, ...)  \
 ({									   \
-	struct task_struct *__k						   \
-		= kthread_create(threadfn, data, namefmt, ## __VA_ARGS__); \
+	const struct cpumask *__pm = (perfmask);			   \
+	struct task_struct *__k =					   \
+		kthread_create(threadfn, data, namefmt, ## __VA_ARGS__);   \
 	if (!IS_ERR(__k)) {						   \
-		WARN_ON_ONCE((perfmask) != cpu_perf_mask &&		   \
-			     (perfmask) != cpu_prime_mask);		   \
+		WARN_ON_ONCE(__pm != cpu_perf_mask &&			   \
+			     __pm != cpu_prime_mask);			   \
 		__k->flags |= PF_PERF_CRITICAL;				   \
-		kthread_bind_mask(__k, perfmask);			   \
+		kthread_bind_mask(__k, __pm);				   \
 		wake_up_process(__k);					   \
 	}								   \
 	__k;								   \
@@ -297,6 +298,8 @@ bool kthread_mod_delayed_work(struct kthread_worker *worker,
 
 void kthread_flush_work(struct kthread_work *work);
 void kthread_flush_worker(struct kthread_worker *worker);
+int kthread_worker_set_cpus_allowed(struct kthread_worker *worker,
+				    const struct cpumask *mask);
 
 bool kthread_cancel_work_sync(struct kthread_work *work);
 bool kthread_cancel_delayed_work_sync(struct kthread_delayed_work *work);
