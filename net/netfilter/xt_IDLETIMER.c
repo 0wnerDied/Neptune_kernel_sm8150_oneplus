@@ -28,18 +28,23 @@
 #include <linux/kobject.h>
 #include <linux/workqueue.h>
 #include <linux/sysfs.h>
+#include <drm/panel-samsung-oneplus.h>
+#include <linux/jiffies.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/suspend.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
 #include <net/inet_sock.h>
 
 #define NLMSG_MAX_SIZE 64
+#define IDLETIMER_RESUME_DEFER_MS 1500
 
 struct idletimer_tg {
 	struct list_head entry;
 	struct alarm alarm;
 	struct timer_list timer;
 	struct work_struct work;
+	struct delayed_work resume_work;
 
 	struct kobject *kobj;
 	struct device_attribute attr;
@@ -58,6 +63,7 @@ struct idletimer_tg {
 	bool active;
 	uid_t uid;
 	bool suspend_time_valid;
+	bool resume_deferred;
 };
 
 static LIST_HEAD(idletimer_tg_list);
@@ -220,6 +226,41 @@ static void idletimer_tg_expired(struct timer_list *t)
 	spin_unlock_bh(&timestamp_lock);
 }
 
+static bool idletimer_should_defer_resume(void)
+{
+	return oneplus_sm8150_machine() &&
+	       samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON;
+}
+
+static void idletimer_defer_resume_work(struct idletimer_tg *timer)
+{
+	unsigned long delay = msecs_to_jiffies(IDLETIMER_RESUME_DEFER_MS);
+
+	timer->resume_deferred = true;
+	queue_delayed_work(system_freezable_power_efficient_wq,
+			   &timer->resume_work, delay);
+}
+
+static void idletimer_resume_work(struct work_struct *work)
+{
+	struct idletimer_tg *timer = container_of(work, struct idletimer_tg,
+						  resume_work.work);
+	bool fire = false;
+
+	spin_lock_bh(&timestamp_lock);
+	if (timer->resume_deferred && !timer->active) {
+		timer->resume_deferred = false;
+		timer->work_pending = true;
+		fire = true;
+	} else {
+		timer->resume_deferred = false;
+	}
+	spin_unlock_bh(&timestamp_lock);
+
+	if (fire)
+		schedule_work(&timer->work);
+}
+
 static int idletimer_resume(struct notifier_block *notifier,
 			    unsigned long pm_event, void *unused)
 {
@@ -230,8 +271,15 @@ static int idletimer_resume(struct notifier_block *notifier,
 	if (!timer)
 		return NOTIFY_DONE;
 
+	if (timer->timer_type & XT_IDLETIMER_ALARM)
+		return NOTIFY_DONE;
+
 	switch (pm_event) {
 	case PM_SUSPEND_PREPARE:
+		spin_lock_bh(&timestamp_lock);
+		timer->resume_deferred = false;
+		spin_unlock_bh(&timestamp_lock);
+		cancel_delayed_work_sync(&timer->resume_work);
 		timer->last_suspend_time =
 			ktime_to_timespec64(ktime_get_boottime());
 		timer->suspend_time_valid = true;
@@ -246,8 +294,10 @@ static int idletimer_resume(struct notifier_block *notifier,
 			spin_unlock_bh(&timestamp_lock);
 			break;
 		}
-		/* since jiffies are not updated when suspended now represents
-		 * the time it would have suspended */
+		/*
+		 * since jiffies are not updated when suspended now represents
+		 * the time it would have suspended
+		 */
 		if (time_after(timer->timer.expires, now)) {
 			ts = ktime_to_timespec64(ktime_get_boottime());
 			ts = timespec64_sub(ts, timer->last_suspend_time);
@@ -259,8 +309,12 @@ static int idletimer_resume(struct notifier_block *notifier,
 				timer_delete(&timer->timer);
 				timer->timer.expires = 0;
 				timer->active = false;
-				timer->work_pending = true;
-				schedule_work(&timer->work);
+				if (idletimer_should_defer_resume()) {
+					idletimer_defer_resume_work(timer);
+				} else {
+					timer->work_pending = true;
+					schedule_work(&timer->work);
+				}
 			}
 		}
 		spin_unlock_bh(&timestamp_lock);
@@ -353,17 +407,19 @@ static int idletimer_tg_create(struct idletimer_tg_info *info)
 	info->timer->last_modified_timer =
 		ktime_to_timespec64(ktime_get_boottime());
 
-	info->timer->pm_nb.notifier_call = idletimer_resume;
-	ret = register_pm_notifier(&info->timer->pm_nb);
-	if (ret)
-		printk(KERN_WARNING "[%s] Failed to register pm notifier %d\n",
-		       __func__, ret);
-
 	INIT_WORK(&info->timer->work, idletimer_tg_work);
+	INIT_DELAYED_WORK(&info->timer->resume_work, idletimer_resume_work);
+	info->timer->resume_deferred = false;
 
 	timer_setup(&info->timer->timer, idletimer_tg_expired, 0);
 	mod_timer(&info->timer->timer,
 		  secs_to_jiffies(info->timeout) + jiffies);
+
+	info->timer->pm_nb.notifier_call = idletimer_resume;
+	ret = register_pm_notifier(&info->timer->pm_nb);
+	if (ret)
+		pr_warn("[%s] Failed to register pm notifier %d\n",
+			__func__, ret);
 
 	return 0;
 
@@ -379,7 +435,7 @@ static int idletimer_tg_create_v1(struct idletimer_tg_info_v1 *info)
 {
 	int ret;
 
-	info->timer = kmalloc_obj(*info->timer);
+	info->timer = kzalloc_obj(*info->timer);
 	if (!info->timer) {
 		ret = -ENOMEM;
 		goto out;
@@ -422,13 +478,9 @@ static int idletimer_tg_create_v1(struct idletimer_tg_info_v1 *info)
 		ktime_to_timespec64(ktime_get_boottime());
 	info->timer->suspend_time_valid = false;
 
-	info->timer->pm_nb.notifier_call = idletimer_resume;
-	ret = register_pm_notifier(&info->timer->pm_nb);
-	if (ret)
-		printk(KERN_WARNING "[%s] Failed to register pm notifier %d\n",
-		       __func__, ret);
-
 	INIT_WORK(&info->timer->work, idletimer_tg_work);
+	INIT_DELAYED_WORK(&info->timer->resume_work, idletimer_resume_work);
+	info->timer->resume_deferred = false;
 
 	if (info->timer->timer_type & XT_IDLETIMER_ALARM) {
 		alarm_init(&info->timer->alarm, ALARM_BOOTTIME,
@@ -438,8 +490,14 @@ static int idletimer_tg_create_v1(struct idletimer_tg_info_v1 *info)
 	} else {
 		timer_setup(&info->timer->timer, idletimer_tg_expired, 0);
 		mod_timer(&info->timer->timer,
-				secs_to_jiffies(info->timeout) + jiffies);
+			  secs_to_jiffies(info->timeout) + jiffies);
 	}
+
+	info->timer->pm_nb.notifier_call = idletimer_resume;
+	ret = register_pm_notifier(&info->timer->pm_nb);
+	if (ret)
+		pr_warn("[%s] Failed to register pm notifier %d\n",
+			__func__, ret);
 
 	return 0;
 
@@ -459,6 +517,7 @@ static void reset_timer(struct idletimer_tg * const info_timer,
 	bool timer_prev;
 
 	spin_lock_bh(&timestamp_lock);
+	info_timer->resume_deferred = false;
 	timer_prev = info_timer->active;
 	info_timer->active = true;
 	/* timer_prev is used to guard overflow problem in time_before*/
@@ -663,6 +722,7 @@ static void idletimer_tg_destroy(const struct xt_tgdtor_param *par)
 
 	unregister_pm_notifier(&info->timer->pm_nb);
 	timer_shutdown_sync(&info->timer->timer);
+	cancel_delayed_work_sync(&info->timer->resume_work);
 	cancel_work_sync(&info->timer->work);
 	sysfs_remove_file(idletimer_tg_kobj, &info->timer->attr.attr);
 	kfree(info->timer->attr.attr.name);
@@ -689,6 +749,7 @@ static void idletimer_tg_destroy_v1(const struct xt_tgdtor_param *par)
 	} else {
 		timer_shutdown_sync(&info->timer->timer);
 	}
+	cancel_delayed_work_sync(&info->timer->resume_work);
 	cancel_work_sync(&info->timer->work);
 	sysfs_remove_file(idletimer_tg_kobj, &info->timer->attr.attr);
 	kfree(info->timer->attr.attr.name);
