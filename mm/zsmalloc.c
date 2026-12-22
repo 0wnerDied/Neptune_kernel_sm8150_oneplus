@@ -43,6 +43,9 @@
 #include <linux/zsmalloc.h>
 #include <linux/fs.h>
 #include <linux/workqueue.h>
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+#include <drm/panel-samsung-oneplus.h>
+#endif
 #include "zpdesc.h"
 
 #define ZSPAGE_MAGIC	0x58
@@ -2139,11 +2142,23 @@ void zs_pool_stats(struct zs_pool *pool, struct zs_pool_stats *stats)
 }
 EXPORT_SYMBOL_GPL(zs_pool_stats);
 
+static bool zs_panel_is_on(void)
+{
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+	return samsung_oneplus_panel_get_power_state() == MSM_DPU_PANEL_ON;
+#else
+	return false;
+#endif
+}
+
 static unsigned long zs_shrinker_scan(struct shrinker *shrinker,
 		struct shrink_control *sc)
 {
 	unsigned long pages_freed;
 	struct zs_pool *pool = shrinker->private_data;
+
+	if (zs_panel_is_on())
+		return SHRINK_STOP;
 
 	/*
 	 * Compact classes and calculate compaction delta.
@@ -2162,6 +2177,9 @@ static unsigned long zs_shrinker_count(struct shrinker *shrinker,
 	struct size_class *class;
 	unsigned long pages_to_free = 0;
 	struct zs_pool *pool = shrinker->private_data;
+
+	if (zs_panel_is_on())
+		return 0;
 
 	for (i = ZS_SIZE_CLASSES - 1; i >= 0; i--) {
 		class = pool->size_class[i];
