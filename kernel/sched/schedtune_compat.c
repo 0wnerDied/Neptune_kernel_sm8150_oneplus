@@ -329,7 +329,7 @@ u16 schedtune_compat_bio_ioprio(struct bio *bio)
 			role == SCHED_CGRP_DEX2OAT;
 	}
 
-	if (is_top_app || task_is_vip(p) ||
+	if (is_top_app || task_is_vip(p) || frame_rtg_task_active(p) ||
 	    (rt_task(p) && !(p->flags & PF_KTHREAD)) ||
 	    p->in_execve || READ_ONCE(p->binder_uc_min) > 0)
 		return IOPRIO_PRIO_VALUE(IOPRIO_CLASS_RT, 1);
