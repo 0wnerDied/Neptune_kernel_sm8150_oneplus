@@ -3076,11 +3076,22 @@ static int binder_fixup_parent(struct list_head *pf_head,
  *          false if t2 can not supersede t1
  */
 static bool binder_can_update_transaction(struct binder_transaction *t1,
-					  struct binder_transaction *t2)
+					  struct binder_transaction *t2,
+					  bool coalesce_frozen)
 {
-	if ((t1->flags & t2->flags & (TF_ONE_WAY | TF_UPDATE_TXN)) !=
-	    (TF_ONE_WAY | TF_UPDATE_TXN) || !t1->to_proc || !t2->to_proc)
+	if (!t1->to_proc || !t2->to_proc)
 		return false;
+	if (coalesce_frozen) {
+		if ((t1->flags & t2->flags & TF_ONE_WAY) != TF_ONE_WAY)
+			return false;
+		if (!t1->buffer || !t2->buffer ||
+		    t1->buffer->offsets_size || t2->buffer->offsets_size)
+			return false;
+	} else {
+		if ((t1->flags & t2->flags & (TF_ONE_WAY | TF_UPDATE_TXN)) !=
+		    (TF_ONE_WAY | TF_UPDATE_TXN))
+			return false;
+	}
 	if (t1->to_proc->tsk == t2->to_proc->tsk && t1->code == t2->code &&
 	    t1->flags == t2->flags && t1->buffer->pid == t2->buffer->pid &&
 	    t1->buffer->target_node->ptr == t2->buffer->target_node->ptr &&
@@ -3093,6 +3104,7 @@ static bool binder_can_update_transaction(struct binder_transaction *t1,
  * binder_find_outdated_transaction_ilocked() - Find the outdated transaction
  * @t:		 new async transaction
  * @target_list: list to find outdated transaction
+ * @coalesce_frozen: allow coalescing object-free TF_ONE_WAY calls to frozen proc
  *
  * Return: the outdated transaction if found
  *         NULL if no outdated transacton can be found
@@ -3101,7 +3113,8 @@ static bool binder_can_update_transaction(struct binder_transaction *t1,
  */
 static struct binder_transaction *
 binder_find_outdated_transaction_ilocked(struct binder_transaction *t,
-					 struct list_head *target_list)
+					 struct list_head *target_list,
+					 bool coalesce_frozen)
 {
 	struct binder_work *w;
 
@@ -3111,7 +3124,7 @@ binder_find_outdated_transaction_ilocked(struct binder_transaction *t,
 		if (w->type != BINDER_WORK_TRANSACTION)
 			continue;
 		t_queued = container_of(w, struct binder_transaction, work);
-		if (binder_can_update_transaction(t_queued, t))
+		if (binder_can_update_transaction(t_queued, t, coalesce_frozen))
 			return t_queued;
 	}
 	return NULL;
@@ -3179,9 +3192,16 @@ static int binder_proc_transaction(struct binder_transaction *t,
 	bool oneway = !!(t->flags & TF_ONE_WAY);
 	bool pending_async = false;
 	struct binder_transaction *t_outdated = NULL;
+	bool coalesce_frozen = false;
 	bool frozen = false;
 
 	BUG_ON(!node);
+	if (oneway && !(t->flags & TF_UPDATE_TXN) &&
+	    !t->buffer->offsets_size && READ_ONCE(proc->is_frozen) &&
+	    binder_alloc_get_free_async_space(&proc->alloc) <
+	    READ_ONCE(proc->alloc.buffer_size) / 8)
+		coalesce_frozen = true;
+
 	binder_node_lock(node);
 
 	if (oneway) {
@@ -3220,9 +3240,11 @@ static int binder_proc_transaction(struct binder_transaction *t,
 		else
 			binder_enqueue_work_ilocked(&t->work, &proc->todo);
 	} else {
-		if ((t->flags & TF_UPDATE_TXN) && frozen) {
-			t_outdated = binder_find_outdated_transaction_ilocked(t,
-									      &node->async_todo);
+		if (frozen && ((t->flags & TF_UPDATE_TXN) || coalesce_frozen)) {
+			t_outdated =
+				binder_find_outdated_transaction_ilocked(t,
+									 &node->async_todo,
+									 coalesce_frozen);
 			if (t_outdated) {
 				binder_debug(BINDER_DEBUG_TRANSACTION,
 					     "txn %d supersedes %d\n",
