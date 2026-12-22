@@ -8,6 +8,7 @@
 #if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
 #include <drm/panel-samsung-oneplus.h>
 #endif
+#include <linux/frame_rtg.h>
 #include <linux/oneplus/guacamole.h>
 #include <uapi/linux/sched/types.h>
 #include "sched.h"
@@ -634,6 +635,8 @@ static inline bool sugov_update_single_common(struct sugov_cpu *sg_cpu,
 	sg_cpu->last_update = time;
 
 	ignore_dl_rate_limit(sg_cpu);
+	if (flags & SCHED_CPUFREQ_RTG_FORCE)
+		sg_cpu->sg_policy->need_freq_update = true;
 
 	if (!sugov_should_update_freq(sg_cpu->sg_policy, time))
 		return false;
@@ -668,8 +671,18 @@ static void sugov_update_single_freq(struct update_util_data *hook, u64 time,
 	if (!sugov_update_single_common(sg_cpu, time, max_cap, flags))
 		goto unlock;
 
-	next_f = get_next_freq(sg_policy, time, sg_cpu->util, max_cap,
-			       sg_cpu->bw_min, false);
+	{
+		unsigned long util = sg_cpu->util;
+		unsigned long bw_min = sg_cpu->bw_min;
+		unsigned long rtg_util = frame_rtg_cluster_util(sg_cpu->cpu);
+
+		if (rtg_util) {
+			rtg_util = min(rtg_util, max_cap);
+			util = max(util, rtg_util);
+		}
+		next_f = get_next_freq(sg_policy, time, util, max_cap,
+				       bw_min, false);
+	}
 
 	if (next_f < sg_policy->next_freq && !sg_policy->need_freq_update &&
 	    sugov_hold_freq(sg_cpu)) {
@@ -767,6 +780,15 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 		bw_min = max(j_sg_cpu->bw_min, bw_min);
 	}
 
+	{
+		unsigned long rtg_util = frame_rtg_cluster_util(sg_cpu->cpu);
+
+		if (rtg_util) {
+			rtg_util = min(rtg_util, max_cap);
+			util = max(util, rtg_util);
+		}
+	}
+
 	return get_next_freq(sg_policy, time, util, max_cap, bw_min, false);
 }
 
@@ -783,6 +805,8 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 	sg_cpu->last_update = time;
 
 	ignore_dl_rate_limit(sg_cpu);
+	if (flags & SCHED_CPUFREQ_RTG_FORCE)
+		sg_policy->need_freq_update = true;
 
 	if (sugov_should_update_freq(sg_policy, time)) {
 		next_f = sugov_next_freq_shared(sg_cpu, time);
