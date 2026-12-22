@@ -78,7 +78,7 @@ static const char ice_stage2_script_fmt[] =
 	"/system/bin/cmd device_config put activity_manager use_oom_re_ranking false &&\n"
 	"/system/bin/cmd device_config put activity_manager use_tiered_cached_adj false &&\n"
 	"/system/bin/cmd device_config put activity_manager_native_boot use_freezer true &&\n"
-	"/system/bin/cmd device_config put activity_manager_native_boot freeze_debounce_timeout 10000 &&\n"
+	"/system/bin/cmd device_config put activity_manager_native_boot freeze_debounce_timeout 5000 &&\n"
 	"(/system/bin/cmd device_config delete activity_manager_native_boot freeze_binder_divisor || true) &&\n"
 	"/system/bin/cmd device_config put activity_manager_native_boot freeze_binder_enabled true &&\n"
 	"/system/bin/cmd device_config put activity_manager_native_boot freeze_binder_divisor 2 &&\n"
