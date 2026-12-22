@@ -59,6 +59,7 @@
 #include <linux/mmu_notifier.h>
 #include <linux/parser.h>
 #include <linux/swap_ops.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/zswapd.h>
 
 #include <asm/tlbflush.h>
@@ -5296,7 +5297,8 @@ static int get_tier_idx(struct lruvec *lruvec, int type)
 	return tier - 1;
 }
 
-static int get_type_to_scan(struct lruvec *lruvec, int swappiness)
+static int get_type_to_scan(struct lruvec *lruvec, struct scan_control *sc,
+			    int swappiness)
 {
 	struct ctrl_pos sp, pv;
 
@@ -5305,6 +5307,20 @@ static int get_type_to_scan(struct lruvec *lruvec, int swappiness)
 
 	if (swappiness >= MAX_SWAPPINESS)
 		return LRU_GEN_ANON;
+
+	if (sc->priority > 2 && oneplus_vbswap_reclaim_ok()) {
+		unsigned long total_file =
+			global_node_page_state(NR_ACTIVE_FILE) +
+			global_node_page_state(NR_INACTIVE_FILE);
+		unsigned long mapped_floor =
+			min(totalram_pages() / 8,
+			    global_node_page_state(NR_FILE_MAPPED) / 2);
+		unsigned long file_floor =
+			max(totalram_pages() / 15, mapped_floor);
+
+		if (total_file < file_floor)
+			return LRU_GEN_ANON;
+	}
 	/*
 	 * Compare the sum of all tiers of anon with that of file to determine
 	 * which type to scan.
@@ -5324,7 +5340,7 @@ static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 {
 	int i;
 	int total_scanned = 0;
-	int type = get_type_to_scan(lruvec, swappiness);
+	int type = get_type_to_scan(lruvec, sc, swappiness);
 
 	for_each_evictable_type(i, swappiness) {
 		int scanned;
