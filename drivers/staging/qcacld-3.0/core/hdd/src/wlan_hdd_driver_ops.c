@@ -1096,6 +1096,7 @@ static int __wlan_hdd_bus_suspend(struct wow_enable_params wow_params)
 	void *dp_soc;
 	struct pmo_wow_enable_params pmo_params;
 	int pending;
+	u32 pending_events;
 
 	hdd_info("starting bus suspend");
 
@@ -1166,6 +1167,24 @@ static int __wlan_hdd_bus_suspend(struct wow_enable_params wow_params)
 	if (pending) {
 		hdd_debug("Prevent suspend, RX frame pending %d", pending);
 		err = -EBUSY;
+		goto resume_hif;
+	}
+
+	err = ucfg_pmo_psoc_is_target_wake_up_received(hdd_ctx->psoc);
+	if (err) {
+		if (err == -EAGAIN) {
+			hdd_debug("Prevent suspend, firmware attempting wakeup");
+			wlan_hdd_inc_suspend_stats(hdd_ctx,
+						   SUSPEND_FAIL_INITIAL_WAKEUP);
+		}
+		goto resume_hif;
+	}
+
+	pending_events = wma_critical_events_in_flight();
+	if (pending_events) {
+		hdd_debug("Prevent suspend, %u critical event(s) in flight",
+			  pending_events);
+		err = -EAGAIN;
 		goto resume_hif;
 	}
 
