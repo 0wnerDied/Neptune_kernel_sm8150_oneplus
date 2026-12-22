@@ -2333,7 +2333,7 @@ static void ufshcd_exit_clk_gating(struct ufs_hba *hba)
 	destroy_workqueue(hba->clk_gating.clk_gating_workq);
 }
 
-static void ufshcd_clk_scaling_start_busy(struct ufs_hba *hba, bool is_rt,
+static void ufshcd_clk_scaling_start_busy(struct ufs_hba *hba, u16 ioprio,
 					  unsigned int bytes)
 {
 	bool queue_resume_work = false;
@@ -2352,7 +2352,9 @@ static void ufshcd_clk_scaling_start_busy(struct ufs_hba *hba, bool is_rt,
 	if (!hba->clk_scaling.is_enabled || hba->pm_op_in_progress)
 		return;
 
-	if (is_rt && (bytes >= SZ_32K || hba->clk_scaling.active_reqs > 1) &&
+	if (IOPRIO_PRIO_CLASS(ioprio) == IOPRIO_CLASS_RT &&
+	    (IOPRIO_PRIO_DATA(ioprio) <= 1 ||
+	     bytes >= SZ_32K || hba->clk_scaling.active_reqs > 1) &&
 	    hba->pwr_info.gear_rx < UFS_HS_G4 &&
 	    !hba->clk_scaling.rt_boost_pending) {
 		hba->clk_scaling.rt_boost_pending = true;
@@ -2489,11 +2491,10 @@ static inline void ufshcd_send_command(struct ufs_hba *hba,
 	}
 	if (ufshcd_is_scsi_cmd(cmd)) {
 		struct request *rq = scsi_cmd_to_rq(cmd);
-		bool is_rt = IOPRIO_PRIO_CLASS(req_get_ioprio(rq)) ==
-			     IOPRIO_CLASS_RT;
 
 		ufshcd_add_command_trace(hba, cmd, UFS_CMD_SEND);
-		ufshcd_clk_scaling_start_busy(hba, is_rt, blk_rq_bytes(rq));
+		ufshcd_clk_scaling_start_busy(hba, req_get_ioprio(rq),
+					      blk_rq_bytes(rq));
 		if (unlikely(ufshcd_should_inform_monitor(hba, cmd)))
 			ufshcd_start_monitor(hba, cmd);
 	}
