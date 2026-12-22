@@ -45,6 +45,7 @@
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/freezer.h>
+#include <linux/sched/vip.h>
 #include <linux/fs.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
@@ -596,13 +597,20 @@ static void binder_free_thread(struct binder_thread *thread);
 static void binder_free_proc(struct binder_proc *proc);
 static void binder_inc_node_tmpref_ilocked(struct binder_node *node);
 
+#define BINDER_MAX_FG_WORKS_PROCEEDED	4
+
+static bool binder_proc_has_work_ilocked(struct binder_proc *proc)
+{
+	return !binder_worklist_empty_ilocked(&proc->fg_todo) ||
+	       !binder_worklist_empty_ilocked(&proc->todo);
+}
+
 static bool binder_has_work_ilocked(struct binder_thread *thread,
 				    bool do_proc_work)
 {
 	return thread->process_todo ||
 		thread->looper_need_return ||
-		(do_proc_work &&
-		 !binder_worklist_empty_ilocked(&thread->proc->todo));
+		(do_proc_work && binder_proc_has_work_ilocked(thread->proc));
 }
 
 static bool binder_has_work(struct binder_thread *thread, bool do_proc_work)
@@ -3173,7 +3181,11 @@ static int binder_proc_transaction(struct binder_transaction *t,
 		binder_transaction_priority(thread, t, node);
 		binder_enqueue_thread_work_ilocked(thread, &t->work);
 	} else if (!pending_async) {
-		binder_enqueue_work_ilocked(&t->work, &proc->todo);
+		if (!oneway && (task_is_vip(current) || rt_task(current) ||
+				schedtune_compat_is_top_app(current)))
+			binder_enqueue_work_ilocked(&t->work, &proc->fg_todo);
+		else
+			binder_enqueue_work_ilocked(&t->work, &proc->todo);
 	} else {
 		if ((t->flags & TF_UPDATE_TXN) && frozen) {
 			t_outdated = binder_find_outdated_transaction_ilocked(t,
@@ -5109,12 +5121,24 @@ retry:
 		size_t trsize = sizeof(*trd);
 
 		binder_inner_proc_lock(proc);
-		if (!binder_worklist_empty_ilocked(&thread->todo))
+		if (!binder_worklist_empty_ilocked(&thread->todo)) {
 			list = &thread->todo;
-		else if (!binder_worklist_empty_ilocked(&proc->todo) &&
-			   wait_for_proc_work)
-			list = &proc->todo;
-		else {
+		} else if (wait_for_proc_work &&
+			   binder_proc_has_work_ilocked(proc)) {
+			bool has_fg = !binder_worklist_empty_ilocked(&proc->fg_todo);
+			bool has_bg = !binder_worklist_empty_ilocked(&proc->todo);
+
+			if (has_fg &&
+			    (!has_bg ||
+			     proc->fg_skip_cnt < BINDER_MAX_FG_WORKS_PROCEEDED)) {
+				list = &proc->fg_todo;
+				proc->fg_skip_cnt = has_bg ?
+					proc->fg_skip_cnt + 1 : 0;
+			} else {
+				list = &proc->todo;
+				proc->fg_skip_cnt = 0;
+			}
+		} else {
 			binder_inner_proc_unlock(proc);
 
 			/* no data added */
@@ -5635,6 +5659,7 @@ static void binder_free_proc(struct binder_proc *proc)
 	struct binder_device *device;
 
 	BUG_ON(!list_empty(&proc->todo));
+	WARN_ON_ONCE(!list_empty(&proc->fg_todo));
 	BUG_ON(!list_empty(&proc->delivered_death));
 	if (proc->outstanding_txns)
 		pr_warn("%s: Unexpected outstanding_txns %d\n",
@@ -5823,7 +5848,7 @@ static int binder_ioctl_write_read(struct file *filp, unsigned long arg,
 					 filp->f_flags & O_NONBLOCK);
 		trace_binder_read_done(ret);
 		binder_inner_proc_lock(proc);
-		if (!binder_worklist_empty_ilocked(&proc->todo))
+		if (binder_proc_has_work_ilocked(proc))
 			binder_wakeup_proc_ilocked(proc);
 		binder_inner_proc_unlock(proc);
 		if (ret < 0)
@@ -6424,6 +6449,7 @@ static int binder_open(struct inode *nodp, struct file *filp)
 	proc->pid = current->tgid;
 	proc->cred = get_cred(filp->f_cred);
 	INIT_LIST_HEAD(&proc->todo);
+	INIT_LIST_HEAD(&proc->fg_todo);
 	init_waitqueue_head(&proc->freeze_wait);
 	if (binder_supported_policy(current->policy)) {
 		proc->default_priority.sched_policy = current->policy;
@@ -6694,6 +6720,7 @@ static void binder_deferred_release(struct binder_proc *proc)
 	}
 	binder_proc_unlock(proc);
 
+	binder_release_work(proc, &proc->fg_todo);
 	binder_release_work(proc, &proc->todo);
 	binder_release_work(proc, &proc->delivered_death);
 	binder_release_work(proc, &proc->delivered_freeze);
@@ -7022,6 +7049,10 @@ static void print_binder_proc(struct seq_file *m, struct binder_proc *proc,
 	}
 	binder_alloc_print_allocated(m, &proc->alloc);
 	binder_inner_proc_lock(proc);
+	list_for_each_entry(w, &proc->fg_todo, entry)
+		print_binder_work_ilocked(m, proc, "  ",
+					  "  pending fg transaction", w,
+					  hash_ptrs);
 	list_for_each_entry(w, &proc->todo, entry)
 		print_binder_work_ilocked(m, proc, "  ",
 					  "  pending transaction", w,
@@ -7197,6 +7228,10 @@ static void print_binder_proc_stats(struct seq_file *m,
 
 	count = 0;
 	binder_inner_proc_lock(proc);
+	list_for_each_entry(w, &proc->fg_todo, entry) {
+		if (w->type == BINDER_WORK_TRANSACTION)
+			count++;
+	}
 	list_for_each_entry(w, &proc->todo, entry) {
 		if (w->type == BINDER_WORK_TRANSACTION)
 			count++;
