@@ -127,7 +127,7 @@ module_param_named(debug_mask, binder_debug_mask, uint, 0644);
 char *binder_devices_param = CONFIG_ANDROID_BINDER_DEVICES;
 module_param_named(devices, binder_devices_param, charp, 0444);
 
-static u32 binder_frozen_sync_wait_ms = 250;
+static u32 binder_frozen_sync_wait_ms = 30;
 module_param_named(frozen_sync_wait_ms, binder_frozen_sync_wait_ms,
 		   uint, 0644);
 
