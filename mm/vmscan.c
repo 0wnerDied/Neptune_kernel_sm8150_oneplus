@@ -436,6 +436,175 @@ unsigned long lruvec_lru_size(struct lruvec *lruvec, enum lru_list lru, int zone
 	return size;
 }
 
+struct kshrink_slabd_state {
+	spinlock_t lock; /* protects pending shrink request */
+	int nid;
+	int priority;
+	struct mem_cgroup *memcg;
+	bool all_memcgs;
+	bool pending;
+};
+
+static struct kshrink_slabd_state kshrink_slabd_state = {
+	.lock = __SPIN_LOCK_UNLOCKED(kshrink_slabd_state.lock),
+	.priority = DEF_PRIORITY,
+};
+
+static DECLARE_WAIT_QUEUE_HEAD(kshrink_slabd_wait);
+static struct task_struct *kshrink_slabd_tsk __read_mostly;
+
+static void kshrink_slabd_wake(int nid, struct mem_cgroup *memcg, int priority)
+{
+	struct mem_cgroup *target =
+		(memcg && !mem_cgroup_is_root(memcg)) ? memcg : NULL;
+	struct mem_cgroup *pinned = NULL;
+	struct mem_cgroup *old_memcg = NULL;
+	unsigned long flags;
+
+	if (!READ_ONCE(kshrink_slabd_tsk))
+		return;
+
+	/* Pairs with smp_store_release() when marking a request pending. */
+	if (smp_load_acquire(&kshrink_slabd_state.pending) &&
+	    READ_ONCE(kshrink_slabd_state.priority) <= priority &&
+	    (READ_ONCE(kshrink_slabd_state.all_memcgs) ||
+	     mem_cgroup_disabled() ||
+	     (READ_ONCE(kshrink_slabd_state.memcg) == target &&
+	      READ_ONCE(kshrink_slabd_state.nid) == nid)))
+		return;
+
+	if (target && mem_cgroup_tryget(target))
+		pinned = target;
+
+	spin_lock_irqsave(&kshrink_slabd_state.lock, flags);
+	if (!kshrink_slabd_state.pending) {
+		WRITE_ONCE(kshrink_slabd_state.nid, nid);
+		WRITE_ONCE(kshrink_slabd_state.priority, priority);
+		WRITE_ONCE(kshrink_slabd_state.memcg, pinned);
+		WRITE_ONCE(kshrink_slabd_state.all_memcgs, false);
+		pinned = NULL;
+		/* Pairs with smp_load_acquire() in the fast-path check. */
+		smp_store_release(&kshrink_slabd_state.pending, true);
+	} else {
+		if (priority < kshrink_slabd_state.priority)
+			WRITE_ONCE(kshrink_slabd_state.priority, priority);
+		if (!kshrink_slabd_state.all_memcgs &&
+		    (kshrink_slabd_state.memcg != pinned ||
+		     kshrink_slabd_state.nid != nid)) {
+			old_memcg = kshrink_slabd_state.memcg;
+			WRITE_ONCE(kshrink_slabd_state.all_memcgs, true);
+			WRITE_ONCE(kshrink_slabd_state.memcg, NULL);
+		}
+	}
+	spin_unlock_irqrestore(&kshrink_slabd_state.lock, flags);
+
+	if (pinned)
+		mem_cgroup_put(pinned);
+	if (old_memcg)
+		mem_cgroup_put(old_memcg);
+
+	wake_up_interruptible(&kshrink_slabd_wait);
+}
+
+static void vmscan_shrink_slab(struct scan_control *sc, int nid,
+			       struct mem_cgroup *memcg)
+{
+	struct task_struct *slabd = READ_ONCE(kshrink_slabd_tsk);
+
+	if (current_is_zswapd())
+		return;
+
+	if (!current_is_kswapd() && current != slabd &&
+	    sc->priority > 2 && slabd) {
+		kshrink_slabd_wake(nid, memcg, sc->priority);
+		return;
+	}
+
+	shrink_slab(sc->gfp_mask, nid, memcg, sc->priority);
+}
+
+static int kshrink_slabd_fn(void *unused)
+{
+	set_freezable();
+
+	while (!kthread_should_stop()) {
+		struct mem_cgroup *memcg;
+		unsigned int noreclaim_flag;
+		bool all_memcgs;
+		int nid, priority;
+
+		wait_event_freezable(kshrink_slabd_wait,
+				     kthread_should_stop() ||
+				     READ_ONCE(kshrink_slabd_state.pending));
+		if (kthread_should_stop())
+			break;
+
+		spin_lock_irq(&kshrink_slabd_state.lock);
+		if (!kshrink_slabd_state.pending) {
+			spin_unlock_irq(&kshrink_slabd_state.lock);
+			continue;
+		}
+		nid = kshrink_slabd_state.nid;
+		priority = kshrink_slabd_state.priority;
+		memcg = kshrink_slabd_state.memcg;
+		all_memcgs = kshrink_slabd_state.all_memcgs;
+		WRITE_ONCE(kshrink_slabd_state.pending, false);
+		WRITE_ONCE(kshrink_slabd_state.all_memcgs, false);
+		WRITE_ONCE(kshrink_slabd_state.priority, DEF_PRIORITY);
+		WRITE_ONCE(kshrink_slabd_state.memcg, NULL);
+		spin_unlock_irq(&kshrink_slabd_state.lock);
+
+		fs_reclaim_acquire(GFP_KERNEL);
+		noreclaim_flag = memalloc_noreclaim_save();
+		if (all_memcgs) {
+			struct mem_cgroup *iter;
+
+			iter = mem_cgroup_iter(NULL, NULL, NULL);
+			do {
+				if (kthread_should_stop() ||
+				    freezing(current)) {
+					mem_cgroup_iter_break(NULL, iter);
+					break;
+				}
+				shrink_slab(GFP_KERNEL, nid, iter, priority);
+			} while ((iter = mem_cgroup_iter(NULL, iter, NULL)) !=
+				 NULL);
+		} else {
+			shrink_slab(GFP_KERNEL, nid,
+				    memcg ? memcg : root_mem_cgroup, priority);
+		}
+		memalloc_noreclaim_restore(noreclaim_flag);
+		fs_reclaim_release(GFP_KERNEL);
+
+		if (memcg)
+			mem_cgroup_put(memcg);
+		cond_resched();
+	}
+
+	return 0;
+}
+
+static int __init kshrink_slabd_init(void)
+{
+	struct task_struct *tsk;
+
+	tsk = kthread_create(kshrink_slabd_fn, NULL, "kshrink_slabd");
+	if (IS_ERR(tsk)) {
+		pr_err("failed to create kshrink_slabd (%ld)\n", PTR_ERR(tsk));
+		return PTR_ERR(tsk);
+	}
+
+	if (cpumask_empty(cpu_lp_mask) ||
+	    kthread_affine_preferred(tsk, cpu_lp_mask))
+		set_cpus_allowed_ptr(tsk, cpu_possible_mask);
+	set_user_nice(tsk, 5);
+
+	WRITE_ONCE(kshrink_slabd_tsk, tsk);
+	wake_up_process(tsk);
+	return 0;
+}
+late_initcall(kshrink_slabd_init);
+
 static unsigned long drop_slab_node(int nid)
 {
 	unsigned long freed = 0;
@@ -5445,8 +5614,7 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 
 	need_rotate = try_to_shrink_lruvec(lruvec, sc);
 
-	if (!current_is_zswapd())
-		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg, sc->priority);
+	vmscan_shrink_slab(sc, pgdat->node_id, memcg);
 
 	if (!sc->proactive)
 		vmpressure(sc->gfp_mask, sc->order, memcg, false,
@@ -6560,9 +6728,7 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 
 		shrink_lruvec(lruvec, sc);
 
-		if (!current_is_zswapd())
-			shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
-				    sc->priority);
+		vmscan_shrink_slab(sc, pgdat->node_id, memcg);
 
 		/* Record the group's reclaim efficiency */
 		if (!sc->proactive)
