@@ -972,28 +972,31 @@ static ssize_t show_rps_map(struct netdev_rx_queue *queue, char *buf)
 	return len < PAGE_SIZE ? len : -EINVAL;
 }
 
-static int netdev_rx_queue_set_rps_mask(struct netdev_rx_queue *queue,
-					cpumask_var_t mask)
+int netdev_rx_queue_set_rps_mask(struct netdev_rx_queue *queue,
+				 const struct cpumask *mask)
 {
 	static DEFINE_MUTEX(rps_map_mutex);
-	struct rps_map *old_map, *map;
+	struct rps_map *old_map, *map = NULL;
 	int cpu, i;
 
-	map = kzalloc(max_t(unsigned int,
-			    RPS_MAP_SIZE(cpumask_weight(mask)), L1_CACHE_BYTES),
-		      GFP_KERNEL);
-	if (!map)
-		return -ENOMEM;
+	if (!cpumask_empty(mask)) {
+		map = kzalloc(max_t(unsigned int,
+				    RPS_MAP_SIZE(cpumask_weight(mask)),
+				    L1_CACHE_BYTES),
+			      GFP_KERNEL);
+		if (!map)
+			return -ENOMEM;
 
-	i = 0;
-	for_each_cpu_and(cpu, mask, cpu_online_mask)
-		map->cpus[i++] = cpu;
+		i = 0;
+		for_each_cpu_and(cpu, mask, cpu_online_mask)
+			map->cpus[i++] = cpu;
 
-	if (i) {
-		map->len = i;
-	} else {
-		kfree(map);
-		map = NULL;
+		if (i) {
+			map->len = i;
+		} else {
+			kfree(map);
+			map = NULL;
+		}
 	}
 
 	mutex_lock(&rps_map_mutex);
@@ -1044,7 +1047,7 @@ static ssize_t store_rps_map(struct netdev_rx_queue *queue,
 	if (err)
 		goto out;
 
-	err = netdev_rx_queue_set_rps_mask(queue, mask);
+	err = argos_rps_set_user_mask(queue, mask);
 
 out:
 	free_cpumask_var(mask);
