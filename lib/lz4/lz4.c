@@ -424,6 +424,8 @@ static __always_inline unsigned int lz4_count(const u8 *p_in, const u8 *p_match,
 }
 
 #ifndef LZ4_COMMONDEFS_ONLY
+#include "lz4accel.h"
+
 int LZ4_compressBound(int isize)
 {
 	return (unsigned int)isize > (unsigned int)LZ4_MAX_INPUT_SIZE ?
@@ -2505,19 +2507,66 @@ lz4_decompress_generic(const char *const src, char *const dst, int src_size, int
 
 /* Instantiate the API decoding functions. */
 
+#if !defined(PREBOOT) && IS_ENABLED(CONFIG_ARM64) && IS_ENABLED(CONFIG_KERNEL_MODE_NEON)
+static __always_inline int lz4_arm64_decompress_common(const char *src, char *dst, int src_size,
+						       int dst_capacity, bool partial, bool dip)
+{
+	const u8 *ip = (const u8 *)src;
+	u8 *op = (u8 *)dst;
+
+	if (likely(src && dst && src_size > LZ4_FAST_SRC_MARGIN &&
+		   dst_capacity > LZ4_FAST_DST_MARGIN)) {
+		int ret;
+
+		ret = lz4_decompress_asm(&op, (u8 *)dst,
+					 (u8 *)dst + dst_capacity - LZ4_FAST_DST_MARGIN, &ip,
+					 (const u8 *)src + src_size - LZ4_FAST_SRC_MARGIN, dip);
+		if (ret < 0)
+			return ret;
+	}
+
+	return __lz4_decompress_generic(src, dst, ip, op, src_size, dst_capacity,
+					partial ? PARTIAL_DECODE : DECODE_FULL_BLOCK,
+					(enum lz4_dict_directive)0, (u8 *)dst, NULL, 0);
+}
+
+int LZ4_arm64_decompress_safe(const char *src, char *dst, int src_size, int dst_capacity,
+			      bool dip)
+{
+	return lz4_arm64_decompress_common(src, dst, src_size, dst_capacity, false, dip);
+}
+EXPORT_SYMBOL(LZ4_arm64_decompress_safe);
+
+int LZ4_arm64_decompress_safe_partial(const char *src, char *dst, int src_size, int target_size,
+				      int dst_capacity)
+{
+	dst_capacity = lz4_min_int(target_size, dst_capacity);
+	return lz4_arm64_decompress_common(src, dst, src_size, dst_capacity, true, false);
+}
+EXPORT_SYMBOL(LZ4_arm64_decompress_safe_partial);
+#endif
+
 int LZ4_decompress_safe(const char *src, char *dst, int src_size, int dst_capacity)
 {
+#if !defined(PREBOOT) && IS_ENABLED(CONFIG_ARM64) && IS_ENABLED(CONFIG_KERNEL_MODE_NEON)
+	return LZ4_arm64_decompress_safe(src, dst, src_size, dst_capacity, false);
+#else
 	return lz4_decompress_generic(src, dst, src_size, dst_capacity, DECODE_FULL_BLOCK,
 				      (enum lz4_dict_directive)0, (u8 *)dst, NULL, 0);
+#endif
 }
 EXPORT_SYMBOL(LZ4_decompress_safe);
 
 int LZ4_decompress_safe_partial(const char *src, char *dst, int src_size, int target_size,
 				int dst_capacity)
 {
+#if !defined(PREBOOT) && IS_ENABLED(CONFIG_ARM64) && IS_ENABLED(CONFIG_KERNEL_MODE_NEON)
+	return LZ4_arm64_decompress_safe_partial(src, dst, src_size, target_size, dst_capacity);
+#else
 	dst_capacity = lz4_min_int(target_size, dst_capacity);
 	return lz4_decompress_generic(src, dst, src_size, dst_capacity, PARTIAL_DECODE,
 				      (enum lz4_dict_directive)0, (u8 *)dst, NULL, 0);
+#endif
 }
 EXPORT_SYMBOL(LZ4_decompress_safe_partial);
 
