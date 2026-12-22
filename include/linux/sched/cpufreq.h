@@ -2,6 +2,7 @@
 #ifndef _LINUX_SCHED_CPUFREQ_H
 #define _LINUX_SCHED_CPUFREQ_H
 
+#include <linux/bits.h>
 #include <linux/types.h>
 
 /*
@@ -9,6 +10,7 @@
  */
 
 #define SCHED_CPUFREQ_IOWAIT	(1U << 0)
+#define SCHED_CPUFREQ_RTG_FORCE	BIT(1)
 
 #ifdef CONFIG_CPU_FREQ
 struct cpufreq_policy;

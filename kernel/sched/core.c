@@ -1810,7 +1810,8 @@ uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
 		return uc_req;
 #ifdef CONFIG_SCHEDTUNE_COMPAT
 	if (clamp_id == UCLAMP_MAX &&
-	    (READ_ONCE(p->binder_uc_min) || READ_ONCE(p->binder_prefer_idle)))
+	    (READ_ONCE(p->binder_uc_min) || READ_ONCE(p->binder_prefer_idle) ||
+	     frame_rtg_task_active(p)))
 		return uc_req;
 #endif
 
@@ -2356,6 +2357,10 @@ void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 	 * in ->enqueue_task().
 	 */
 	uclamp_rq_inc(rq, p, flags);
+	if (!(p->se.sched_delayed && !(flags & ENQUEUE_DELAYED)))
+		frame_rtg_enqueue_task(cpu_of(rq), p,
+				       !!(flags & (ENQUEUE_WAKEUP |
+						   ENQUEUE_DELAYED)));
 
 	trace_android_rvh_enqueue_task(rq, p, flags);
 	p->sched_class->enqueue_task(rq, p, flags);
@@ -2392,9 +2397,13 @@ inline bool dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 	 * and mark the task ->sched_delayed.
 	 */
 	uclamp_rq_dec(rq, p);
+	if (flags & DEQUEUE_DELAYED)
+		frame_rtg_dequeue_task(p);
 	vip_check_expire(p);
 	trace_android_rvh_dequeue_task(rq, p, flags);
 	dequeue_task_result = p->sched_class->dequeue_task(rq, p, flags);
+	if (!(flags & DEQUEUE_DELAYED))
+		frame_rtg_dequeue_task(p);
 	trace_android_rvh_after_dequeue_task(rq, p, flags, &dequeue_task_result);
 	return dequeue_task_result;
 }
@@ -10638,8 +10647,12 @@ static void cpu_cgroup_attach(struct cgroup_taskset *tset)
 	struct task_struct *task;
 	struct cgroup_subsys_state *css;
 
-	cgroup_taskset_for_each(task, css, tset)
+	cgroup_taskset_for_each(task, css, tset) {
 		sched_move_task(task, false);
+		frame_rtg_on_cgroup_attach(task,
+					   READ_ONCE(css_tg(css)->cgrp_role) ==
+					   SCHED_CGRP_TOP_APP);
+	}
 
 	trace_android_rvh_cpu_cgroup_attach(tset);
 }

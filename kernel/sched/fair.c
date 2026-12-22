@@ -21,6 +21,7 @@
  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
  */
 #include <linux/energy_model.h>
+#include <linux/frame_rtg.h>
 #include <linux/sched/vip.h>
 #include <linux/mmap_lock.h>
 #include <linux/hugetlb_inline.h>
@@ -2293,6 +2294,15 @@ static void update_curr(struct cfs_rq *cfs_rq)
 		return;
 
 	cfs_rq = &rq->cfs;
+
+	if (unlikely(frame_rtg_task_active(task_of(curr)))) {
+		int cpu = cpu_of(rq);
+		unsigned long cap_curr =
+			(arch_scale_cpu_capacity(cpu) *
+			 arch_scale_freq_capacity(cpu)) >> SCHED_CAPACITY_SHIFT;
+
+		frame_rtg_account_exec(task_of(curr), cpu, delta_exec, cap_curr);
+	}
 
 	curr->vruntime += calc_delta_fair(delta_exec, curr);
 	resched = update_deadline(cfs_rq, curr);
@@ -10011,6 +10021,48 @@ static int find_little_cluster_cpu(struct task_struct *p,
 	return best_cpu;
 }
 
+static int find_frame_rtg_cpu(struct task_struct *p, struct sched_domain *sd,
+			      int prev_cpu)
+{
+	const struct cpumask *pref_mask;
+	enum frame_rtg_cluster pref_cl;
+	int cpu, best_cpu = -1;
+	bool best_idle = false;
+	long best_spare = -1;
+
+	frame_rtg_update_demand();
+	pref_cl = frame_rtg_preferred_cluster();
+	pref_mask = frame_rtg_cluster_mask(pref_cl);
+
+	for_each_cpu_and(cpu, pref_mask, cpu_online_mask) {
+		unsigned long util, cap;
+		bool cpu_idle;
+		long spare;
+
+		if (!cpumask_test_cpu(cpu, sched_domain_span(sd)))
+			continue;
+		if (!cpumask_test_cpu(cpu, p->cpus_ptr))
+			continue;
+
+		cpu_idle = available_idle_cpu(cpu);
+		util = cpu_util(cpu, p, cpu, 0);
+		cap = capacity_of(cpu);
+		spare = cap > util ? (long)(cap - util) : 0;
+
+		if (best_cpu < 0 ||
+		    (cpu_idle && !best_idle) ||
+		    (cpu_idle == best_idle &&
+		     (spare > best_spare ||
+		      (spare == best_spare && cpu == prev_cpu)))) {
+			best_cpu = cpu;
+			best_idle = cpu_idle;
+			best_spare = spare;
+		}
+	}
+
+	return best_cpu;
+}
+
 static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sync)
 {
 	struct cpumask *cpus = this_cpu_cpumask_var_ptr(select_rq_mask);
@@ -10043,6 +10095,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	if (sync && cpu_rq(cpu)->nr_running == 1 &&
 	    cpumask_test_cpu(cpu, p->cpus_ptr) &&
 	    (!pack_silver || arch_scale_cpu_capacity(cpu) <= min_cap) &&
+	    (!frame_rtg_task_active(p) ||
+	     frame_rtg_cpu_cluster(cpu) == frame_rtg_preferred_cluster()) &&
 	    task_fits_cpu(p, cpu)) {
 		return cpu;
 	}
@@ -10058,6 +10112,12 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		return target;
 
 	target = prev_cpu;
+
+	if (frame_rtg_task_active(p)) {
+		cpu = find_frame_rtg_cpu(p, sd, prev_cpu);
+		if (cpu >= 0)
+			return cpu;
+	}
 
 	if (!task_util_est(p) && p_util_min == 0 && !prefer_idle) {
 		/* Keep the previous CPU until a boosted task has a load estimate. */
@@ -11541,6 +11601,14 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 
 	if (lb_throttled_hierarchy(p, env->dst_cpu))
 		return 0;
+
+	if (frame_rtg_task_active(p)) {
+		enum frame_rtg_cluster pref = frame_rtg_preferred_cluster();
+
+		if (frame_rtg_cpu_cluster(env->src_cpu) == pref &&
+		    frame_rtg_cpu_cluster(env->dst_cpu) != pref)
+			return 0;
+	}
 
 	/*
 	 * We want to prioritize the migration of eligible tasks.
@@ -15796,6 +15864,9 @@ static void task_tick_fair(struct rq *rq, struct task_struct *curr, int queued)
 		task_tick_numa(rq, curr);
 
 	task_tick_cache(rq, curr);
+
+	if (unlikely(frame_rtg_task_active(curr)) && frame_rtg_tick(curr))
+		cpufreq_update_util(rq, SCHED_CPUFREQ_RTG_FORCE);
 
 	update_misfit_status(curr, rq);
 	check_update_overutilized_status(task_rq(curr));
