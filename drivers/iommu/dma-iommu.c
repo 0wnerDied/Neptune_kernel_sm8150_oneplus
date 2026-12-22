@@ -915,8 +915,9 @@ static struct page **__iommu_dma_alloc_pages(struct device *dev,
 
 		/*
 		 * Higher-order allocations are a convenience rather
-		 * than a necessity, hence using __GFP_NORETRY until
-		 * falling back to minimum-order allocations.
+		 * than a necessity, hence using __GFP_NORETRY and
+		 * clearing __GFP_RECLAIM until falling back to
+		 * minimum-order allocations.
 		 */
 		for (order_mask &= GENMASK(__fls(count), 0);
 		     order_mask; order_mask &= ~order_size) {
@@ -925,7 +926,8 @@ static struct page **__iommu_dma_alloc_pages(struct device *dev,
 
 			order_size = 1U << order;
 			if (order_mask > order_size)
-				alloc_flags |= __GFP_NORETRY;
+				alloc_flags = (alloc_flags | __GFP_NORETRY) &
+					      ~__GFP_RECLAIM;
 			page = alloc_pages_node(nid, alloc_flags, order);
 			if (!page)
 				continue;
