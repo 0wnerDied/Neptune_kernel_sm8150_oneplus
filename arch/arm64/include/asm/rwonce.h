@@ -12,12 +12,18 @@
 
 #ifndef BUILD_VDSO
 
+#ifdef CONFIG_ONEPLUS_BOOT_MODE
+#define __LOAD_RCPC(sfx, regs...)					\
+	".arch_extension rcpc\n"					\
+	"ldapr"	#sfx "\t" #regs
+#else
 #define __LOAD_RCPC(sfx, regs...)					\
 	ALTERNATIVE(							\
 		"ldar"	#sfx "\t" #regs,				\
 		".arch_extension rcpc\n"				\
 		"ldapr"	#sfx "\t" #regs,				\
 	ARM64_HAS_LDAPR)
+#endif
 
 /*
  * Replace this with typeof_unqual() when minimum compiler versions are
