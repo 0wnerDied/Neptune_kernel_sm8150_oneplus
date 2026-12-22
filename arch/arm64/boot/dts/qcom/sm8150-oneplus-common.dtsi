@@ -530,6 +530,7 @@
 };
 
 &refgen {
+	regulator-always-on;
 	regulator-boot-on;
 };
 
