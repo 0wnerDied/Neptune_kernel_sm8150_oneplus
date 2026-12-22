@@ -264,12 +264,12 @@ void frame_rtg_set_display_active(bool active)
 EXPORT_SYMBOL_GPL(frame_rtg_set_display_active);
 
 static unsigned long frame_rtg_calc_vload(u64 timeline, u64 frame_time_ns,
-					  u64 curr_load)
+					  u64 curr_exec)
 {
 	u64 max_vload_ns, vtime_us, max_us;
 	s64 linear, quad, vload;
 
-	if (!timeline || curr_load * 4 <= timeline)
+	if (!timeline || curr_exec * 4 <= timeline)
 		return 0;
 
 	max_vload_ns = div64_u64(frame_time_ns * FRAME_RTG_VLOAD_NUM,
@@ -313,6 +313,7 @@ static bool frame_rtg_refresh_state(u64 now)
 	u64 win_start = READ_ONCE(rtg_window_start_ns);
 	enum frame_rtg_state state = READ_ONCE(rtg_frame_state);
 	u64 curr_load = (u64)atomic64_read(&rtg_curr_window_load);
+	u64 curr_exec = (u64)atomic64_read(&rtg_curr_window_exec);
 	unsigned long prev_util = READ_ONCE(rtg_prev_window_util);
 	unsigned long curr_util, vload = 0, util;
 	unsigned long old_util = READ_ONCE(rtg_frame_util);
@@ -352,16 +353,16 @@ static bool frame_rtg_refresh_state(u64 now)
 			u64 active_ns = now - active_start;
 			u64 prime_thresh;
 
-			if (curr_load >= (frame_time >> 2))
+			if (curr_exec >= (frame_time >> 2))
 				vload = frame_rtg_calc_vload(active_ns,
 							     frame_time,
-							     curr_load);
+							     curr_exec);
 
 			prime_thresh = div64_u64(frame_time *
 						 FRAME_RTG_PRIME_VTIME_NUM,
 						 FRAME_RTG_PRIME_VTIME_DEN);
 			if (active_ns >= prime_thresh &&
-			    curr_load >= (frame_time >> 1))
+			    curr_exec >= (frame_time >> 1))
 				prime_emergency = true;
 		}
 	}
