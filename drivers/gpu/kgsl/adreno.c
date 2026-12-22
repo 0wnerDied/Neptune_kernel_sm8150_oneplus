@@ -113,7 +113,7 @@ u32 adreno_slice_mask_override = U32_MAX;
 int adreno_wake_nice = -7;
 
 /* Number of milliseconds to stay active after a wake on touch */
-unsigned int adreno_wake_timeout = 100;
+unsigned int adreno_wake_timeout = 24;
 
 static u32 get_ucode_version(const u32 *data)
 {
