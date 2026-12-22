@@ -3793,6 +3793,13 @@ static void binder_transaction(struct binder_proc *proc,
 		char *s;
 
 		ret = PTR_ERR(t->buffer);
+		if (ret == -ENOSPC && !reply && (t->flags & TF_ONE_WAY) &&
+		    READ_ONCE(target_proc->is_frozen)) {
+			binder_inner_proc_lock(target_proc);
+			if (target_proc->is_frozen)
+				target_proc->async_recv = true;
+			binder_inner_proc_unlock(target_proc);
+		}
 		s = (ret == -ESRCH) ? ": vma cleared, target dead or dying"
 			: (ret == -ENOSPC) ? ": no space left"
 			: (ret == -ENOMEM) ? ": memory allocation failed"
