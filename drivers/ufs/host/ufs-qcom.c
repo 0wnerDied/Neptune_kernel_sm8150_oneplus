@@ -2356,10 +2356,10 @@ static void ufs_qcom_config_scaling_param(struct ufs_hba *hba,
 					struct devfreq_dev_profile *p,
 					struct devfreq_simple_ondemand_data *d)
 {
-	p->polling_ms = 60;
-	p->timer = DEVFREQ_TIMER_DEFERRABLE;
-	d->upthreshold = 70;
-	d->downdifferential = 65;
+	p->polling_ms = 20;
+	p->timer = DEVFREQ_TIMER_DELAYED;
+	d->upthreshold = 25;
+	d->downdifferential = 15;
 
 	hba->clk_scaling.suspend_on_no_request = true;
 }
