@@ -1274,9 +1274,6 @@ static irqreturn_t qcom_geni_serial_isr(int isr, void *dev)
 	struct tty_port *tport = &uport->state->port;
 	struct qcom_geni_serial_port *port = to_dev_port(uport);
 
-	if (uport->suspended)
-		return IRQ_NONE;
-
 	uart_port_lock(uport);
 	if (port->rpm_suspended) {
 		uart_port_unlock(uport);
@@ -1287,6 +1284,14 @@ static irqreturn_t qcom_geni_serial_isr(int isr, void *dev)
 	dma_rx_status = readl(uport->membase + SE_DMA_RX_IRQ_STAT);
 	writel(s_irq_status, uport->membase + SE_GENI_S_IRQ_CLEAR);
 	writel(dma_rx_status, uport->membase + SE_DMA_RX_IRQ_CLR);
+
+	if (uport->suspended) {
+		m_irq_status = readl(uport->membase + SE_GENI_M_IRQ_STATUS);
+		dma_tx_status = readl(uport->membase + SE_DMA_TX_IRQ_STAT);
+		writel(m_irq_status, uport->membase + SE_GENI_M_IRQ_CLEAR);
+		writel(dma_tx_status, uport->membase + SE_DMA_TX_IRQ_CLR);
+		goto out_unlock;
+	}
 
 	if (s_irq_status & S_RX_FIFO_WR_ERR_EN) {
 		uport->icount.overrun++;
