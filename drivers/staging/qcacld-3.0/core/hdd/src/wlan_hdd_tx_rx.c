@@ -29,8 +29,13 @@
 #include <wlan_hdd_tx_rx.h>
 #include <wlan_hdd_softap_tx_rx.h>
 #include <wlan_hdd_napi.h>
+#include <linux/jiffies.h>
 #include <linux/netdevice.h>
+#include <linux/pm_wakeup.h>
 #include <linux/skbuff.h>
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+#include <drm/panel-samsung-oneplus.h>
+#endif
 #include <linux/etherdevice.h>
 #include <linux/if_ether.h>
 #include <linux/inetdevice.h>
@@ -989,6 +994,23 @@ static void __hdd_hard_start_xmit(struct sk_buff *skb,
 		hdd_err_rl("Device is system suspended, drop pkt");
 		goto drop_pkt;
 	}
+
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+	if (unlikely(atomic_read(&hdd_ctx->wow_tx_grace_armed) &&
+		     atomic_read(&hdd_ctx->panel_state) != MSM_DPU_PANEL_ON)) {
+		unsigned long resume_ts =
+			READ_ONCE(hdd_ctx->last_wow_resume_jiffies);
+
+		if (time_before(jiffies, resume_ts + HZ)) {
+			if (atomic_xchg(&hdd_ctx->wow_tx_grace_armed, 0) &&
+			    hdd_ctx->parent_dev)
+				pm_wakeup_dev_event(hdd_ctx->parent_dev,
+						    400, false);
+		} else {
+			atomic_set(&hdd_ctx->wow_tx_grace_armed, 0);
+		}
+	}
+#endif
 
 	wlan_hdd_classify_pkt(skb);
 	if (QDF_NBUF_CB_GET_PACKET_TYPE(skb) == QDF_NBUF_CB_PACKET_TYPE_ARP) {
