@@ -2590,6 +2590,7 @@ DEFINE_LOCK_GUARD_0(migrate, migrate_disable(), migrate_enable())
 struct bio;
 
 #ifdef CONFIG_SCHEDTUNE_COMPAT
+bool schedtune_compat_is_top_app(struct task_struct *p);
 u16 schedtune_compat_binder_uc_min(struct task_struct *p);
 bool schedtune_compat_prefer_idle(struct task_struct *p);
 bool schedtune_compat_binder_prefer_idle(struct task_struct *p);
@@ -2604,6 +2605,11 @@ static inline u16 schedtune_compat_bio_ioprio(struct bio *bio)
 }
 #endif
 #else
+static inline bool schedtune_compat_is_top_app(struct task_struct *p)
+{
+	return false;
+}
+
 static inline u16 schedtune_compat_binder_uc_min(struct task_struct *p)
 {
 	return 0;

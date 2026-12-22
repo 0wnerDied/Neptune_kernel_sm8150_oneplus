@@ -22,6 +22,7 @@ struct schedtune_compat {
 	struct cgroup_subsys_state css;
 	struct mutex boost_lock;
 	struct uclamp_se uc_min;
+	struct uclamp_se uc_max;
 	unsigned int boost;
 	bool is_top_app;
 	bool is_foreground;
@@ -36,6 +37,17 @@ static struct uclamp_se touch_rt_uc_min __read_mostly;
 static struct schedtune_compat *css_schedtune(struct cgroup_subsys_state *css)
 {
 	return container_of(css, struct schedtune_compat, css);
+}
+
+static enum sched_cgrp_role task_cpu_cgrp_role(struct task_struct *p)
+{
+#ifdef CONFIG_CGROUP_SCHED
+	struct task_group *tg = css_tg(task_css(p, cpu_cgrp_id));
+
+	return tg ? READ_ONCE(tg->cgrp_role) : SCHED_CGRP_NONE;
+#else
+	return SCHED_CGRP_NONE;
+#endif
 }
 
 static struct uclamp_se schedtune_boost_to_uclamp(unsigned int boost)
@@ -63,11 +75,17 @@ struct uclamp_se schedtune_compat_min(struct task_struct *p)
 	uc_min = READ_ONCE(st->uc_min);
 	if (guacamole_interaction_active()) {
 		if (rt_task(p) && !(p->flags & PF_KTHREAD)) {
-			if (touch_rt_uc_min.value > uc_min.value)
-				uc_min = touch_rt_uc_min;
-		} else if (st->is_top_app) {
-			if (touch_top_app_uc_min.value > uc_min.value)
-				uc_min = touch_top_app_uc_min;
+			struct uclamp_se rt_min = READ_ONCE(touch_rt_uc_min);
+
+			if (rt_min.value > uc_min.value)
+				uc_min = rt_min;
+		} else if (st->is_top_app ||
+			   task_cpu_cgrp_role(p) == SCHED_CGRP_TOP_APP) {
+			struct uclamp_se top_min =
+				READ_ONCE(touch_top_app_uc_min);
+
+			if (top_min.value > uc_min.value)
+				uc_min = top_min;
 		}
 	}
 
@@ -76,6 +94,52 @@ struct uclamp_se schedtune_compat_min(struct task_struct *p)
 		uclamp_se_set(&uc_min, binder_uc_min, false);
 
 	return uc_min;
+}
+
+struct uclamp_se schedtune_compat_max(struct task_struct *p)
+{
+	struct cgroup_subsys_state *css;
+	struct schedtune_compat *st;
+	struct uclamp_se uc_max = {};
+	unsigned int cap = SCHED_CAPACITY_SCALE;
+
+	uclamp_se_set(&uc_max, SCHED_CAPACITY_SCALE, false);
+
+	if (!static_branch_unlikely(&schedtune_compat_used))
+		return uc_max;
+
+	if ((p->flags & PF_KTHREAD) || READ_ONCE(p->binder_uc_min) ||
+	    READ_ONCE(p->binder_prefer_idle))
+		return uc_max;
+
+	guard(rcu)();
+	css = task_css(p, schedtune_cgrp_id);
+	st = css_schedtune(css);
+	if (st->is_top_app)
+		return uc_max;
+
+	cap = READ_ONCE(st->uc_max).value;
+
+#ifdef CONFIG_CPUSETS
+	css = task_css(p, cpuset_cgrp_id);
+	if (css && css->parent && css->cgroup && css->cgroup->kn) {
+		const char *name = rcu_dereference(css->cgroup->kn->name);
+
+		if (name) {
+			if (!strcmp(name, "background") ||
+			    !strcmp(name, "restricted"))
+				cap = min(cap, 250U);
+			else if (!strcmp(name, "system-background") ||
+				 !strcmp(name, "dex2oat"))
+				cap = min(cap, 320U);
+		}
+	}
+#endif
+
+	if (cap < SCHED_CAPACITY_SCALE)
+		uclamp_se_set(&uc_max, cap, false);
+
+	return uc_max;
 }
 
 bool schedtune_compat_prefer_idle(struct task_struct *p)
@@ -175,7 +239,7 @@ bool schedtune_compat_should_pack_silver(struct task_struct *p)
 	       !READ_ONCE(st->flags[SCHEDTUNE_PREFER_IDLE]);
 }
 
-static bool schedtune_compat_is_top_app(struct task_struct *p)
+bool schedtune_compat_is_top_app(struct task_struct *p)
 {
 	struct cgroup_subsys_state *css;
 
@@ -184,7 +248,22 @@ static bool schedtune_compat_is_top_app(struct task_struct *p)
 
 	guard(rcu)();
 	css = task_css(p, schedtune_cgrp_id);
-	return css_schedtune(css)->is_top_app;
+	return css_schedtune(css)->is_top_app ||
+	       task_cpu_cgrp_role(p) == SCHED_CGRP_TOP_APP;
+}
+EXPORT_SYMBOL_GPL(schedtune_compat_is_top_app);
+
+bool schedtune_compat_is_foreground(struct task_struct *p)
+{
+	struct cgroup_subsys_state *css;
+
+	if (!static_branch_unlikely(&schedtune_compat_used))
+		return false;
+
+	guard(rcu)();
+	css = task_css(p, schedtune_cgrp_id);
+	return css_schedtune(css)->is_foreground ||
+	       task_cpu_cgrp_role(p) == SCHED_CGRP_FOREGROUND;
 }
 
 #ifdef CONFIG_BLOCK
@@ -209,13 +288,18 @@ u16 schedtune_compat_bio_ioprio(struct bio *bio)
 	if (static_branch_unlikely(&schedtune_compat_used)) {
 		struct cgroup_subsys_state *css;
 		struct schedtune_compat *st;
+		enum sched_cgrp_role role;
 
 		guard(rcu)();
 		css = task_css(p, schedtune_cgrp_id);
 		st = css_schedtune(css);
-		is_top_app = st->is_top_app;
-		is_fg = st->is_foreground;
-		is_bg = st->is_background;
+		role = task_cpu_cgrp_role(p);
+		is_top_app = st->is_top_app || role == SCHED_CGRP_TOP_APP;
+		is_fg = st->is_foreground || role == SCHED_CGRP_FOREGROUND;
+		is_bg = st->is_background ||
+			role == SCHED_CGRP_BACKGROUND ||
+			role == SCHED_CGRP_SYS_BACKGROUND ||
+			role == SCHED_CGRP_DEX2OAT;
 	}
 
 	if (is_top_app || (rt_task(p) && !(p->flags & PF_KTHREAD)) ||
@@ -249,16 +333,28 @@ void schedtune_compat_on_exec(struct task_struct *p)
 	guacamole_wake_transition_boost(80);
 }
 
-static void schedtune_enable_used(void)
+void schedtune_compat_enable_used(void)
 {
 	if (!static_branch_unlikely(&schedtune_compat_used))
 		static_branch_enable(&schedtune_compat_used);
+}
+
+static void schedtune_enable_used(void)
+{
+	schedtune_compat_enable_used();
 }
 
 static void schedtune_enable_boost(void)
 {
 	schedtune_enable_used();
 	sched_uclamp_enable();
+}
+
+void schedtune_compat_init_top_app(void)
+{
+	WRITE_ONCE(touch_top_app_uc_min, schedtune_boost_to_uclamp(35));
+	WRITE_ONCE(touch_rt_uc_min, schedtune_boost_to_uclamp(38));
+	schedtune_enable_boost();
 }
 
 static struct cgroup_subsys_state *schedtune_css_alloc(struct cgroup_subsys_state *parent)
@@ -273,6 +369,7 @@ static struct cgroup_subsys_state *schedtune_css_alloc(struct cgroup_subsys_stat
 		return ERR_PTR(-ENOMEM);
 
 	mutex_init(&st->boost_lock);
+	uclamp_se_set(&st->uc_max, SCHED_CAPACITY_SCALE, false);
 
 	return &st->css;
 }
@@ -280,7 +377,7 @@ static struct cgroup_subsys_state *schedtune_css_alloc(struct cgroup_subsys_stat
 static int schedtune_css_online(struct cgroup_subsys_state *css)
 {
 	struct schedtune_compat *st = css_schedtune(css);
-	char name[sizeof("foreground")];
+	char name[32];
 
 	if (!css->parent || cgroup_name(css->cgroup, name, sizeof(name)) >= sizeof(name))
 		return 0;
@@ -288,9 +385,7 @@ static int schedtune_css_online(struct cgroup_subsys_state *css)
 	if (!strcmp(name, "top-app")) {
 		st->is_top_app = true;
 		st->flags[SCHEDTUNE_PREFER_IDLE] = true;
-		touch_top_app_uc_min = schedtune_boost_to_uclamp(35);
-		touch_rt_uc_min = schedtune_boost_to_uclamp(38);
-		schedtune_enable_boost();
+		schedtune_compat_init_top_app();
 		if (CONFIG_SCHEDTUNE_COMPAT_TOP_APP_BOOST) {
 			st->boost = CONFIG_SCHEDTUNE_COMPAT_TOP_APP_BOOST;
 			st->uc_min = schedtune_boost_to_uclamp(st->boost);
@@ -298,10 +393,17 @@ static int schedtune_css_online(struct cgroup_subsys_state *css)
 		}
 	} else if (!strcmp(name, "foreground")) {
 		st->is_foreground = true;
-		schedtune_enable_used();
+		uclamp_se_set(&st->uc_max, 680, false);
+		schedtune_enable_boost();
 	} else if (!strcmp(name, "background")) {
 		st->is_background = true;
-		schedtune_enable_used();
+		uclamp_se_set(&st->uc_max, 250, false);
+		schedtune_enable_boost();
+	} else if (!strcmp(name, "system-background") ||
+		   !strcmp(name, "dex2oat")) {
+		st->is_background = true;
+		uclamp_se_set(&st->uc_max, 320, false);
+		schedtune_enable_boost();
 	}
 
 	return 0;

@@ -480,8 +480,18 @@ struct cfs_bandwidth {
 };
 
 /* Task group related information */
+enum sched_cgrp_role {
+	SCHED_CGRP_NONE = 0,
+	SCHED_CGRP_TOP_APP,
+	SCHED_CGRP_FOREGROUND,
+	SCHED_CGRP_BACKGROUND,
+	SCHED_CGRP_SYS_BACKGROUND,
+	SCHED_CGRP_DEX2OAT,
+};
+
 struct task_group {
 	struct cgroup_subsys_state css;
+	enum sched_cgrp_role	cgrp_role;
 
 #ifdef CONFIG_GROUP_SCHED_WEIGHT
 	/* A positive value indicates that this is a SCHED_IDLE group. */
@@ -3726,10 +3736,21 @@ void uclamp_update_active(struct task_struct *p);
 
 #ifdef CONFIG_SCHEDTUNE_COMPAT
 struct uclamp_se schedtune_compat_min(struct task_struct *p);
+struct uclamp_se schedtune_compat_max(struct task_struct *p);
 #else
 static inline struct uclamp_se schedtune_compat_min(struct task_struct *p)
 {
 	return (struct uclamp_se){};
+}
+
+static inline struct uclamp_se schedtune_compat_max(struct task_struct *p)
+{
+	struct uclamp_se uc_max = {
+		.value = SCHED_CAPACITY_SCALE,
+		.bucket_id = UCLAMP_BUCKETS - 1,
+	};
+
+	return uc_max;
 }
 #endif
 
@@ -3862,14 +3883,24 @@ static inline bool uclamp_rq_is_idle(struct rq *rq)
 
 #ifdef CONFIG_SCHEDTUNE_COMPAT
 bool schedtune_compat_should_pack_silver(struct task_struct *p);
+bool schedtune_compat_is_foreground(struct task_struct *p);
 void schedtune_compat_on_exec(struct task_struct *p);
+void schedtune_compat_enable_used(void);
+void schedtune_compat_init_top_app(void);
 #else
 static inline bool schedtune_compat_should_pack_silver(struct task_struct *p)
 {
 	return false;
 }
 
+static inline bool schedtune_compat_is_foreground(struct task_struct *p)
+{
+	return false;
+}
+
 static inline void schedtune_compat_on_exec(struct task_struct *p) {}
+static inline void schedtune_compat_enable_used(void) {}
+static inline void schedtune_compat_init_top_app(void) {}
 #endif
 
 #ifdef CONFIG_HAVE_SCHED_AVG_IRQ

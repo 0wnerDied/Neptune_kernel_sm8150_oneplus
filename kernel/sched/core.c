@@ -1804,6 +1804,12 @@ uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
 	if (task_group(p) == &root_task_group)
 		return uc_req;
 
+#ifdef CONFIG_SCHEDTUNE_COMPAT
+	if (clamp_id == UCLAMP_MAX &&
+	    (READ_ONCE(p->binder_uc_min) || READ_ONCE(p->binder_prefer_idle)))
+		return uc_req;
+#endif
+
 	tg_min = task_group(p)->uclamp[UCLAMP_MIN].value;
 	tg_max = task_group(p)->uclamp[UCLAMP_MAX].value;
 	value = uc_req.value;
@@ -1830,7 +1836,21 @@ uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
 	struct uclamp_se uc_eff;
 	int ret = 0;
 
-	if (clamp_id == UCLAMP_MIN) {
+	if (clamp_id == UCLAMP_MAX) {
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+		if (task_group(p) == &root_task_group) {
+			struct uclamp_se compat_max = schedtune_compat_max(p);
+
+			if (compat_max.value < uc_req.value)
+				uc_req = compat_max;
+		}
+#else
+		struct uclamp_se compat_max = schedtune_compat_max(p);
+
+		if (compat_max.value < uc_req.value)
+			uc_req = compat_max;
+#endif
+	} else if (clamp_id == UCLAMP_MIN) {
 		struct uclamp_se compat_min = schedtune_compat_min(p);
 
 		if (compat_min.value > uc_req.value) {
@@ -1839,6 +1859,23 @@ uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
 
 			if (max_limit.value < limit.value)
 				limit = max_limit;
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+			if (task_group(p) == &root_task_group) {
+				struct uclamp_se compat_max =
+					schedtune_compat_max(p);
+
+				if (compat_max.value < limit.value)
+					limit = compat_max;
+			}
+#else
+			{
+				struct uclamp_se compat_max =
+					schedtune_compat_max(p);
+
+				if (compat_max.value < limit.value)
+					limit = compat_max;
+			}
+#endif
 
 			if (compat_min.value <= limit.value) {
 				uc_req = compat_min;
@@ -10452,11 +10489,58 @@ cpu_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 	return &tg->css;
 }
 
+#define CPU_UCLAMP_MAX_BG_DEFAULT		250U
+#define CPU_UCLAMP_MAX_SYS_BG_DEFAULT		320U
+#define CPU_UCLAMP_MAX_DEX2OAT_DEFAULT		320U
+#define CPU_UCLAMP_MAX_FG_DEFAULT		680U
+#define CPU_UCLAMP_PERCENT_SCALE		10000U
+
+static unsigned int cpu_cgroup_init_role(struct cgroup_subsys_state *css,
+					 struct task_group *tg)
+{
+	char name[32];
+
+	if (!css->parent || css->parent->parent)
+		return 0;
+
+	if (cgroup_name(css->cgroup, name, sizeof(name)) >= sizeof(name))
+		return 0;
+
+	if (!strcmp(name, "top-app")) {
+		WRITE_ONCE(tg->cgrp_role, SCHED_CGRP_TOP_APP);
+		schedtune_compat_init_top_app();
+		return 0;
+	}
+	if (!strcmp(name, "foreground")) {
+		WRITE_ONCE(tg->cgrp_role, SCHED_CGRP_FOREGROUND);
+		schedtune_compat_enable_used();
+		return CPU_UCLAMP_MAX_FG_DEFAULT;
+	}
+	if (!strcmp(name, "background")) {
+		WRITE_ONCE(tg->cgrp_role, SCHED_CGRP_BACKGROUND);
+		schedtune_compat_enable_used();
+		return CPU_UCLAMP_MAX_BG_DEFAULT;
+	}
+	if (!strcmp(name, "system-background")) {
+		WRITE_ONCE(tg->cgrp_role, SCHED_CGRP_SYS_BACKGROUND);
+		schedtune_compat_enable_used();
+		return CPU_UCLAMP_MAX_SYS_BG_DEFAULT;
+	}
+	if (!strcmp(name, "dex2oat")) {
+		WRITE_ONCE(tg->cgrp_role, SCHED_CGRP_DEX2OAT);
+		schedtune_compat_enable_used();
+		return CPU_UCLAMP_MAX_DEX2OAT_DEFAULT;
+	}
+
+	return 0;
+}
+
 /* Expose task group only after completing cgroup initialization */
 static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 {
 	struct task_group *tg = css_tg(css);
 	struct task_group *parent = css_tg(css->parent);
+	unsigned int default_max;
 	int ret;
 
 	ret = scx_tg_online(tg);
@@ -10466,11 +10550,25 @@ static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 	if (parent)
 		sched_online_group(tg, parent);
 
+	default_max = cpu_cgroup_init_role(css, tg);
+
 #ifdef CONFIG_UCLAMP_TASK_GROUP
+	if (default_max)
+		sched_uclamp_enable();
+
 	/* Propagate the effective uclamp value for the new group */
-	guard(mutex)(&uclamp_mutex);
-	guard(rcu)();
-	cpu_util_update_eff(css);
+	scoped_guard(mutex, &uclamp_mutex) {
+		guard(rcu)();
+		if (default_max && !tg->uclamp_req[UCLAMP_MAX].user_defined) {
+			uclamp_se_set(&tg->uclamp_req[UCLAMP_MAX],
+				      default_max, false);
+			tg->uclamp_pct[UCLAMP_MAX] =
+				DIV_ROUND_CLOSEST_ULL((u64)default_max *
+						      CPU_UCLAMP_PERCENT_SCALE,
+						      SCHED_CAPACITY_SCALE);
+		}
+		cpu_util_update_eff(css);
+	}
 #endif
 
 	trace_android_rvh_cpu_cgroup_online(css);
@@ -10646,8 +10744,7 @@ static ssize_t cpu_uclamp_write(struct kernfs_open_file *of, char *buf,
 	guard(rcu)();
 
 	tg = css_tg(of_css(of));
-	if (tg->uclamp_req[clamp_id].value != req.util)
-		uclamp_se_set(&tg->uclamp_req[clamp_id], req.util, false);
+	uclamp_se_set(&tg->uclamp_req[clamp_id], req.util, true);
 
 	/*
 	 * Because of not recoverable conversion rounding we keep track of the
