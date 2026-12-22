@@ -198,6 +198,9 @@ lookup_protocol:
 			inet_set_bit(HDRINCL, sk);
 	}
 
+	inet->owner_pid		= (!kern && sock->type == SOCK_DGRAM) ?
+				  get_pid(task_tgid(current)) : NULL;
+
 	sk->sk_destruct		= inet6_sock_destruct;
 	sk->sk_family		= PF_INET6;
 	sk->sk_protocol		= protocol;

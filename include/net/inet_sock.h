@@ -247,6 +247,7 @@ struct inet_sock {
 	u32			local_port_range;	/* high << 16 | low */
 
 	struct ip_mc_socklist __rcu	*mc_list;
+	struct pid		*owner_pid;
 	struct inet_cork_full	cork;
 };
 

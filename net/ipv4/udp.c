@@ -75,6 +75,7 @@
 #define pr_fmt(fmt) "UDP: " fmt
 
 #include <linux/bpf-cgroup.h>
+#include <linux/cgroup.h>
 #include <linux/uaccess.h>
 #include <linux/uio.h>
 #include <asm/ioctls.h>
@@ -2546,6 +2547,9 @@ start_lookup:
 					 uh->source, saddr, dif, sdif, hnum))
 			continue;
 
+		if (pid_is_cgroup_frozen(inet_sk(sk)->owner_pid))
+			continue;
+
 		if (!first) {
 			first = sk;
 			continue;
@@ -2618,6 +2622,13 @@ static int udp_unicast_rcv_skb(struct sock *sk, struct sk_buff *skb,
 			       struct udphdr *uh)
 {
 	int ret;
+
+	if (unlikely(skb->pkt_type == PACKET_BROADCAST ||
+		     skb->pkt_type == PACKET_MULTICAST) &&
+	    pid_is_cgroup_frozen(inet_sk(sk)->owner_pid)) {
+		kfree_skb(skb);
+		return 0;
+	}
 
 	if (inet_get_convert_csum(sk) && uh->check)
 		skb_checksum_try_convert(skb, IPPROTO_UDP, inet_compute_pseudo);

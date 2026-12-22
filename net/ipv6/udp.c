@@ -18,6 +18,7 @@
  */
 
 #include <linux/bpf-cgroup.h>
+#include <linux/cgroup.h>
 #include <linux/errno.h>
 #include <linux/types.h>
 #include <linux/socket.h>
@@ -986,6 +987,9 @@ start_lookup:
 					    uh->source, saddr, dif, sdif,
 					    hnum))
 			continue;
+
+		if (pid_is_cgroup_frozen(inet_sk(sk)->owner_pid))
+			continue;
 		/* If zero checksum and no_check is not on for
 		 * the socket then skip it.
 		 */
@@ -1037,6 +1041,13 @@ static int udp6_unicast_rcv_skb(struct sock *sk, struct sk_buff *skb,
 				struct udphdr *uh)
 {
 	int ret;
+
+	if (unlikely(skb->pkt_type == PACKET_BROADCAST ||
+		     skb->pkt_type == PACKET_MULTICAST) &&
+	    pid_is_cgroup_frozen(inet_sk(sk)->owner_pid)) {
+		kfree_skb(skb);
+		return 0;
+	}
 
 	if (inet_get_convert_csum(sk) && uh->check)
 		skb_checksum_try_convert(skb, IPPROTO_UDP, ip6_compute_pseudo);
