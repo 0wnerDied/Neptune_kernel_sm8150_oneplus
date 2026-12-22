@@ -342,6 +342,9 @@ static unsigned int sugov_apply_hispeed(struct sugov_policy *sg_policy,
 	if (bypass_hispeed)
 		return freq;
 
+	if (sugov_is_screen_off())
+		return hispeed;
+
 	if (guacamole_interaction_active() && sg_policy->policy->cpu < 7)
 		return freq;
 
@@ -357,7 +360,7 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy, u64 time,
 				  unsigned long bw_min, bool force_hispeed)
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
-	unsigned long ref_freq;
+	unsigned long ref_freq, hispeed_bw = bw_min;
 	unsigned int freq;
 	bool bypass_hispeed;
 
@@ -368,11 +371,19 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy, u64 time,
 		return sugov_resolve_idle_min_freq(policy);
 	}
 
+	if (oneplus_sm8150_machine() && sugov_is_screen_off()) {
+		unsigned int cpu;
+
+		hispeed_bw = 0;
+		for_each_cpu(cpu, policy->cpus)
+			hispeed_bw = max(hispeed_bw, cpu_bw_dl(cpu_rq(cpu)));
+	}
+
 	ref_freq = get_capacity_ref_freq(policy);
 	freq = map_util_freq(util, ref_freq, max);
 	bypass_hispeed = force_hispeed ||
-		(sg_policy->hispeed_freq && bw_min &&
-		 map_util_freq(bw_min, ref_freq, max) >
+		(sg_policy->hispeed_freq && hispeed_bw &&
+		 map_util_freq(hispeed_bw, ref_freq, max) >
 		 sg_policy->hispeed_freq);
 	freq = sugov_apply_hispeed(sg_policy, time, freq, bypass_hispeed);
 
