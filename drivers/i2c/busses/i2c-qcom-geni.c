@@ -1127,9 +1127,10 @@ static int geni_i2c_probe(struct platform_device *pdev)
 		struct device_node *ts_node;
 		unsigned long irq_flags = IRQF_NO_AUTOEN;
 
-		ts_node = of_get_compatible_child(dev->of_node, "samsung,s6sy761");
+		ts_node = of_get_compatible_child(dev->of_node,
+						  "samsung,s6sy761");
 		if (ts_node) {
-			irq_flags |= IRQF_PRIME_AFFINE;
+			irq_flags |= IRQF_PERF_AFFINE;
 			of_node_put(ts_node);
 		}
 		ret = devm_request_irq(dev, gi2c->irq, geni_i2c_irq, irq_flags,
