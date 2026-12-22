@@ -160,7 +160,7 @@ static void freezer_reclaim_cgroup(struct cgroup *cgrp)
 
 	for (i = 0; i < nr_mms; i++) {
 		if (!aborted && guacamole_vbswap_reclaim_ok()) {
-			mm_proactive_pageout_anon(mms[i],
+			mm_proactive_pageout_anon(mms[i], 0, 0, NULL, NULL,
 						  freezer_reclaim_should_abort,
 						  cgrp);
 			aborted = freezer_reclaim_should_abort(cgrp);

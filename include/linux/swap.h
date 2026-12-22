@@ -410,6 +410,10 @@ void swap_put_entries_direct(swp_entry_t entry, int nr);
 bool folio_free_swap(struct folio *folio);
 
 unsigned long mm_proactive_pageout_anon(struct mm_struct *mm,
+					unsigned long start_addr,
+					unsigned long max_pages,
+					bool *completed,
+					unsigned long *next_addr,
 					bool (*should_abort)(void *priv),
 					void *priv);
 
@@ -478,9 +482,15 @@ static inline bool folio_free_swap(struct folio *folio)
 }
 
 static inline unsigned long
-mm_proactive_pageout_anon(struct mm_struct *mm,
+mm_proactive_pageout_anon(struct mm_struct *mm, unsigned long start_addr,
+			  unsigned long max_pages, bool *completed,
+			  unsigned long *next_addr,
 			  bool (*should_abort)(void *priv), void *priv)
 {
+	if (completed)
+		*completed = true;
+	if (next_addr)
+		*next_addr = 0;
 	return 0;
 }
 

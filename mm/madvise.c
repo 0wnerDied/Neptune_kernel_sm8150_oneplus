@@ -56,6 +56,7 @@ struct madvise_walk_private {
 	bool proactive;
 	bool (*should_abort)(void *priv);
 	void *priv;
+	unsigned long nr_to_reclaim;
 	unsigned long nr_reclaimed;
 };
 
@@ -421,6 +422,9 @@ static bool madvise_proactive_should_stop(struct madvise_walk_private *private,
 {
 	if (!private->proactive)
 		return false;
+	if (private->nr_to_reclaim &&
+	    private->nr_reclaimed >= private->nr_to_reclaim)
+		return true;
 	if (rwsem_is_contended(&mm->mmap_lock))
 		return true;
 	return private->should_abort && private->should_abort(private->priv);
@@ -441,6 +445,7 @@ static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 	LIST_HEAD(folio_list);
 	bool pageout_anon_only_filter;
 	unsigned int batch_count = 0;
+	unsigned long isolated = 0;
 	int nr;
 
 	if (fatal_signal_pending(current))
@@ -615,10 +620,17 @@ restart:
 		if (pageout) {
 			if (folio_isolate_lru(folio)) {
 				madvise_pageout_prep_folio(folio);
-				if (folio_test_unevictable(folio))
+				if (folio_test_unevictable(folio)) {
 					folio_putback_lru(folio);
-				else
+				} else {
 					list_add(&folio->lru, &folio_list);
+					isolated += folio_nr_pages(folio);
+					if (private->proactive &&
+					    private->nr_to_reclaim &&
+					    private->nr_reclaimed + isolated >=
+					    private->nr_to_reclaim)
+						break;
+				}
 			}
 		} else
 			folio_deactivate(folio);
@@ -727,6 +739,10 @@ static long madvise_pageout(struct madvise_behavior *madv_behavior)
 /**
  * mm_proactive_pageout_anon - page out private anonymous memory of an mm
  * @mm: target address space, pinned by the caller through mm_users
+ * @start_addr: virtual address cursor where VMA scanning should resume
+ * @max_pages: maximum pages to reclaim (0 for unbounded)
+ * @completed: optional output set to true only when VMA scan reached end
+ * @next_addr: optional output set to resume cursor (0 when @completed)
  * @should_abort: optional callback polled between page table batches
  * @priv: argument passed to @should_abort
  *
@@ -737,13 +753,17 @@ static long madvise_pageout(struct madvise_behavior *madv_behavior)
  *
  * mmap_lock is only ever trylocked for read and is dropped at least every
  * PROACTIVE_PAGEOUT_CHUNK bytes. The walk stops as soon as the lock cannot
- * be taken or is contended, the address space becomes unstable, or
- * @should_abort returns true.
+ * be taken or is contended, the address space becomes unstable, @max_pages
+ * have been reclaimed, or @should_abort returns true.
  *
  * Context: Process context. Must not be called with locks held.
  * Return: number of pages reclaimed.
  */
 unsigned long mm_proactive_pageout_anon(struct mm_struct *mm,
+					unsigned long start_addr,
+					unsigned long max_pages,
+					bool *completed,
+					unsigned long *next_addr,
 					bool (*should_abort)(void *priv),
 					void *priv)
 {
@@ -752,8 +772,10 @@ unsigned long mm_proactive_pageout_anon(struct mm_struct *mm,
 		.proactive = true,
 		.should_abort = should_abort,
 		.priv = priv,
+		.nr_to_reclaim = max_pages,
 	};
-	unsigned long addr = 0;
+	unsigned long addr = start_addr;
+	bool done = false;
 
 	lru_add_drain();
 
@@ -764,6 +786,8 @@ unsigned long mm_proactive_pageout_anon(struct mm_struct *mm,
 		unsigned long end;
 		int err;
 
+		if (max_pages && walk_private.nr_reclaimed >= max_pages)
+			break;
 		if (should_abort && should_abort(priv))
 			break;
 		if (!mmap_read_trylock(mm))
@@ -780,6 +804,8 @@ unsigned long mm_proactive_pageout_anon(struct mm_struct *mm,
 		}
 		if (!vma) {
 			mmap_read_unlock(mm);
+			done = true;
+			addr = 0;
 			break;
 		}
 
@@ -805,6 +831,11 @@ unsigned long mm_proactive_pageout_anon(struct mm_struct *mm,
 		addr = end;
 		cond_resched();
 	}
+
+	if (completed)
+		*completed = done;
+	if (next_addr)
+		*next_addr = done ? 0 : addr;
 
 	return walk_private.nr_reclaimed;
 }
