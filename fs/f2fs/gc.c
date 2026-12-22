@@ -5,7 +5,9 @@
  * Copyright (c) 2012 Samsung Electronics Co., Ltd.
  *             http://www.samsung.com/
  */
+#include <drm/panel-samsung-oneplus.h>
 #include <linux/fs.h>
+#include <linux/power_supply.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/f2fs_fs.h>
@@ -156,6 +158,22 @@ static int gc_thread_func(void *data)
 			f2fs_up_write_trace(&sbi->gc_lock, &gc_control.lc);
 			stat_io_skip_bggc_count(sbi);
 			goto next;
+		}
+
+		if (samsung_oneplus_panel_get_power_state() !=
+		    MSM_DPU_PANEL_ON) {
+			int supplied = power_supply_is_system_supplied();
+
+			if (supplied <= 0 &&
+			    !has_not_enough_free_secs(sbi, 0, 0) &&
+			    has_enough_free_blocks(sbi, 15)) {
+				wait_ms = gc_th->no_gc_sleep_time;
+				f2fs_up_write_trace(&sbi->gc_lock,
+						    &gc_control.lc);
+				goto next;
+			}
+			if (supplied > 0)
+				decrease_sleep_time(gc_th, &wait_ms);
 		}
 
 		if (f2fs_sb_has_blkzoned(sbi)) {
