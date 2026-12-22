@@ -9,7 +9,9 @@
  *
  */
 
+#include <linux/pid.h>
 #include <linux/sched.h>
+#include <linux/sched/jobctl.h>
 #include <linux/nodemask.h>
 #include <linux/list.h>
 #include <linux/rculist.h>
@@ -937,11 +939,36 @@ static inline bool cgroup_task_frozen(struct task_struct *task)
 	return task->frozen;
 }
 
+static inline bool pid_is_cgroup_frozen(struct pid *pid)
+{
+	struct task_struct *p;
+	bool frozen = false;
+
+	if (!pid)
+		return false;
+
+	rcu_read_lock();
+	p = pid_task(pid, PIDTYPE_TGID);
+	if (!p)
+		p = pid_task(pid, PIDTYPE_PID);
+	if (p && (READ_ONCE(p->jobctl) & JOBCTL_TRAP_FREEZE) &&
+	    cgroup_task_frozen(p))
+		frozen = true;
+	rcu_read_unlock();
+
+	return frozen;
+}
+
 #else /* !CONFIG_CGROUPS */
 
 static inline void cgroup_enter_frozen(void) { }
 static inline void cgroup_leave_frozen(bool always_leave) { }
 static inline bool cgroup_task_frozen(struct task_struct *task)
+{
+	return false;
+}
+
+static inline bool pid_is_cgroup_frozen(struct pid *pid)
 {
 	return false;
 }
