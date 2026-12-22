@@ -28,6 +28,22 @@ alternative_else_nop_endif
 	ret
 .Lno_mops:
 #endif
+#ifdef CONFIG_ONEPLUS_BOOT_MODE
+	add	x1, x0, #64
+	add	x2, x0, #128
+	add	x3, x0, #192
+1:	dc	zva, x0
+	add	x0, x0, #256
+	dc	zva, x1
+	add	x1, x1, #256
+	dc	zva, x2
+	add	x2, x2, #256
+	dc	zva, x3
+	add	x3, x3, #256
+	tst	x0, #(PAGE_SIZE - 1)
+	b.ne	1b
+	ret
+#else
 	mrs	x1, dczid_el0
 	tbnz	x1, #4, 2f	/* Branch if DC ZVA is prohibited */
 	and	w1, w1, #0xf
@@ -48,6 +64,7 @@ alternative_else_nop_endif
 	tst	x0, #(PAGE_SIZE - 1)
 	b.ne	2b
 	ret
+#endif
 SYM_FUNC_END(__pi_clear_page)
 SYM_FUNC_ALIAS(clear_page, __pi_clear_page)
 EXPORT_SYMBOL(clear_page)
