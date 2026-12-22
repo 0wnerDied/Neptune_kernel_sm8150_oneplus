@@ -31,8 +31,8 @@
 #define WAKE_KEY_BOOST_DURATION_MS	450U
 #define PANEL_TRANSITION_BOOST_MS	400U
 
-/* Suppresses 1264/1702 us PSCI rail-pc while allowing 1 us clock-gated WFI. */
-#define TOUCH_CPU_DMA_LATENCY_US	1000
+/* Unblocks Silver 1264 us rail-pc while keeping Gold/Prime 1702 us warm. */
+#define TOUCH_CPU_DMA_LATENCY_US	1350
 /* DDR bw_hwmon devfreq (is_bandwidth=true, scale=1): 3879 MiB/s (~1017 MHz). */
 #define TOUCH_DDR_BW_MIN_MBPS		3879
 /* L3 memlat devfreq (is_bandwidth=false, scale=1000): 998400 kHz (998.4 MHz). */
