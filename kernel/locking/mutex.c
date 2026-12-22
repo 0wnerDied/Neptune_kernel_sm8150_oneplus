@@ -22,6 +22,8 @@
 #include <linux/ww_mutex.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/rt.h>
+#include <linux/sched/task.h>
+#include <linux/sched/vip.h>
 #include <linux/sched/wake_q.h>
 #include <linux/sched/debug.h>
 #include <linux/export.h>
@@ -207,6 +209,79 @@ static inline void __mutex_clear_flag(struct mutex *lock, unsigned long flag)
  * When @pos, @waiter is added before the waiter indicated by @pos. Otherwise
  * @waiter will be added to the tail of the list.
  */
+static struct mutex_waiter *mutex_vip_find_pos(struct mutex *lock)
+	__must_hold(&lock->wait_lock)
+{
+	struct mutex_waiter *first = lock->first_waiter;
+	struct mutex_waiter *w = first;
+	int scanned = 0;
+
+	if (!first)
+		return NULL;
+
+	do {
+		if (!task_is_vip(w->task))
+			return w;
+		w = list_next_entry(w, list);
+	} while (w != first && ++scanned < VIP_WAIT_SCAN_MAX);
+
+	return NULL;
+}
+
+static void mutex_vip_promote_owner(struct mutex *lock,
+				    struct mutex_waiter *waiter)
+	__must_hold(&lock->wait_lock)
+{
+	struct task_struct *owner;
+
+	if (!waiter->vip_owner &&
+	    (!task_is_vip(current) || task_vip_depth(current) >= VIP_DEPTH_MAX))
+		return;
+
+	guard(rcu)();
+	owner = __mutex_owner(lock);
+	if (waiter->vip_owner && waiter->vip_owner != owner) {
+		vip_dynamic_dec(waiter->vip_owner, VIP_MUTEX);
+		put_task_struct(waiter->vip_owner);
+		waiter->vip_owner = NULL;
+	}
+
+	if (waiter->vip_owner || !task_is_vip(current) ||
+	    task_vip_depth(current) >= VIP_DEPTH_MAX)
+		return;
+
+	if (!owner || owner == current || task_is_vip(owner))
+		return;
+
+	if (!tryget_task_struct(owner))
+		return;
+
+	if (vip_dynamic_inc(owner, VIP_MUTEX, task_vip_depth(current)))
+		waiter->vip_owner = owner;
+	else
+		put_task_struct(owner);
+}
+
+static void mutex_vip_release_owner(struct mutex *lock,
+				    struct task_struct *owner)
+	__must_hold(&lock->wait_lock)
+{
+	struct mutex_waiter *first = lock->first_waiter;
+	struct mutex_waiter *w = first;
+
+	if (!first || !vip_dynamic_count(owner, VIP_MUTEX))
+		return;
+
+	do {
+		if (w->vip_owner == owner) {
+			w->vip_owner = NULL;
+			vip_dynamic_dec(owner, VIP_MUTEX);
+			put_task_struct(owner);
+		}
+		w = list_next_entry(w, list);
+	} while (w != first);
+}
+
 static void
 __mutex_add_waiter(struct mutex *lock, struct mutex_waiter *waiter,
 		   struct mutex_waiter *pos)
@@ -620,6 +695,7 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
 {
 	DEFINE_WAKE_Q(wake_q);
 	struct mutex_waiter waiter;
+	struct task_struct *vip_owner = NULL;
 	struct ww_mutex *ww;
 	unsigned long flags;
 	int ret;
@@ -677,14 +753,18 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
 
 	debug_mutex_lock_common(lock, &waiter);
 	waiter.task = current;
+	waiter.vip_owner = NULL;
 	if (use_ww_ctx)
 		waiter.ww_ctx = ww_ctx;
 
 	lock_contended(&lock->dep_map, ip);
 
 	if (!use_ww_ctx) {
-		/* add waiting tasks to the end of the waitqueue (FIFO): */
-		__mutex_add_waiter(lock, &waiter, NULL);
+		struct mutex_waiter *pos = NULL;
+
+		if (task_is_vip(current))
+			pos = mutex_vip_find_pos(lock);
+		__mutex_add_waiter(lock, &waiter, pos);
 	} else {
 		/*
 		 * Add in stamp order, waking up waiters that must kill
@@ -694,6 +774,7 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
 		if (ret)
 			goto err_early_kill;
 	}
+	mutex_vip_promote_owner(lock, &waiter);
 
 	raw_spin_lock(&current->blocked_lock);
 	trace_android_vh_mutex_wait_start(lock);
@@ -752,6 +833,8 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
 		if (__mutex_trylock_or_handoff(lock, first))
 			break;
 
+		mutex_vip_promote_owner(lock, &waiter);
+
 		if (first) {
 			bool opt_acquired;
 
@@ -792,6 +875,8 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
 			__ww_mutex_check_waiters(lock, ww_ctx, &wake_q);
 	}
 
+	vip_owner = waiter.vip_owner;
+	waiter.vip_owner = NULL;
 	__mutex_remove_waiter(lock, &waiter);
 
 	debug_mutex_free_waiter(&waiter);
@@ -805,6 +890,10 @@ skip_wait:
 		ww_mutex_lock_acquired(ww, ww_ctx);
 
 	raw_spin_unlock_irqrestore_wake(&lock->wait_lock, flags, &wake_q);
+	if (vip_owner) {
+		vip_dynamic_dec(vip_owner, VIP_MUTEX);
+		put_task_struct(vip_owner);
+	}
 	preempt_enable();
 	return 0;
 
@@ -812,11 +901,17 @@ err:
 	clear_task_blocked_on(current, lock);
 	__set_current_state(TASK_RUNNING);
 	trace_android_vh_mutex_wait_finish(lock);
+	vip_owner = waiter.vip_owner;
+	waiter.vip_owner = NULL;
 	__mutex_remove_waiter(lock, &waiter);
 err_early_kill:
 	WARN_ON(get_task_blocked_on(current));
 	trace_contention_end(lock, ret);
 	raw_spin_unlock_irqrestore_wake(&lock->wait_lock, flags, &wake_q);
+	if (vip_owner) {
+		vip_dynamic_dec(vip_owner, VIP_MUTEX);
+		put_task_struct(vip_owner);
+	}
 	debug_mutex_free_waiter(&waiter);
 	mutex_release(&lock->dep_map, ip);
 	preempt_enable();
@@ -1081,6 +1176,7 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
 	if (owner & MUTEX_FLAG_HANDOFF)
 		__mutex_handoff(lock, next);
 
+	mutex_vip_release_owner(lock, current);
 	trace_android_vh_mutex_unlock_slowpath(lock);
 	raw_spin_unlock(&current->blocked_lock);
 	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
