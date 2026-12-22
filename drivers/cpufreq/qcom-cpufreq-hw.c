@@ -7,11 +7,13 @@
 #include <linux/bitfield.h>
 #include <linux/clk-provider.h>
 #include <linux/cpufreq.h>
+#include <linux/energy_model.h>
 #include <linux/init.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/oneplus/sm8150.h>
@@ -727,9 +729,77 @@ static void qcom_cpufreq_hw_cpu_exit(struct cpufreq_policy *policy)
 	kfree(policy->freq_table);
 }
 
+static int __maybe_unused qcom_cpufreq_sm8150_em_power(struct device *dev,
+						       unsigned long *uW,
+						       unsigned long *kHz)
+{
+	struct device_node *np __free(device_node) = of_node_get(dev->of_node);
+	unsigned long freq_hz, freq_khz, mV;
+	struct dev_pm_opp *opp;
+	u64 core_uW, uncore_uW = 0;
+	u32 cap;
+	int ret;
+
+	if (!np)
+		return -EINVAL;
+
+	ret = of_property_read_u32(np, "dynamic-power-coefficient", &cap);
+	if (ret)
+		return -EINVAL;
+
+	freq_hz = *kHz * 1000;
+	opp = dev_pm_opp_find_freq_ceil(dev, &freq_hz);
+	if (IS_ERR(opp))
+		return -EINVAL;
+
+	mV = dev_pm_opp_get_voltage(opp) / 1000;
+	dev_pm_opp_put(opp);
+	if (!mV)
+		return -EINVAL;
+
+	freq_khz = freq_hz / 1000;
+	core_uW = div64_u64((u64)cap * mV * mV * freq_khz, 1000000000ULL);
+	if (dev->id < 4) {
+		unsigned long uncore_khz = max(freq_khz, 672000UL);
+
+		uncore_uW = div64_u64((u64)cap * uncore_khz * uncore_khz,
+				      16000000000ULL);
+	}
+
+	*uW = (unsigned long)(core_uW + uncore_uW);
+	*kHz = freq_khz;
+
+	return 0;
+}
+
+static void qcom_cpufreq_register_em(struct cpufreq_policy *policy)
+{
+	struct em_data_callback em_cb = EM_DATA_CB(qcom_cpufreq_sm8150_em_power);
+	struct device *cpu_dev;
+	int nr_opp;
+
+	if (!oneplus_sm8150_machine()) {
+		cpufreq_register_em_with_opp(policy);
+		return;
+	}
+
+	cpu_dev = get_cpu_device(policy->cpu);
+	if (!cpu_dev)
+		return;
+
+	nr_opp = dev_pm_opp_get_opp_count(cpu_dev);
+	if (nr_opp <= 0)
+		return;
+
+	em_dev_register_perf_domain(cpu_dev, nr_opp, &em_cb,
+				    policy->related_cpus, true);
+}
+
 static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
 {
 	struct qcom_cpufreq_data *data = policy->driver_data;
+
+	policy->suspend_freq = policy->cpuinfo.min_freq;
 
 	if (data->throttle_irq >= 0)
 		enable_irq(data->throttle_irq);
@@ -747,7 +817,7 @@ static struct cpufreq_driver cpufreq_qcom_hw_driver = {
 	.online		= qcom_cpufreq_hw_cpu_online,
 	.offline	= qcom_cpufreq_hw_cpu_offline,
 	.suspend	= cpufreq_generic_suspend,
-	.register_em	= cpufreq_register_em_with_opp,
+	.register_em	= qcom_cpufreq_register_em,
 	.fast_switch    = qcom_cpufreq_hw_fast_switch,
 	.name		= "qcom-cpufreq-hw",
 	.ready		= qcom_cpufreq_ready,
