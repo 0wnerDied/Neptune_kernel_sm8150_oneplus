@@ -21,6 +21,7 @@
  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
  */
 #include <linux/energy_model.h>
+#include <linux/sched/vip.h>
 #include <linux/mmap_lock.h>
 #include <linux/hugetlb_inline.h>
 #include <linux/jiffies.h>
@@ -1334,8 +1335,13 @@ static bool update_deadline(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	 * nice) while the request time r_i is determined by
 	 * sysctl_sched_base_slice.
 	 */
-	if (!se->custom_slice)
-		se->slice = sysctl_sched_base_slice;
+	if (!se->custom_slice) {
+		if (entity_is_task(se) && task_is_vip(task_of(se)))
+			se->slice = min_t(u64, sysctl_sched_base_slice,
+					  VIP_SLICE_NS);
+		else
+			se->slice = sysctl_sched_base_slice;
+	}
 
 	/*
 	 * EEVDF: vd_i = ve_i + r_i / w_i
@@ -6460,12 +6466,20 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 {
 	u64 vslice, vruntime = avg_vruntime(cfs_rq);
 	unsigned int nr_queued = cfs_rq->h_nr_queued;
+	bool is_vip = entity_is_task(se) && task_is_vip(task_of(se));
 	bool update_zero = false;
 	s64 lag = 0;
 
-	if (!se->custom_slice)
-		se->slice = sysctl_sched_base_slice;
+	if (!se->custom_slice) {
+		if (is_vip)
+			se->slice = min_t(u64, sysctl_sched_base_slice,
+					  VIP_SLICE_NS);
+		else
+			se->slice = sysctl_sched_base_slice;
+	}
 	vslice = calc_delta_fair(se->slice, se);
+	if (is_vip && se->vlag < 0)
+		se->vlag = 0;
 
 	if (flags & ENQUEUE_QUEUED)
 		nr_queued -= 1;
@@ -6584,6 +6598,8 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 		update_zero_vruntime(cfs_rq, -lag);
 
 	if (sched_feat(PLACE_REL_DEADLINE) && se->rel_deadline) {
+		if (is_vip && (s64)se->deadline > (s64)vslice)
+			se->deadline = vslice;
 		se->deadline += se->vruntime;
 		se->rel_deadline = 0;
 		return;
@@ -10562,6 +10578,9 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
 	if (ignore)
 		goto update;
 
+	if (task_is_vip(p) && !task_is_vip(donor))
+		goto preempt;
+
 	/*
 	 * If @p has a shorter slice than current and @p is eligible, override
 	 * current's slice protection in order to allow preemption.
@@ -10587,6 +10606,10 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
 		 */
 		if (wake_flags & WF_SYNC)
 			preempt_action = preempt_sync(rq, wake_flags, pse, se);
+	} else if ((wake_flags & WF_SYNC) && (wake_flags & WF_TTWU) &&
+		   (task_is_vip(p) || schedtune_compat_is_top_app(p) ||
+		    schedtune_compat_is_foreground(p))) {
+		preempt_action = preempt_sync(rq, wake_flags, pse, se);
 	}
 
 	switch (preempt_action) {

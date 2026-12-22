@@ -35,6 +35,7 @@
 #include <linux/string.h>
 #include <linux/init.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/vip.h>
 #include <linux/sched/coredump.h>
 #include <linux/sched/exec_state.h>
 #include <linux/sched/signal.h>
@@ -1104,6 +1105,7 @@ void __set_task_comm(struct task_struct *tsk, const char *buf, bool exec)
 	memcpy(tsk->comm, buf, len);
 	memset(&tsk->comm[len], 0, sizeof(tsk->comm) - len);
 	perf_event_comm(tsk, exec);
+	vip_on_set_comm(tsk);
 	trace_android_rvh_set_task_comm(tsk, exec);
 }
 

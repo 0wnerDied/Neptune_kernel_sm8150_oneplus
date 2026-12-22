@@ -27,6 +27,7 @@
 #include <linux/softirq.h>
 #include <linux/refcount_api.h>
 #include <linux/topology.h>
+#include <linux/sched/vip.h>
 #include <linux/sched/clock.h>
 #include <linux/sched/cond_resched.h>
 #include <linux/sched/cputime.h>
@@ -1804,6 +1805,8 @@ uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
 	if (task_group(p) == &root_task_group)
 		return uc_req;
 
+	if (clamp_id == UCLAMP_MAX && task_is_vip(p))
+		return uc_req;
 #ifdef CONFIG_SCHEDTUNE_COMPAT
 	if (clamp_id == UCLAMP_MAX &&
 	    (READ_ONCE(p->binder_uc_min) || READ_ONCE(p->binder_prefer_idle)))
@@ -2388,6 +2391,7 @@ inline bool dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 	 * and mark the task ->sched_delayed.
 	 */
 	uclamp_rq_dec(rq, p);
+	vip_check_expire(p);
 	trace_android_rvh_dequeue_task(rq, p, flags);
 	dequeue_task_result = p->sched_class->dequeue_task(rq, p, flags);
 	trace_android_rvh_after_dequeue_task(rq, p, flags, &dequeue_task_result);
@@ -5262,6 +5266,10 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
 #endif
 #endif
 
+	p->static_vip = false;
+	p->vip_depth = 0;
+	atomic_set(&p->dynamic_vip, 0);
+	p->vip_start_ns = 0;
 	trace_android_rvh_sched_fork_init(p);
 
 #ifdef CONFIG_SCHEDSTATS

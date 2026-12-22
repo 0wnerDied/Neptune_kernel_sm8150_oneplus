@@ -3,6 +3,7 @@
 #include <drm/panel-samsung-oneplus.h>
 #include <linux/bio.h>
 #include <linux/cgroup.h>
+#include <linux/sched/vip.h>
 #include <linux/ioprio.h>
 #include <linux/export.h>
 #include <linux/mutex.h>
@@ -108,8 +109,8 @@ struct uclamp_se schedtune_compat_max(struct task_struct *p)
 	if (!static_branch_unlikely(&schedtune_compat_used))
 		return uc_max;
 
-	if ((p->flags & PF_KTHREAD) || READ_ONCE(p->binder_uc_min) ||
-	    READ_ONCE(p->binder_prefer_idle))
+	if ((p->flags & PF_KTHREAD) || task_is_vip(p) ||
+	    READ_ONCE(p->binder_uc_min) || READ_ONCE(p->binder_prefer_idle))
 		return uc_max;
 
 	guard(rcu)();
@@ -221,8 +222,16 @@ bool schedtune_compat_should_pack_silver(struct task_struct *p)
 	if (READ_ONCE(p->binder_uc_min) || READ_ONCE(p->binder_prefer_idle))
 		return false;
 
-	if (p->flags & PF_KTHREAD)
-		return !(p->flags & (PF_NO_SETAFFINITY | PF_PERF_CRITICAL));
+	if (p->flags & PF_KTHREAD) {
+		if (p->flags & (PF_NO_SETAFFINITY | PF_PERF_CRITICAL))
+			return false;
+		if (task_is_vip(p) && guacamole_interaction_active())
+			return false;
+		return true;
+	}
+
+	if (task_is_vip(p))
+		return false;
 
 	guard(rcu)();
 	css = task_css(p, schedtune_cgrp_id);
@@ -311,7 +320,8 @@ u16 schedtune_compat_bio_ioprio(struct bio *bio)
 			role == SCHED_CGRP_DEX2OAT;
 	}
 
-	if (is_top_app || (rt_task(p) && !(p->flags & PF_KTHREAD)) ||
+	if (is_top_app || task_is_vip(p) ||
+	    (rt_task(p) && !(p->flags & PF_KTHREAD)) ||
 	    p->in_execve || READ_ONCE(p->binder_uc_min) > 0)
 		return IOPRIO_PRIO_VALUE(IOPRIO_CLASS_RT, 1);
 

@@ -942,6 +942,10 @@ struct task_struct {
 	u16				binder_uc_min;
 	bool				binder_prefer_idle;
 #endif
+	bool				static_vip;
+	u8				vip_depth;
+	atomic_t			dynamic_vip;
+	u64				vip_start_ns;
 
 	struct sched_statistics         stats;
 

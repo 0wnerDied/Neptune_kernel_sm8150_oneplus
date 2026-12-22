@@ -20480,6 +20480,7 @@ F:	drivers/soc/qcom/guacamole-touch-boost.c
 F:	drivers/soc/qcom/guacamole.c
 F:	drivers/usb/gadget/function/f_cdev.c
 F:	include/linux/oneplus/guacamole.h
+F:	include/linux/sched/vip.h
 F:	lib/lz4/lz4accel.h
 F:	lib/lz4/lz4armv8.S
 F:	scripts/oneplus/ice-vintf/
