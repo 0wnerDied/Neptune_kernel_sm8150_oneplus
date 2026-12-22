@@ -15,6 +15,7 @@
 
 #define IOWAIT_BOOST_MIN		(SCHED_CAPACITY_SCALE / 8)
 #define SUGOV_SCREEN_OFF_DELAY_NS	(4000 * NSEC_PER_USEC)
+#define SUGOV_INTERACTIVE_DOWN_DELAY_NS	(6000LL * NSEC_PER_USEC)
 #define SUGOV_HISPEED_SILVER_KHZ	1113600U
 #define SUGOV_HISPEED_GOLD_KHZ		1497600U
 #define SUGOV_HISPEED_PRIME_KHZ		1612800U
@@ -190,6 +191,9 @@ static bool sugov_rate_limited(struct sugov_policy *sg_policy, u64 time, bool up
 		delay = sugov_is_screen_off() ? 0 : NSEC_PER_MSEC;
 	else if (sugov_is_screen_off())
 		delay = SUGOV_SCREEN_OFF_DELAY_NS;
+	else if (!up && guacamole_interaction_active())
+		delay = max_t(s64, READ_ONCE(sg_policy->down_delay_ns),
+			      SUGOV_INTERACTIVE_DOWN_DELAY_NS);
 	else
 		delay = up ? READ_ONCE(sg_policy->up_delay_ns) :
 			     READ_ONCE(sg_policy->down_delay_ns);
