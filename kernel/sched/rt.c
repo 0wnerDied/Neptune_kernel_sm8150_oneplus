@@ -6,6 +6,8 @@
 
 #include <trace/hooks/sched.h>
 #undef TRACE_INCLUDE_PATH
+#include <linux/oneplus/guacamole.h>
+
 #include "sched.h"
 #include "pelt.h"
 
@@ -1552,6 +1554,62 @@ static bool rt_task_fits_cpu(struct task_struct *p, int cpu)
 	return rt_task_fits_capacity(p, cpu) && !cpu_busy_with_softirqs(cpu);
 }
 
+static inline unsigned long rt_task_util_est(struct task_struct *p)
+{
+	unsigned long util_avg = READ_ONCE(p->se.avg.util_avg);
+	unsigned long util_est = READ_ONCE(p->se.avg.util_est) &
+				 ~UTIL_AVG_UNCHANGED;
+
+	return max(util_avg, util_est);
+}
+
+static int select_silver_rt_cpu(struct task_struct *p, int cpu)
+{
+	unsigned long p_util;
+	unsigned long best_util = ULONG_MAX;
+	int s_cpu, best_cpu = -1;
+
+	if (!sched_asym_cpucap_active() || cpumask_empty(cpu_lp_mask))
+		return cpu;
+
+	if (guacamole_interaction_active() ||
+	    cpumask_test_cpu(cpu, cpu_lp_mask) ||
+	    uclamp_eff_value(p, UCLAMP_MIN) != 0)
+		return cpu;
+
+	p_util = max(rt_task_util_est(p), cpu_util_rt(cpu_rq(cpu)));
+	if (p_util > 200)
+		return cpu;
+
+	for_each_cpu_and(s_cpu, cpu_lp_mask, cpu_active_mask) {
+		struct rq *s_rq;
+		unsigned long s_util;
+
+		if (!cpumask_test_cpu(s_cpu, p->cpus_ptr))
+			continue;
+		if (cpu_busy_with_softirqs(s_cpu))
+			continue;
+
+		s_rq = cpu_rq(s_cpu);
+		if (p->prio >= s_rq->rt.highest_prio.curr)
+			continue;
+
+		if (available_idle_cpu(s_cpu))
+			return s_cpu;
+
+		if (rt_task(READ_ONCE(s_rq->donor)))
+			continue;
+
+		s_util = cpu_util_cfs(s_cpu) + cpu_util_rt(s_rq);
+		if (s_util + p_util <= 256 && s_util < best_util) {
+			best_util = s_util;
+			best_cpu = s_cpu;
+		}
+	}
+
+	return best_cpu >= 0 ? best_cpu : cpu;
+}
+
 static int
 select_task_rq_rt(struct task_struct *p, int cpu, int flags)
 {
@@ -1639,6 +1697,8 @@ select_task_rq_rt(struct task_struct *p, int cpu, int flags)
 		    p->prio < cpu_rq(target)->rt.highest_prio.curr)
 			cpu = target;
 	}
+
+	cpu = select_silver_rt_cpu(p, cpu);
 
 out_unlock:
 	rcu_read_unlock();
