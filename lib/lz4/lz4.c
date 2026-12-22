@@ -1,1491 +1,1413 @@
+// SPDX-License-Identifier: BSD-2-Clause
 /*
-   LZ4 - Fast LZ compression algorithm
-   Copyright (c) Yann Collet. All rights reserved.
-
-   BSD 2-Clause License (http://www.opensource.org/licenses/bsd-license.php)
-
-   Redistribution and use in source and binary forms, with or without
-   modification, are permitted provided that the following conditions are
-   met:
-
-       * Redistributions of source code must retain the above copyright
-   notice, this list of conditions and the following disclaimer.
-       * Redistributions in binary form must reproduce the above
-   copyright notice, this list of conditions and the following disclaimer
-   in the documentation and/or other materials provided with the
-   distribution.
-
-   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-   "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-   LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-   A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-   OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-   SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-   LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-   DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
-   THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-   (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-   You can contact the author at :
-    - LZ4 homepage : http://www.lz4.org
-    - LZ4 source repository : https://github.com/lz4/lz4
-*/
-
-/*-************************************
-*  Tuning parameters
-**************************************/
-/*
- * LZ4_HEAPMODE :
- * Select how stateless compression functions like `LZ4_compress_default()`
- * allocate memory for their hash table,
- * in memory stack (0:default, fastest), or in memory heap (1:requires malloc()).
+ * LZ4 - Fast LZ compression algorithm
+ * Copyright (c) Yann Collet. All rights reserved.
  */
+
 #ifndef LZ4_HEAPMODE
-#  define LZ4_HEAPMODE 0
-#endif
-
-
-/*-************************************
-*  CPU Feature Detection
-**************************************/
-/* LZ4_FORCE_MEMORY_ACCESS
- * By default, access to unaligned memory is controlled by `memcpy()`, which is safe and portable.
- * Unfortunately, on some target/compiler combinations, the generated assembly is sub-optimal.
- * The below switch allow to select different access method for improved performance.
- * Method 0 (default) : use `memcpy()`. Safe and portable.
- * Method 1 : `__packed` statement. It depends on compiler extension (ie, not portable).
- *            This method is safe if your compiler supports it, and *generally* as fast or faster than `memcpy`.
- * Method 2 : direct access. This method is portable but violate C standard.
- *            It can generate buggy code on targets which assembly generation depends on alignment.
- *            But in some circumstances, it's the only known way to get the most performance (ie GCC + ARMv6)
- * See https://fastcompression.blogspot.fr/2015/08/accessing-unaligned-memory.html for details.
- * Prefer these methods in priority order (0 > 1 > 2)
- */
-#ifndef LZ4_FORCE_MEMORY_ACCESS   /* can be defined externally */
-#  if defined(__GNUC__) && \
-  ( defined(__ARM_ARCH_6__) || defined(__ARM_ARCH_6J__) || defined(__ARM_ARCH_6K__) \
-  || defined(__ARM_ARCH_6Z__) || defined(__ARM_ARCH_6ZK__) || defined(__ARM_ARCH_6T2__) \
-  || (defined(__riscv) && defined(__riscv_zicclsm)) )
-#    define LZ4_FORCE_MEMORY_ACCESS 2
-#  elif (defined(__INTEL_COMPILER) && !defined(_WIN32)) || defined(__GNUC__) || defined(_MSC_VER)
-#    define LZ4_FORCE_MEMORY_ACCESS 1
-#  endif
+#define LZ4_HEAPMODE 0
 #endif
 
 /*
- * LZ4_FORCE_SW_BITCOUNT
- * Define this parameter if your target system or compiler does not support hardware bit count
+ * LZ4_FORCE_MEMORY_ACCESS:
+ * Method 0: memcpy() (safe and portable)
+ * Method 1: __packed structs (safe on GCC/Clang, fast)
+ * Method 2: direct unaligned casts
  */
-#if defined(_MSC_VER) && defined(_WIN32_WCE)   /* Visual Studio for WinCE doesn't support Hardware bit count */
-#  undef  LZ4_FORCE_SW_BITCOUNT  /* avoid double def */
-#  define LZ4_FORCE_SW_BITCOUNT
+#ifndef LZ4_FORCE_MEMORY_ACCESS
+#if defined(__GNUC__) &&                                                                       \
+	(defined(__ARM_ARCH_6__) || defined(__ARM_ARCH_6J__) || defined(__ARM_ARCH_6K__) ||    \
+	 defined(__ARM_ARCH_6Z__) || defined(__ARM_ARCH_6ZK__) || defined(__ARM_ARCH_6T2__) || \
+	 (defined(__riscv) && defined(__riscv_zicclsm)))
+#define LZ4_FORCE_MEMORY_ACCESS 2
+#elif defined(__GNUC__) || defined(__clang__)
+#define LZ4_FORCE_MEMORY_ACCESS 1
+#endif
 #endif
 
-
-
-/*-************************************
-*  Dependency
-**************************************/
-/*
- * LZ4_SRC_INCLUDED:
- * Amalgamation flag, whether lz4.c is included
- */
 #ifndef LZ4_SRC_INCLUDED
-#  define LZ4_SRC_INCLUDED 1
-#endif
-
-#ifndef LZ4_DISABLE_DEPRECATE_WARNINGS
-#  define LZ4_DISABLE_DEPRECATE_WARNINGS /* due to LZ4_decompress_safe_withPrefix64k */
+#define LZ4_SRC_INCLUDED 1
 #endif
 
 #ifndef LZ4_STATIC_LINKING_ONLY
-#  define LZ4_STATIC_LINKING_ONLY
+#define LZ4_STATIC_LINKING_ONLY
 #endif
 #include "lz4.h"
-/* see also "memory routines" below */
 
-
-/*-************************************
-*  Compiler Options
-**************************************/
-#if defined(_MSC_VER) && (_MSC_VER >= 1400)  /* Visual Studio 2005+ */
-#  include <intrin.h>               /* only present in VS2005+ */
-#  pragma warning(disable : 4127)   /* disable: C4127: conditional expression is constant */
-#  pragma warning(disable : 6237)   /* disable: C6237: conditional expression is always 0 */
-#  pragma warning(disable : 6239)   /* disable: C6239: (<non-zero constant> && <expression>) always evaluates to the result of <expression> */
-#  pragma warning(disable : 6240)   /* disable: C6240: (<expression> && <non-zero constant>) always evaluates to the result of <expression> */
-#  pragma warning(disable : 6326)   /* disable: C6326: Potential comparison of a constant with another constant */
-#endif  /* _MSC_VER */
-
-#ifndef LZ4_FORCE_INLINE
-#  if defined (_MSC_VER) && !defined (__clang__)    /* MSVC */
-#    define LZ4_FORCE_INLINE static __forceinline
-#  else
-#    if defined (__cplusplus) || defined (__STDC_VERSION__) && __STDC_VERSION__ >= 199901L   /* C99 */
-#      if defined (__GNUC__) || defined (__clang__)
-#        define LZ4_FORCE_INLINE static inline __attribute__((always_inline))
-#      else
-#        define LZ4_FORCE_INLINE static inline
-#      endif
-#    else
-#      define LZ4_FORCE_INLINE static
-#    endif /* __STDC_VERSION__ */
-#  endif  /* _MSC_VER */
-#endif /* LZ4_FORCE_INLINE */
-
-/* LZ4_FORCE_NOINLINE : keeps a rarely used function out of its callers' hot loops */
-#ifndef LZ4_FORCE_NOINLINE
-#  if defined(_MSC_VER)
-#    define LZ4_FORCE_NOINLINE static __declspec(noinline)
-#  elif defined(__GNUC__) || defined(__clang__)
-#    define LZ4_FORCE_NOINLINE static __attribute__((noinline))
-#  else
-#    define LZ4_FORCE_NOINLINE static
-#  endif
+#ifndef LZ4_ALIGN_TEST
+#define LZ4_ALIGN_TEST 1
 #endif
 
-/* LZ4_FORCE_O2 and LZ4_FORCE_INLINE
- * gcc on ppc64le generates an unrolled SIMDized loop for LZ4_wildCopy8,
- * together with a simple 8-byte copy loop as a fall-back path.
- * However, this optimization hurts the decompression speed by >30%,
- * because the execution does not go to the optimized loop
- * for typical compressible data, and all of the preamble checks
- * before going to the fall-back path become useless overhead.
- * This optimization happens only with the -O3 flag, and -O2 generates
- * a simple 8-byte copy loop.
- * With gcc on ppc64le, all of the LZ4_decompress_* and LZ4_wildCopy8
- * functions are annotated with __attribute__((optimize("O2"))),
- * and also LZ4_wildCopy8 is forcibly inlined, so that the O2 attribute
- * of LZ4_wildCopy8 does not affect the compression speed.
- */
-#if defined(__PPC64__) && defined(__LITTLE_ENDIAN__) && defined(__GNUC__) && !defined(__clang__)
-#  define LZ4_FORCE_O2  __attribute__((optimize("O2")))
-#  undef LZ4_FORCE_INLINE
-#  define LZ4_FORCE_INLINE  static __inline __attribute__((optimize("O2"),always_inline))
-#else
-#  define LZ4_FORCE_O2
-#endif
+#define MEM_INIT(p, v, s) LZ4_memset((p), (v), (s))
 
-#if (defined(__GNUC__) && (__GNUC__ >= 3)) || (defined(__INTEL_COMPILER) && (__INTEL_COMPILER >= 800)) || defined(__clang__)
-#  define expect(expr,value)    (__builtin_expect ((expr),(value)) )
-#else
-#  define expect(expr,value)    (expr)
-#endif
-
-/* Should the alignment test prove unreliable, for some reason,
- * it can be disabled by setting LZ4_ALIGN_TEST to 0 */
-#ifndef LZ4_ALIGN_TEST  /* can be externally provided */
-# define LZ4_ALIGN_TEST 1
-#endif
-
-
-/*-************************************
-*  Memory routines
-**************************************/
-
-#if ! LZ4_FREESTANDING
-#  include <linux/string.h>   /* memset, memcpy */
-#endif
-#if !defined(LZ4_memset)
-#  define LZ4_memset(p,v,s) memset((p),(v),(s))
-#endif
-#define MEM_INIT(p,v,s)   LZ4_memset((p),(v),(s))
-
-
-/*-************************************
-*  Common Constants
-**************************************/
+/* Common Constants */
 #define MINMATCH 4
-
 #define WILDCOPYLENGTH 8
-#define LASTLITERALS   5   /* see ../doc/lz4_Block_format.md#parsing-restrictions */
-#define MFLIMIT       12   /* see ../doc/lz4_Block_format.md#parsing-restrictions */
-#define MATCH_SAFEGUARD_DISTANCE  ((2*WILDCOPYLENGTH) - MINMATCH)   /* ensure it's possible to write 2 x wildcopyLength without overflowing output buffer */
+#define LASTLITERALS 5
+#define MFLIMIT 12
+#define MATCH_SAFEGUARD_DISTANCE ((2 * WILDCOPYLENGTH) - MINMATCH)
 #define FASTLOOP_SAFE_DISTANCE 64
-static const int LZ4_minLength = (MFLIMIT+1);
 
-#define KB *(1 <<10)
-#define MB *(1 <<20)
-#define GB *(1U<<30)
+static const int lz4_min_length = MFLIMIT + 1;
+
+#define LZ4_64K (64 * 1024)
+#define LZ4_32K (32 * 1024)
+#define LZ4_4K (4 * 1024)
+#define LZ4_1G BIT(30)
+#define LZ4_2G (2U << 30)
 
 #define LZ4_DISTANCE_ABSOLUTE_MAX 65535
-#if (LZ4_DISTANCE_MAX > LZ4_DISTANCE_ABSOLUTE_MAX)   /* max supported by LZ4 format */
-#  error "LZ4_DISTANCE_MAX is too big : must be <= 65535"
+#if (LZ4_DISTANCE_MAX > LZ4_DISTANCE_ABSOLUTE_MAX)
+#error "LZ4_DISTANCE_MAX is too big: must be <= 65535"
 #endif
 
-#define ML_BITS  4
-#define ML_MASK  ((1U<<ML_BITS)-1)
-#define RUN_BITS (8-ML_BITS)
-#define RUN_MASK ((1U<<RUN_BITS)-1)
+#define ML_BITS 4
+#define ML_MASK ((1U << ML_BITS) - 1)
+#define RUN_BITS (8 - ML_BITS)
+#define RUN_MASK ((1U << RUN_BITS) - 1)
 
+static __always_inline size_t lz4_min_sz(size_t a, size_t b)
+{
+	return a < b ? a : b;
+}
 
-/*-************************************
-*  Error detection
-**************************************/
-#if defined(LZ4_DEBUG) && (LZ4_DEBUG>=1)
-#  include <assert.h>
+static __always_inline int lz4_min_int(int a, int b)
+{
+	return a < b ? a : b;
+}
+
+static int lz4_is_aligned(const void *ptr, size_t alignment)
+{
+	return ((size_t)ptr & (alignment - 1)) == 0;
+}
+
+enum lz4_limited_output_directive {
+	NOT_LIMITED = 0,
+	LIMITED_OUTPUT = 1,
+	FILL_OUTPUT = 2,
+};
+
+static unsigned int lz4_is_little_endian(void)
+{
+	const union {
+		u32 u;
+		u8 c[4];
+	} one = { 1 };
+
+	return one.c[0];
+}
+
+#if defined(LZ4_FORCE_MEMORY_ACCESS) && (LZ4_FORCE_MEMORY_ACCESS == 2)
+
+static u16 lz4_read16(const void *mem_ptr)
+{
+	return *(const u16 *)mem_ptr;
+}
+
+static u32 lz4_read32(const void *mem_ptr)
+{
+	return *(const u32 *)mem_ptr;
+}
+
+static size_t lz4_read_arch(const void *mem_ptr)
+{
+	return *(const size_t *)mem_ptr;
+}
+
+static void lz4_write16(void *mem_ptr, u16 value)
+{
+	*(u16 *)mem_ptr = value;
+}
+
+static void lz4_write32(void *mem_ptr, u32 value)
+{
+	*(u32 *)mem_ptr = value;
+}
+
+#elif defined(LZ4_FORCE_MEMORY_ACCESS) && (LZ4_FORCE_MEMORY_ACCESS == 1)
+
+struct lz4_unalign16 {
+	u16 v;
+} __packed;
+
+struct lz4_unalign32 {
+	u32 v;
+} __packed;
+
+struct lz4_unalign_st {
+	size_t v;
+} __packed;
+
+static u16 lz4_read16(const void *ptr)
+{
+	return ((const struct lz4_unalign16 *)ptr)->v;
+}
+
+static u32 lz4_read32(const void *ptr)
+{
+	return ((const struct lz4_unalign32 *)ptr)->v;
+}
+
+static size_t lz4_read_arch(const void *ptr)
+{
+	return ((const struct lz4_unalign_st *)ptr)->v;
+}
+
+static void lz4_write16(void *mem_ptr, u16 value)
+{
+	((struct lz4_unalign16 *)mem_ptr)->v = value;
+}
+
+static void lz4_write32(void *mem_ptr, u32 value)
+{
+	((struct lz4_unalign32 *)mem_ptr)->v = value;
+}
+
 #else
-#  ifndef assert
-#    define assert(condition) ((void)0)
-#  endif
-#endif
 
-#define LZ4_STATIC_ASSERT(c)   { enum { LZ4_static_assert = 1/(int)(!!(c)) }; }   /* use after variable declarations */
-
-#if defined(LZ4_DEBUG) && (LZ4_DEBUG>=2)
-#  include <stdio.h>
-   static int g_debuglog_enable = 1;
-#  define DEBUGLOG(l, ...) {                          \
-        if ((g_debuglog_enable) && (l<=LZ4_DEBUG)) {  \
-            fprintf(stderr, __FILE__  " %i: ", __LINE__); \
-            fprintf(stderr, __VA_ARGS__);             \
-            fprintf(stderr, " \n");                   \
-    }   }
-#else
-#  define DEBUGLOG(l, ...) {}    /* disabled */
-#endif
-
-static int LZ4_isAligned(const void* ptr, size_t alignment)
+static u16 lz4_read16(const void *mem_ptr)
 {
-    return ((size_t)ptr & (alignment -1)) == 0;
+	u16 val;
+
+	LZ4_memcpy(&val, mem_ptr, sizeof(val));
+	return val;
 }
 
-
-/*-************************************
-*  Types
-**************************************/
-#include <linux/types.h>
-typedef unsigned char BYTE;
-typedef uint16_t      U16;
-typedef uint32_t      U32;
-typedef  int32_t      S32;
-typedef uint64_t      U64;
-typedef uintptr_t     uptrval;
-
-#if defined(__x86_64__)
-  typedef U64    reg_t;   /* 64-bits in x32 mode */
-#else
-  typedef size_t reg_t;   /* 32-bits in x32 mode */
-#endif
-
-typedef enum {
-    notLimited = 0,
-    limitedOutput = 1,
-    fillOutput = 2
-} limitedOutput_directive;
-
-
-static unsigned LZ4_isLittleEndian(void)
+static u32 lz4_read32(const void *mem_ptr)
 {
-    const union { U32 u; BYTE c[4]; } one = { 1 };   /* don't use static : performance detrimental */
-    return one.c[0];
+	u32 val;
+
+	LZ4_memcpy(&val, mem_ptr, sizeof(val));
+	return val;
 }
 
-#if defined(__GNUC__) || defined(__INTEL_COMPILER)
-#define LZ4_PACK( __Declaration__ ) __Declaration__ __attribute__((__packed__))
-#elif defined(_MSC_VER)
-#define LZ4_PACK( __Declaration__ ) __pragma( pack(push, 1) ) __Declaration__ __pragma( pack(pop))
-#endif
-
-#if defined(LZ4_FORCE_MEMORY_ACCESS) && (LZ4_FORCE_MEMORY_ACCESS==2)
-/* lie to the compiler about data alignment; use with caution */
-
-static U16 LZ4_read16(const void* memPtr) { return *(const U16*) memPtr; }
-static U32 LZ4_read32(const void* memPtr) { return *(const U32*) memPtr; }
-static reg_t LZ4_read_ARCH(const void* memPtr) { return *(const reg_t*) memPtr; }
-
-static void LZ4_write16(void* memPtr, U16 value) { *(U16*)memPtr = value; }
-static void LZ4_write32(void* memPtr, U32 value) { *(U32*)memPtr = value; }
-
-#elif defined(LZ4_FORCE_MEMORY_ACCESS) && (LZ4_FORCE_MEMORY_ACCESS==1)
-
-/* __pack instructions are safer, but compiler specific, hence potentially problematic for some compilers */
-/* currently only defined for gcc and icc */
-LZ4_PACK(typedef struct { U16 u16; }) LZ4_unalign16;
-LZ4_PACK(typedef struct { U32 u32; }) LZ4_unalign32;
-LZ4_PACK(typedef struct { reg_t uArch; }) LZ4_unalignST;
-
-static U16 LZ4_read16(const void* ptr) { return ((const LZ4_unalign16*)ptr)->u16; }
-static U32 LZ4_read32(const void* ptr) { return ((const LZ4_unalign32*)ptr)->u32; }
-static reg_t LZ4_read_ARCH(const void* ptr) { return ((const LZ4_unalignST*)ptr)->uArch; }
-
-static void LZ4_write16(void* memPtr, U16 value) { ((LZ4_unalign16*)memPtr)->u16 = value; }
-static void LZ4_write32(void* memPtr, U32 value) { ((LZ4_unalign32*)memPtr)->u32 = value; }
-
-#else  /* safe and portable access using memcpy() */
-
-static U16 LZ4_read16(const void* memPtr)
+static size_t lz4_read_arch(const void *mem_ptr)
 {
-    U16 val; LZ4_memcpy(&val, memPtr, sizeof(val)); return val;
+	size_t val;
+
+	LZ4_memcpy(&val, mem_ptr, sizeof(val));
+	return val;
 }
 
-static U32 LZ4_read32(const void* memPtr)
+static void lz4_write16(void *mem_ptr, u16 value)
 {
-    U32 val; LZ4_memcpy(&val, memPtr, sizeof(val)); return val;
+	LZ4_memcpy(mem_ptr, &value, sizeof(value));
 }
 
-static reg_t LZ4_read_ARCH(const void* memPtr)
+static void lz4_write32(void *mem_ptr, u32 value)
 {
-    reg_t val; LZ4_memcpy(&val, memPtr, sizeof(val)); return val;
-}
-
-static void LZ4_write16(void* memPtr, U16 value)
-{
-    LZ4_memcpy(memPtr, &value, sizeof(value));
-}
-
-static void LZ4_write32(void* memPtr, U32 value)
-{
-    LZ4_memcpy(memPtr, &value, sizeof(value));
+	LZ4_memcpy(mem_ptr, &value, sizeof(value));
 }
 
 #endif /* LZ4_FORCE_MEMORY_ACCESS */
 
-
-static U16 LZ4_readLE16(const void* memPtr)
+#ifndef LZ4_COMMONDEFS_ONLY
+static u16 lz4_read_le16(const void *mem_ptr)
 {
-    if (LZ4_isLittleEndian()) {
-        return LZ4_read16(memPtr);
-    } else {
-        const BYTE* p = (const BYTE*)memPtr;
-        return (U16)((U16)p[0] | (p[1]<<8));
-    }
-}
+	const u8 *p = (const u8 *)mem_ptr;
 
-#ifdef LZ4_STATIC_LINKING_ONLY_ENDIANNESS_INDEPENDENT_OUTPUT
-static U32 LZ4_readLE32(const void* memPtr)
-{
-    if (LZ4_isLittleEndian()) {
-        return LZ4_read32(memPtr);
-    } else {
-        const BYTE* p = (const BYTE*)memPtr;
-        return (U32)p[0] | (p[1]<<8) | (p[2]<<16) | (p[3]<<24);
-    }
+	if (lz4_is_little_endian())
+		return lz4_read16(mem_ptr);
+	return (u16)((u16)p[0] | (p[1] << 8));
 }
 #endif
 
-static void LZ4_writeLE16(void* memPtr, U16 value)
+static void lz4_write_le16(void *mem_ptr, u16 value)
 {
-    if (LZ4_isLittleEndian()) {
-        LZ4_write16(memPtr, value);
-    } else {
-        BYTE* p = (BYTE*)memPtr;
-        p[0] = (BYTE) value;
-        p[1] = (BYTE)(value>>8);
-    }
+	if (lz4_is_little_endian()) {
+		lz4_write16(mem_ptr, value);
+	} else {
+		u8 *p = (u8 *)mem_ptr;
+
+		p[0] = (u8)value;
+		p[1] = (u8)(value >> 8);
+	}
 }
 
-/* customized variant of memcpy, which can overwrite up to 8 bytes beyond dstEnd */
-LZ4_FORCE_INLINE
-void LZ4_wildCopy8(void* dstPtr, const void* srcPtr, void* dstEnd)
+/* Customized variant of memcpy that may overwrite up to 8 bytes beyond dst_end */
+static __always_inline void lz4_wild_copy8(void *dst_ptr, const void *src_ptr, void *dst_end)
 {
-    BYTE* d = (BYTE*)dstPtr;
-    const BYTE* s = (const BYTE*)srcPtr;
-    BYTE* const e = (BYTE*)dstEnd;
+	u8 *d = (u8 *)dst_ptr;
+	const u8 *s = (const u8 *)src_ptr;
+	u8 *const e = (u8 *)dst_end;
 
-    do { LZ4_memcpy(d,s,8); d+=8; s+=8; } while (d<e);
+	do {
+		LZ4_memcpy(d, s, 8);
+		d += 8;
+		s += 8;
+	} while (d < e);
 }
 
-static const unsigned inc32table[8] = {0, 1, 2,  1,  0,  4, 4, 4};
-static const int      dec64table[8] = {0, 0, 0, -1, -4,  1, 2, 3};
-
+static const unsigned int inc32table[8] = { 0, 1, 2, 1, 0, 4, 4, 4 };
+static const int dec64table[8] = { 0, 0, 0, -1, -4, 1, 2, 3 };
 
 #ifndef LZ4_FAST_DEC_LOOP
-#  if defined __i386__ || defined _M_IX86 || defined __x86_64__ || defined _M_X64
-#    define LZ4_FAST_DEC_LOOP 1
-#  elif defined(__aarch64__)
-#    define LZ4_FAST_DEC_LOOP 1
-#  elif defined(__PPC64__)
-#    define LZ4_FAST_DEC_LOOP 1
-#  elif defined(__riscv) && (__riscv_xlen == 64) && defined(__riscv_misaligned_fast)
-#    define LZ4_FAST_DEC_LOOP 1   /* otherwise, unaligned memcpy() become byte copies, defeating the fast loop */
-#  else
-#    define LZ4_FAST_DEC_LOOP 0
-#  endif
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__PPC64__)
+#define LZ4_FAST_DEC_LOOP 1
+#elif defined(__riscv) && (__riscv_xlen == 64) && defined(__riscv_misaligned_fast)
+#define LZ4_FAST_DEC_LOOP 1
+#else
+#define LZ4_FAST_DEC_LOOP 0
+#endif
 #endif
 
-/* LZ4_memcpy_using_offset_base() :
- * copy a match of length >= MINMATCH (srcPtr + offset == dstPtr, overlap allowed),
- * can overwrite up to 12 bytes beyond dstEnd */
-LZ4_FORCE_INLINE void
-LZ4_memcpy_using_offset_base(BYTE* dstPtr, const BYTE* srcPtr, BYTE* dstEnd, const size_t offset)
+/*
+ * Copy a match of length >= MINMATCH (src_ptr + offset == dst_ptr, overlap
+ * allowed). Can overwrite up to 12 bytes beyond dst_end.
+ */
+static __always_inline void lz4_memcpy_using_offset_base(u8 *dst_ptr, const u8 *src_ptr,
+							 u8 *dst_end, const size_t offset)
 {
-    assert(srcPtr + offset == dstPtr);
-    if (unlikely(offset < 8)) {
-        LZ4_write32(dstPtr, 0);   /* silence an msan warning when offset==0 */
-        dstPtr[0] = srcPtr[0];
-        dstPtr[1] = srcPtr[1];
-        dstPtr[2] = srcPtr[2];
-        dstPtr[3] = srcPtr[3];
-        srcPtr += inc32table[offset];
-        LZ4_memcpy(dstPtr+4, srcPtr, 4);
-        srcPtr -= dec64table[offset];
-    } else {
-        LZ4_memcpy(dstPtr, srcPtr, 8);
-        srcPtr += 8;
-    }
-    dstPtr += 8;
+	if (unlikely(offset < 8)) {
+		lz4_write32(dst_ptr, 0);
+		dst_ptr[0] = src_ptr[0];
+		dst_ptr[1] = src_ptr[1];
+		dst_ptr[2] = src_ptr[2];
+		dst_ptr[3] = src_ptr[3];
+		src_ptr += inc32table[offset];
+		LZ4_memcpy(dst_ptr + 4, src_ptr, 4);
+		src_ptr -= dec64table[offset];
+	} else {
+		LZ4_memcpy(dst_ptr, src_ptr, 8);
+		src_ptr += 8;
+	}
+	dst_ptr += 8;
 
-    /* srcPtr is now at least 8 bytes behind dstPtr */
-    LZ4_memcpy(dstPtr, srcPtr, 8);
-    if (dstEnd > dstPtr + 8) { LZ4_wildCopy8(dstPtr + 8, srcPtr + 8, dstEnd); }
+	/* src_ptr is now at least 8 bytes behind dst_ptr */
+	LZ4_memcpy(dst_ptr, src_ptr, 8);
+	if (dst_end > dst_ptr + 8)
+		lz4_wild_copy8(dst_ptr + 8, src_ptr + 8, dst_end);
 }
-
 
 #if LZ4_FAST_DEC_LOOP
 
-/* LZ4_wildCopy64 is faster on aarch64, x86-64 and ppc64, but not on 32-bit x86.
- * On wasm, it depends on the host cpu (faster on Apple silicon, slower on x86-64) :
- * it's not enabled by default, but can be, with LZ4_FAST_DEC_LOOP, from the build command */
 #ifndef LZ4_WILDCOPY64
-#  if defined(__aarch64__) || defined(__x86_64__) || defined(_M_X64) || defined(__PPC64__)
-#    define LZ4_WILDCOPY64 1
-#  else
-#    define LZ4_WILDCOPY64 0
-#  endif
+#if defined(__aarch64__) || defined(__x86_64__) || defined(__PPC64__)
+#define LZ4_WILDCOPY64 1
+#else
+#define LZ4_WILDCOPY64 0
+#endif
 #endif
 
 #if LZ4_WILDCOPY64
-/* customized variant of memcpy, which can overwrite up to 64 bytes beyond dstEnd */
-LZ4_FORCE_INLINE void
-LZ4_wildCopy64(void* dstPtr, const void* srcPtr, void* dstEnd)
+static __always_inline void lz4_wild_copy64(void *dst_ptr, const void *src_ptr, void *dst_end)
 {
-    BYTE* d = (BYTE*)dstPtr;
-    const BYTE* s = (const BYTE*)srcPtr;
-    BYTE* const e = (BYTE*)dstEnd;
+	u8 *d = (u8 *)dst_ptr;
+	const u8 *s = (const u8 *)src_ptr;
+	u8 *const e = (u8 *)dst_end;
 
-    do { LZ4_memcpy(d,s,64); d+=64; s+=64; } while (d<e);
+	do {
+		LZ4_memcpy(d, s, 64);
+		d += 64;
+		s += 64;
+	} while (d < e);
 }
 #endif
 
-/* customized variant of memcpy, which can overwrite up to 32 bytes beyond dstEnd
- * this version copies two times 16 bytes (instead of one time 32 bytes)
- * because it must be compatible with offsets >= 16. */
-LZ4_FORCE_INLINE void
-LZ4_wildCopy32(void* dstPtr, const void* srcPtr, void* dstEnd)
+/*
+ * Copies two 16-byte chunks instead of one 32-byte chunk so it remains safe
+ * for offsets >= 16.
+ */
+static __always_inline void lz4_wild_copy32(void *dst_ptr, const void *src_ptr, void *dst_end)
 {
-    BYTE* d = (BYTE*)dstPtr;
-    const BYTE* s = (const BYTE*)srcPtr;
-    BYTE* const e = (BYTE*)dstEnd;
+	u8 *d = (u8 *)dst_ptr;
+	const u8 *s = (const u8 *)src_ptr;
+	u8 *const e = (u8 *)dst_end;
 
-    do { LZ4_memcpy(d,s,16); LZ4_memcpy(d+16,s+16,16); d+=32; s+=32; } while (d<e);
+	do {
+		LZ4_memcpy(d, s, 16);
+		LZ4_memcpy(d + 16, s + 16, 16);
+		d += 32;
+		s += 32;
+	} while (d < e);
 }
 
-/* customized variant of memcpy, which can overwrite up to 16 bytes beyond dstEnd,
- * for non-overlapping buffers */
-LZ4_FORCE_INLINE void
-LZ4_wildCopy16(void* dstPtr, const void* srcPtr, void* dstEnd)
+static __always_inline void lz4_wild_copy16(void *dst_ptr, const void *src_ptr, void *dst_end)
 {
-    BYTE* d = (BYTE*)dstPtr;
-    const BYTE* s = (const BYTE*)srcPtr;
-    BYTE* const e = (BYTE*)dstEnd;
+	u8 *d = (u8 *)dst_ptr;
+	const u8 *s = (const u8 *)src_ptr;
+	u8 *const e = (u8 *)dst_end;
 
-    do { LZ4_memcpy(d,s,16); d+=16; s+=16; } while (d<e);
+	do {
+		LZ4_memcpy(d, s, 16);
+		d += 16;
+		s += 16;
+	} while (d < e);
 }
 
-/* LZ4_memcpy_using_offset()  presumes :
- * - dstEnd >= dstPtr + MINMATCH
- * - there is at least 12 bytes available to write after dstEnd */
-LZ4_FORCE_INLINE void
-LZ4_memcpy_using_offset(BYTE* dstPtr, const BYTE* srcPtr, BYTE* dstEnd, const size_t offset)
+static __always_inline void lz4_memcpy_using_offset(u8 *dst_ptr, const u8 *src_ptr, u8 *dst_end,
+						    const size_t offset)
 {
-    BYTE v[8];
+	u8 v[8];
 
-    assert(dstEnd >= dstPtr + MINMATCH);
+	switch (offset) {
+	case 1:
+		MEM_INIT(v, *src_ptr, 8);
+		break;
+	case 2:
+		LZ4_memcpy(v, src_ptr, 2);
+		LZ4_memcpy(&v[2], src_ptr, 2);
+		LZ4_memcpy(&v[4], v, 4);
+		break;
+	case 4:
+		LZ4_memcpy(v, src_ptr, 4);
+		LZ4_memcpy(&v[4], src_ptr, 4);
+		break;
+	default:
+		lz4_memcpy_using_offset_base(dst_ptr, src_ptr, dst_end, offset);
+		return;
+	}
 
-    switch(offset) {
-    case 1:
-        MEM_INIT(v, *srcPtr, 8);
-        break;
-    case 2:
-        LZ4_memcpy(v, srcPtr, 2);
-        LZ4_memcpy(&v[2], srcPtr, 2);
-#if defined(_MSC_VER) && (_MSC_VER <= 1937) /* MSVC 2022 ver 17.7 or earlier */
-#  pragma warning(push)
-#  pragma warning(disable : 6385) /* warning C6385: Reading invalid data from 'v'. */
-#endif
-        LZ4_memcpy(&v[4], v, 4);
-#if defined(_MSC_VER) && (_MSC_VER <= 1937) /* MSVC 2022 ver 17.7 or earlier */
-#  pragma warning(pop)
-#endif
-        break;
-    case 4:
-        LZ4_memcpy(v, srcPtr, 4);
-        LZ4_memcpy(&v[4], srcPtr, 4);
-        break;
-    default:
-        LZ4_memcpy_using_offset_base(dstPtr, srcPtr, dstEnd, offset);
-        return;
-    }
-
-    LZ4_memcpy(dstPtr, v, 8);
-    dstPtr += 8;
-    while (dstPtr < dstEnd) {
-        LZ4_memcpy(dstPtr, v, 8);
-        dstPtr += 8;
-    }
+	LZ4_memcpy(dst_ptr, v, 8);
+	dst_ptr += 8;
+	while (dst_ptr < dst_end) {
+		LZ4_memcpy(dst_ptr, v, 8);
+		dst_ptr += 8;
+	}
 }
 #endif
 
-
-/*-************************************
-*  Common functions
-**************************************/
-static unsigned LZ4_NbCommonBytes (reg_t val)
+static unsigned int lz4_nb_common_bytes(size_t val)
 {
-    assert(val != 0);
-    if (LZ4_isLittleEndian()) {
-        if (sizeof(val) == 8) {
-#       if defined(_MSC_VER) && (_MSC_VER >= 1800) && (defined(_M_AMD64) && !defined(_M_ARM64EC)) && !defined(LZ4_FORCE_SW_BITCOUNT)
-/*-*************************************************************************************************
-* ARM64EC is a Microsoft-designed ARM64 ABI compatible with AMD64 applications on ARM64 Windows 11.
-* The ARM64EC ABI does not support AVX/AVX2/AVX512 instructions, nor their relevant intrinsics
-* including _tzcnt_u64. Therefore, we need to neuter the _tzcnt_u64 code path for ARM64EC.
-****************************************************************************************************/
-#         if defined(__clang__) && (__clang_major__ < 10)
-            /* Avoid undefined clang-cl intrinsics issue.
-             * See https://github.com/lz4/lz4/pull/1017 for details. */
-            return (unsigned)__builtin_ia32_tzcnt_u64(val) >> 3;
-#         else
-            /* x64 CPUS without BMI support interpret `TZCNT` as `REP BSF` */
-            return (unsigned)_tzcnt_u64(val) >> 3;
-#         endif
-#       elif defined(_MSC_VER) && defined(_WIN64) && !defined(LZ4_FORCE_SW_BITCOUNT)
-            unsigned long r = 0;
-            _BitScanForward64(&r, (U64)val);
-            return (unsigned)r >> 3;
-#       elif (defined(__clang__) || (defined(__GNUC__) && ((__GNUC__ > 3) || \
-                            ((__GNUC__ == 3) && (__GNUC_MINOR__ >= 4))))) && \
-                                        !defined(LZ4_FORCE_SW_BITCOUNT)
-            return (unsigned)__builtin_ctzll((U64)val) >> 3;
-#       else
-            const U64 m = 0x0101010101010101ULL;
-            val ^= val - 1;
-            return (unsigned)(((U64)((val & (m - 1)) * m)) >> 56);
-#       endif
-        } else /* 32 bits */ {
-#       if defined(_MSC_VER) && (_MSC_VER >= 1400) && !defined(LZ4_FORCE_SW_BITCOUNT)
-            unsigned long r;
-            _BitScanForward(&r, (U32)val);
-            return (unsigned)r >> 3;
-#       elif (defined(__clang__) || (defined(__GNUC__) && ((__GNUC__ > 3) || \
-                            ((__GNUC__ == 3) && (__GNUC_MINOR__ >= 4))))) && \
-                        !defined(__TINYC__) && !defined(LZ4_FORCE_SW_BITCOUNT)
-            return (unsigned)__builtin_ctz((U32)val) >> 3;
-#       else
-            const U32 m = 0x01010101;
-            return (unsigned)((((val - 1) ^ val) & (m - 1)) * m) >> 24;
-#       endif
-        }
-    } else   /* Big Endian CPU */ {
-        if (sizeof(val)==8) {
-#       if (defined(__clang__) || (defined(__GNUC__) && ((__GNUC__ > 3) || \
-                            ((__GNUC__ == 3) && (__GNUC_MINOR__ >= 4))))) && \
-                        !defined(__TINYC__) && !defined(LZ4_FORCE_SW_BITCOUNT)
-            return (unsigned)__builtin_clzll((U64)val) >> 3;
-#       else
-#if 1
-            /* this method is probably faster,
-             * but adds a 128 bytes lookup table */
-            static const unsigned char ctz7_tab[128] = {
-                7, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0,
-                4, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0,
-                5, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0,
-                4, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0,
-                6, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0,
-                4, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0,
-                5, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0,
-                4, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0,
-            };
-            U64 const mask = 0x0101010101010101ULL;
-            U64 const t = (((val >> 8) - mask) | val) & mask;
-            return ctz7_tab[(t * 0x0080402010080402ULL) >> 57];
-#else
-            /* this method doesn't consume memory space like the previous one,
-             * but it contains several branches,
-             * that may end up slowing execution */
-            static const U32 by32 = sizeof(val)*4;  /* 32 on 64 bits (goal), 16 on 32 bits.
-            Just to avoid some static analyzer complaining about shift by 32 on 32-bits target.
-            Note that this code path is never triggered in 32-bits mode. */
-            unsigned r;
-            if (!(val>>by32)) { r=4; } else { r=0; val>>=by32; }
-            if (!(val>>16)) { r+=2; val>>=8; } else { val>>=24; }
-            r += (!val);
-            return r;
-#endif
-#       endif
-        } else /* 32 bits */ {
-#       if (defined(__clang__) || (defined(__GNUC__) && ((__GNUC__ > 3) || \
-                            ((__GNUC__ == 3) && (__GNUC_MINOR__ >= 4))))) && \
-                                        !defined(LZ4_FORCE_SW_BITCOUNT)
-            return (unsigned)__builtin_clz((U32)val) >> 3;
-#       else
-            val >>= 8;
-            val = ((((val + 0x00FFFF00) | 0x00FFFFFF) + val) |
-              (val + 0x00FF0000)) >> 24;
-            return (unsigned)val ^ 3;
-#       endif
-        }
-    }
+	if (lz4_is_little_endian()) {
+		if (sizeof(val) == 8)
+			return (unsigned int)__builtin_ctzll((u64)val) >> 3;
+		return (unsigned int)__builtin_ctz((u32)val) >> 3;
+	}
+
+	if (sizeof(val) == 8)
+		return (unsigned int)__builtin_clzll((u64)val) >> 3;
+	return (unsigned int)__builtin_clz((u32)val) >> 3;
 }
 
+#define STEPSIZE sizeof(size_t)
 
-#define STEPSIZE sizeof(reg_t)
-LZ4_FORCE_INLINE
-unsigned LZ4_count(const BYTE* pIn, const BYTE* pMatch, const BYTE* pInLimit)
+static __always_inline unsigned int lz4_count(const u8 *p_in, const u8 *p_match,
+					      const u8 *p_in_limit)
 {
-    const BYTE* const pStart = pIn;
+	const u8 *const p_start = p_in;
 
-    if (likely(pIn < pInLimit-(STEPSIZE-1))) {
-        reg_t const diff = LZ4_read_ARCH(pMatch) ^ LZ4_read_ARCH(pIn);
-        if (!diff) {
-            pIn+=STEPSIZE; pMatch+=STEPSIZE;
-        } else {
-            return LZ4_NbCommonBytes(diff);
-    }   }
+	if (likely(p_in < p_in_limit - (STEPSIZE - 1))) {
+		const size_t diff = lz4_read_arch(p_match) ^ lz4_read_arch(p_in);
 
-    while (likely(pIn < pInLimit-(STEPSIZE-1))) {
-        reg_t const diff = LZ4_read_ARCH(pMatch) ^ LZ4_read_ARCH(pIn);
-        if (!diff) { pIn+=STEPSIZE; pMatch+=STEPSIZE; continue; }
-        pIn += LZ4_NbCommonBytes(diff);
-        return (unsigned)(pIn - pStart);
-    }
+		if (!diff) {
+			p_in += STEPSIZE;
+			p_match += STEPSIZE;
+		} else {
+			return lz4_nb_common_bytes(diff);
+		}
+	}
 
-    if ((STEPSIZE==8) && (pIn<(pInLimit-3)) && (LZ4_read32(pMatch) == LZ4_read32(pIn))) { pIn+=4; pMatch+=4; }
-    if ((pIn<(pInLimit-1)) && (LZ4_read16(pMatch) == LZ4_read16(pIn))) { pIn+=2; pMatch+=2; }
-    if ((pIn<pInLimit) && (*pMatch == *pIn)) pIn++;
-    return (unsigned)(pIn - pStart);
+	while (likely(p_in < p_in_limit - (STEPSIZE - 1))) {
+		const size_t diff = lz4_read_arch(p_match) ^ lz4_read_arch(p_in);
+
+		if (!diff) {
+			p_in += STEPSIZE;
+			p_match += STEPSIZE;
+			continue;
+		}
+		p_in += lz4_nb_common_bytes(diff);
+		return (unsigned int)(p_in - p_start);
+	}
+
+	if (STEPSIZE == 8 && p_in < p_in_limit - 3 && lz4_read32(p_match) == lz4_read32(p_in)) {
+		p_in += 4;
+		p_match += 4;
+	}
+	if (p_in < p_in_limit - 1 && lz4_read16(p_match) == lz4_read16(p_in)) {
+		p_in += 2;
+		p_match += 2;
+	}
+	if (p_in < p_in_limit && *p_match == *p_in)
+		p_in++;
+	return (unsigned int)(p_in - p_start);
 }
-
 
 #ifndef LZ4_COMMONDEFS_ONLY
-/*-************************************
-*  Local Constants
-**************************************/
-static const int LZ4_64Klimit = ((64 KB) + (MFLIMIT-1));
-static const U32 LZ4_skipTrigger = 6;  /* Increase this value ==> compression run slower on incompressible data */
+int LZ4_compressBound(int isize)
+{
+	return (unsigned int)isize > (unsigned int)LZ4_MAX_INPUT_SIZE ?
+		       0 :
+		       isize + (isize / 255) + 16;
+}
 
+/* Local Constants */
+static const int lz4_64k_limit = ((LZ4_64K) + (MFLIMIT - 1));
+static const u32 lz4_skip_trigger =
+	6; /* Increase this value ==> compression run slower on incompressible data */
 
-/*-************************************
-*  Local Structures and types
-**************************************/
-typedef enum { clearedTable = 0, byPtr, byU32, byU16 } tableType_t;
+/* Local Structures and types */
+enum lz4_table_type { CLEARED_TABLE = 0, BY_PTR, BY_U32, BY_U16 };
 
-/**
+/*
  * This enum distinguishes several different modes of accessing previous
  * content in the stream.
  *
  * - noDict        : There is no preceding content.
- * - withPrefix64k : Table entries up to ctx->dictSize before the current blob
- *                   blob being compressed are valid and refer to the preceding
- *                   content (of length ctx->dictSize), which is available
- *                   contiguously preceding in memory the content currently
- *                   being compressed.
+ * - withPrefix64k : Table entries up to ctx->dictSize before the current
+ * blob being compressed are valid and refer to the preceding
+ * content (of length ctx->dictSize), which is available
+ * contiguously preceding in memory the content currently
+ * being compressed.
  * - usingExtDict  : Like withPrefix64k, but the preceding content is somewhere
- *                   else in memory, starting at ctx->dictionary with length
- *                   ctx->dictSize.
+ * else in memory, starting at ctx->dictionary with length
+ * ctx->dictSize.
  * - usingDictCtx  : Everything concerning the preceding content is
- *                   in a separate context, pointed to by ctx->dictCtx.
- *                   ctx->dictionary, ctx->dictSize, and table entries
- *                   in the current context that refer to positions
- *                   preceding the beginning of the current compression are
- *                   ignored. Instead, ctx->dictCtx->dictionary and ctx->dictCtx
- *                   ->dictSize describe the location and size of the preceding
- *                   content, and matches are found by looking in the ctx
- *                   ->dictCtx->hashTable.
+ * in a separate context, pointed to by ctx->dictCtx.
+ * ctx->dictionary, ctx->dictSize, and table entries
+ * in the current context that refer to positions
+ * preceding the beginning of the current compression are
+ * ignored. Instead, ctx->dictCtx->dictionary and ctx->dictCtx
+ * ->dictSize describe the location and size of the preceding
+ * content, and matches are found by looking in the ctx
+ * ->dictCtx->hashTable.
  */
-typedef enum { noDict = 0, withPrefix64k, usingExtDict, usingDictCtx } dict_directive;
-typedef enum { noDictIssue = 0, dictSmall } dictIssue_directive;
+enum lz4_dict_directive { NO_DICT = 0, WITH_PREFIX_64K, USING_EXT_DICT, USING_DICT_CTX };
+enum lz4_dict_issue_directive { NO_DICT_ISSUE = 0, DICT_SMALL };
 
-
-/*-************************************
-*  Local Utils
-**************************************/
-int LZ4_versionNumber (void) { return LZ4_VERSION_NUMBER; }
-const char* LZ4_versionString(void) { return LZ4_VERSION_STRING; }
-int LZ4_compressBound(int isize)  { return LZ4_COMPRESSBOUND(isize); }
-int LZ4_sizeofState(void) { return sizeof(LZ4_stream_t); }
-
-
-/*-****************************************
-*  Internal Definitions, used only in Tests
-*******************************************/
-#if defined (__cplusplus)
-extern "C" {
-#endif
-
-int LZ4_compress_forceExtDict (LZ4_stream_t* LZ4_dict, const char* source, char* dest, int srcSize);
-
-int LZ4_decompress_safe_forceExtDict(const char* source, char* dest,
-                                     int compressedSize, int maxOutputSize,
-                                     const void* dictStart, size_t dictSize);
-int LZ4_decompress_safe_partial_forceExtDict(const char* source, char* dest,
-                                     int compressedSize, int targetOutputSize, int dstCapacity,
-                                     const void* dictStart, size_t dictSize);
-#if defined (__cplusplus)
-}
-#endif
-
-
-/*-****************************************
-*  Obsolete functions, removed from lz4.h (v1.11.0)
-*  still exported, for programs linked to previous versions
-*******************************************/
-#if defined (__cplusplus)
-extern "C" {
-#endif
-
-LZ4LIB_API int LZ4_compress (const char* src, char* dest, int srcSize);
-LZ4LIB_API int LZ4_compress_limitedOutput (const char* src, char* dest, int srcSize, int maxOutputSize);
-LZ4LIB_API int LZ4_compress_withState (void* state, const char* source, char* dest, int inputSize);
-LZ4LIB_API int LZ4_compress_limitedOutput_withState (void* state, const char* source, char* dest, int inputSize, int maxOutputSize);
-LZ4LIB_API int LZ4_compress_continue (LZ4_stream_t* LZ4_streamPtr, const char* source, char* dest, int inputSize);
-LZ4LIB_API int LZ4_compress_limitedOutput_continue (LZ4_stream_t* LZ4_streamPtr, const char* source, char* dest, int inputSize, int maxOutputSize);
-LZ4LIB_API int LZ4_uncompress (const char* source, char* dest, int outputSize);
-LZ4LIB_API int LZ4_uncompress_unknownOutputSize (const char* source, char* dest, int isize, int maxOutputSize);
-LZ4LIB_API void* LZ4_create (char* inputBuffer);
-LZ4LIB_API int   LZ4_sizeofStreamState(void);
-LZ4LIB_API int   LZ4_resetStreamState(void* state, char* inputBuffer);
-LZ4LIB_API char* LZ4_slideInputBuffer (void* state);
-LZ4LIB_API int LZ4_decompress_safe_withPrefix64k (const char* src, char* dst, int compressedSize, int maxDstSize);
-LZ4LIB_API int LZ4_decompress_fast_withPrefix64k (const char* src, char* dst, int originalSize);
-
-#if defined (__cplusplus)
-}
-#endif
-
-/*-******************************
-*  Compression functions
-********************************/
-LZ4_FORCE_INLINE U32 LZ4_hash4(U32 sequence, tableType_t const tableType)
+/* Compression functions */
+static __always_inline u32 lz4_hash4(u32 sequence, enum lz4_table_type const table_type)
 {
-    const U32 hashLog = (tableType == byU16) ? LZ4_HASHLOG+1 : LZ4_HASHLOG;
-    return ((sequence * 2654435761U) >> ((MINMATCH*8)-hashLog));
+	const u32 hash_log = (table_type == BY_U16) ? LZ4_HASHLOG + 1 : LZ4_HASHLOG;
+
+	return ((sequence * 2654435761U) >> ((MINMATCH * 8) - hash_log));
 }
 
-LZ4_FORCE_INLINE U32 LZ4_hash5(U64 sequence, tableType_t const tableType)
+static __always_inline u32 lz4_hash5(u64 sequence, enum lz4_table_type const table_type)
 {
-    const U32 hashLog = (tableType == byU16) ? LZ4_HASHLOG+1 : LZ4_HASHLOG;
-    if (LZ4_isLittleEndian()) {
-        const U64 prime5bytes = 889523592379ULL;
-        return (U32)(((sequence << 24) * prime5bytes) >> (64 - hashLog));
-    } else {
-        const U64 prime8bytes = 11400714785074694791ULL;
-        return (U32)(((sequence >> 24) * prime8bytes) >> (64 - hashLog));
-    }
+	const u32 hash_log = (table_type == BY_U16) ? LZ4_HASHLOG + 1 : LZ4_HASHLOG;
+
+	{
+		const u64 prime8bytes = 11400714785074694791ULL;
+
+		if (lz4_is_little_endian()) {
+			const u64 prime5bytes = 889523592379ULL;
+
+			return (u32)(((sequence << 24) * prime5bytes) >> (64 - hash_log));
+		}
+		return (u32)(((sequence >> 24) * prime8bytes) >> (64 - hash_log));
+	}
 }
 
-LZ4_FORCE_INLINE U32 LZ4_hashPosition(const void* const p, tableType_t const tableType)
+static __always_inline u32 lz4_hash_position(const void *const p,
+					     enum lz4_table_type const table_type)
 {
-    if ((sizeof(reg_t)==8) && (tableType != byU16)) return LZ4_hash5(LZ4_read_ARCH(p), tableType);
+	if ((sizeof(size_t) == 8) && table_type != BY_U16)
+		return lz4_hash5(lz4_read_arch(p), table_type);
 
 #ifdef LZ4_STATIC_LINKING_ONLY_ENDIANNESS_INDEPENDENT_OUTPUT
-    return LZ4_hash4(LZ4_readLE32(p), tableType);
+	return lz4_hash4(lz4_read_le32(p), table_type);
 #else
-    return LZ4_hash4(LZ4_read32(p), tableType);
+	return lz4_hash4(lz4_read32(p), table_type);
 #endif
 }
 
-LZ4_FORCE_INLINE void LZ4_clearHash(U32 h, void* tableBase, tableType_t const tableType)
+static __always_inline void lz4_clear_hash(u32 h, void *table_base,
+					   enum lz4_table_type const table_type)
 {
-    switch (tableType)
-    {
-    default: /* fallthrough */
-    case clearedTable: { /* illegal! */ assert(0); return; }
-    case byPtr: { const BYTE** hashTable = (const BYTE**)tableBase; hashTable[h] = NULL; return; }
-    case byU32: { U32* hashTable = (U32*) tableBase; hashTable[h] = 0; return; }
-    case byU16: { U16* hashTable = (U16*) tableBase; hashTable[h] = 0; return; }
-    }
+	switch (table_type) {
+	default:
+		fallthrough;
+	case CLEARED_TABLE: { /* illegal! */
+		return;
+	}
+	case BY_PTR: {
+		const u8 **hash_table = (const u8 **)table_base;
+
+		hash_table[h] = NULL;
+		return;
+	}
+	case BY_U32: {
+		u32 *hash_table = (u32 *)table_base;
+
+		hash_table[h] = 0;
+		return;
+	}
+	case BY_U16: {
+		u16 *hash_table = (u16 *)table_base;
+
+		hash_table[h] = 0;
+		return;
+	}
+	}
 }
 
-LZ4_FORCE_INLINE void LZ4_putIndexOnHash(U32 idx, U32 h, void* tableBase, tableType_t const tableType)
+static __always_inline void lz4_clear_hash_range(const u8 *ip, const u8 *filled_ip,
+						 void *table_base,
+						 enum lz4_table_type table_type)
 {
-    switch (tableType)
-    {
-    default: /* fallthrough */
-    case clearedTable: /* fallthrough */
-    case byPtr: { /* illegal! */ assert(0); return; }
-    case byU32: { U32* hashTable = (U32*) tableBase; hashTable[h] = idx; return; }
-    case byU16: { U16* hashTable = (U16*) tableBase; assert(idx < 65536); hashTable[h] = (U16)idx; return; }
-    }
+	const u8 *ptr;
+
+	for (ptr = ip; ptr <= filled_ip; ++ptr) {
+		u32 const h = lz4_hash_position(ptr, table_type);
+
+		lz4_clear_hash(h, table_base, table_type);
+	}
+}
+
+static __always_inline void lz4_put_index_on_hash(u32 idx, u32 h, void *table_base,
+						  enum lz4_table_type const table_type)
+{
+	switch (table_type) {
+	default:
+		fallthrough;
+	case CLEARED_TABLE:
+		fallthrough;
+	case BY_PTR: { /* illegal! */
+		return;
+	}
+	case BY_U32: {
+		u32 *hash_table = (u32 *)table_base;
+
+		hash_table[h] = idx;
+		return;
+	}
+	case BY_U16: {
+		u16 *hash_table = (u16 *)table_base;
+
+		hash_table[h] = (u16)idx;
+		return;
+	}
+	}
 }
 
 /* LZ4_putPositionOnHash() : only used in byPtr mode */
-LZ4_FORCE_INLINE void LZ4_putPositionOnHash(const BYTE* p, U32 h,
-                                  void* tableBase, tableType_t const tableType)
+static __always_inline void lz4_put_position_on_hash(const u8 *p, u32 h, void *table_base,
+						     enum lz4_table_type const table_type)
 {
-    const BYTE** const hashTable = (const BYTE**)tableBase;
-    assert(tableType == byPtr); (void)tableType;
-    hashTable[h] = p;
+	const u8 **const hash_table = (const u8 **)table_base;
+
+	hash_table[h] = p;
 }
 
-/* LZ4_putPosition() :
- * register position p : by pointer (byPtr), or by index relative to base (byU32, byU16) */
-LZ4_FORCE_INLINE void LZ4_putPosition(const BYTE* p, void* tableBase, tableType_t tableType, const BYTE* base)
+/*
+ * LZ4_putPosition() :
+ * register position p : by pointer (byPtr), or by index relative to base (byU32, byU16)
+ */
+static __always_inline void lz4_put_position(const u8 *p, void *table_base,
+					     enum lz4_table_type table_type, const u8 *base)
 {
-    U32 const h = LZ4_hashPosition(p, tableType);
-    if (tableType == byPtr) {
-        LZ4_putPositionOnHash(p, h, tableBase, byPtr);
-    } else {
-        LZ4_putIndexOnHash((U32)(p - base), h, tableBase, tableType);
-    }
+	u32 const h = lz4_hash_position(p, table_type);
+
+	if (table_type == BY_PTR)
+		lz4_put_position_on_hash(p, h, table_base, BY_PTR);
+	else
+		lz4_put_index_on_hash((u32)(p - base), h, table_base, table_type);
 }
 
-/* LZ4_getIndexOnHash() :
+/*
+ * LZ4_getIndexOnHash() :
  * Index of match position registered in hash table.
  * hash position must be calculated by using base+index, or dictBase+index.
  * Assumption 1 : only valid if tableType == byU32 or byU16.
  * Assumption 2 : h is presumed valid (within limits of hash table)
  */
-LZ4_FORCE_INLINE U32 LZ4_getIndexOnHash(U32 h, const void* tableBase, tableType_t tableType)
+static __always_inline u32 lz4_get_index_on_hash(u32 h, const void *table_base,
+						 enum lz4_table_type table_type)
 {
-    LZ4_STATIC_ASSERT(LZ4_MEMORY_USAGE > 2);
-    if (tableType == byU32) {
-        const U32* const hashTable = (const U32*) tableBase;
-        assert(h < (1U << (LZ4_MEMORY_USAGE-2)));
-        return hashTable[h];
-    }
-    if (tableType == byU16) {
-        const U16* const hashTable = (const U16*) tableBase;
-        assert(h < (1U << (LZ4_MEMORY_USAGE-1)));
-        return hashTable[h];
-    }
-    assert(0); return 0;  /* forbidden case */
+	BUILD_BUG_ON(!(LZ4_MEMORY_USAGE > 2));
+	if (table_type == BY_U32) {
+		const u32 *const hash_table = (const u32 *)table_base;
+
+		return hash_table[h];
+	}
+	if (table_type == BY_U16) {
+		const u16 *const hash_table = (const u16 *)table_base;
+
+		return hash_table[h];
+	}
+	return 0; /* forbidden case */
 }
 
-static const BYTE* LZ4_getPositionOnHash(U32 h, const void* tableBase, tableType_t tableType)
+static const u8 *lz4_get_position_on_hash(u32 h, const void *table_base,
+					  enum lz4_table_type table_type)
 {
-    assert(tableType == byPtr); (void)tableType;
-    { const BYTE* const* hashTable = (const BYTE* const*) tableBase; return hashTable[h]; }
+	{
+		const u8 *const *hash_table = (const u8 *const *)table_base;
+		return hash_table[h];
+	}
 }
 
-/* beyond this input size (1 KB by default),
- * clearing the table is faster than rejecting its stale entries */
-#define LZ4_CLEAR_TABLE_THRESHOLD (LZ4_HASHTABLESIZE / 16)
+/*
+ * beyond this input size (1 KB by default),
+ * clearing the table is faster than rejecting its stale entries
+ */
+#define LZ4_CLEAR_TABLE_THRESHOLD ((int)(LZ4_HASHTABLESIZE / 16))
 
-LZ4_FORCE_INLINE void
-LZ4_prepareTable(LZ4_stream_t_internal* const cctx,
-           const int inputSize,
-           const tableType_t tableType) {
-    /* If the table hasn't been used, it's guaranteed to be zeroed out, and is
-     * therefore safe to use no matter what mode we're in. Otherwise, we figure
-     * out if it's safe to leave as is or whether it needs to be reset.
-     */
-    if ((tableType_t)cctx->tableType != clearedTable) {
-        assert(inputSize >= 0);
-        if ((tableType_t)cctx->tableType != tableType
-          || ((tableType == byU16) && cctx->currentOffset + (unsigned)inputSize >= 0xFFFFU)
-          || ((tableType == byU32) && cctx->currentOffset > 1 GB)
-          || tableType == byPtr
-          || inputSize >= LZ4_CLEAR_TABLE_THRESHOLD)
-        {
-            DEBUGLOG(4, "LZ4_prepareTable: Resetting table in %p", (void*)cctx);
-            MEM_INIT(cctx->hashTable, 0, LZ4_HASHTABLESIZE);
-            cctx->currentOffset = 0;
-            cctx->tableType = (U32)clearedTable;
-        } else {
-            DEBUGLOG(4, "LZ4_prepareTable: Re-use hash table (no reset)");
-        }
-    }
+static __always_inline void lz4_prepare_table(struct lz4_stream_internal *const cctx,
+					      const int input_size,
+					      const enum lz4_table_type table_type)
+{
+	/*
+	 * If the table hasn't been used, it's guaranteed to be zeroed out, and is
+	 * therefore safe to use no matter what mode we're in. Otherwise, we figure
+	 * out if it's safe to leave as is or whether it needs to be reset.
+	 */
+	if ((enum lz4_table_type)cctx->table_type != CLEARED_TABLE) {
+		if ((enum lz4_table_type)cctx->table_type != table_type ||
+		    (table_type == BY_U16 &&
+		     cctx->current_offset + (unsigned int)input_size >= 0xFFFFU) ||
+		    (table_type == BY_U32 && cctx->current_offset > LZ4_1G) ||
+		    table_type == BY_PTR || input_size >= LZ4_CLEAR_TABLE_THRESHOLD) {
+			MEM_INIT(cctx->hash_table, 0, LZ4_HASHTABLESIZE);
+			cctx->current_offset = 0;
+			cctx->table_type = (u32)CLEARED_TABLE;
+		} else {
+		}
+	}
 
-    /* Adding a gap, so all previous entries are > LZ4_DISTANCE_MAX back,
-     * is faster than compressing without a gap.
-     * However, compressing with currentOffset == 0 is faster still,
-     * so we preserve that case.
-     */
-    if (cctx->currentOffset != 0 && tableType == byU32) {
-        DEBUGLOG(5, "LZ4_prepareTable: adding 64KB to currentOffset");
-        cctx->currentOffset += 64 KB;
-    }
+	/*
+	 * Adding a gap, so all previous entries are > LZ4_DISTANCE_MAX back,
+	 * is faster than compressing without a gap.
+	 * However, compressing with currentOffset == 0 is faster still,
+	 * so we preserve that case.
+	 */
+	if (cctx->current_offset != 0 && table_type == BY_U32)
+		cctx->current_offset += LZ4_64K;
 
-    /* Finally, clear history */
-    cctx->dictCtx = NULL;
-    cctx->dictionary = NULL;
-    cctx->dictSize = 0;
+	/* Finally, clear history */
+	cctx->dict_ctx = NULL;
+	cctx->dictionary = NULL;
+	cctx->dict_size = 0;
 }
 
 /* LZ4_match8() : the 8 bytes at p and q are equal */
-LZ4_FORCE_INLINE int LZ4_match8(const void* p, const void* q)
+static __always_inline int lz4_match8(const void *p, const void *q)
 {
-    if (sizeof(reg_t) == 8) return LZ4_read_ARCH(p) == LZ4_read_ARCH(q);
-    return (LZ4_read32(p) == LZ4_read32(q))
-        && (LZ4_read32((const BYTE*)p + 4) == LZ4_read32((const BYTE*)q + 4));
+	if (sizeof(size_t) == 8)
+		return lz4_read_arch(p) == lz4_read_arch(q);
+	return (lz4_read32(p) == lz4_read32(q)) &&
+	       (lz4_read32((const u8 *)p + 4) == lz4_read32((const u8 *)q + 4));
 }
 
 /* state of an extDict compression which resumes in prefix mode (see LZ4_compress_generic()) */
-typedef struct {
-    const BYTE* ip;   /* end of a match : resumes at the test of the next position */
-    BYTE* op;
-    U32 startIndex;
-} LZ4_resume_t;
+struct lz4_resume {
+	const u8 *ip;
+	u8 *op;
+	u32 start_index;
+};
 
-/** LZ4_compress_generic_validated() :
- *  inlined, to ensure branches are decided at compilation time.
- *  The following conditions are presumed already validated:
- *  - source != NULL
- *  - inputSize > 0
+/*
+ * LZ4_compress_generic_validated() :
+ * inlined, to ensure branches are decided at compilation time.
+ * The following conditions are presumed already validated:
+ * - source
+ * - inputSize > 0
  */
-LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
-                 LZ4_stream_t_internal* const cctx,
-                 const char* const source,
-                 char* const dest,
-                 const int inputSize,
-                 int*  inputConsumed, /* only written when outputDirective == fillOutput */
-                 const int maxOutputSize,
-                 const limitedOutput_directive outputDirective,
-                 const tableType_t tableType,
-                 const dict_directive dictDirective,
-                 const dictIssue_directive dictIssue,
-                 const int acceleration,
-                 LZ4_resume_t* const suspend,      /* usingExtDict : stops when the dictionary is out of reach, saving its state */
-                 const LZ4_resume_t* const resume) /* withPrefix64k : resumes such a compression */
+static __always_inline int
+lz4_compress_generic_validated(struct lz4_stream_internal *const cctx,
+			       const char *const source, char *const dest,
+			       const int input_size, int *input_consumed,
+			       const int max_output_size,
+			       const enum lz4_limited_output_directive output_directive,
+			       const enum lz4_table_type table_type,
+			       const enum lz4_dict_directive dict_directive,
+			       const enum lz4_dict_issue_directive dict_issue,
+			       const int acceleration,
+			       struct lz4_resume *const suspend,
+			       const struct lz4_resume *const resume)
 {
-    int result;
-    const BYTE* ip = resume ? resume->ip : (const BYTE*)source;
+	int result;
+	const u8 *ip = resume ? resume->ip : (const u8 *)source;
 
-    U32 const startIndex = resume ? resume->startIndex : cctx->currentOffset;
-    const BYTE* base = (const BYTE*)source - startIndex;
-    const BYTE* lowLimit;
+	u32 const start_index = resume ? resume->start_index : cctx->current_offset;
+	const u8 *base = (const u8 *)source - start_index;
+	const u8 *low_limit;
 
-    const LZ4_stream_t_internal* dictCtx = (const LZ4_stream_t_internal*) cctx->dictCtx;
-    const BYTE* const dictionary =
-        dictDirective == usingDictCtx ? dictCtx->dictionary : cctx->dictionary;
-    const U32 dictSize =
-        dictDirective == usingDictCtx ? dictCtx->dictSize : cctx->dictSize;
-    const U32 dictDelta =
-        (dictDirective == usingDictCtx) ? startIndex - dictCtx->currentOffset : 0;   /* make indexes in dictCtx comparable with indexes in current context */
+	const struct lz4_stream_internal *dict_ctx =
+		(const struct lz4_stream_internal *)cctx->dict_ctx;
+	const u8 *const dictionary = dict_directive == USING_DICT_CTX ? dict_ctx->dictionary :
+									cctx->dictionary;
+	const u32 dict_size = dict_directive == USING_DICT_CTX ? dict_ctx->dict_size :
+								 cctx->dict_size;
+	const u32 dict_delta = (dict_directive == USING_DICT_CTX) ?
+				       start_index - dict_ctx->current_offset :
+				/*
+				 * make indexes in dictCtx comparable with indexes in current
+				 * context
+				 */
+				       0;
 
-    int const maybe_extMem = (dictDirective == usingExtDict) || (dictDirective == usingDictCtx);
-    U32 const prefixIdxLimit = startIndex - dictSize;   /* used when dictDirective == dictSmall */
-    const BYTE* const dictEnd = dictionary ? dictionary + dictSize : dictionary;
-    const BYTE* anchor = resume ? resume->ip : (const BYTE*)source;
-    const BYTE* const iend = (const BYTE*)source + inputSize;
-    const BYTE* mflimitPlusOne;   /* set after the size check : would precede a small input */
-    const BYTE* matchlimit;
-    const BYTE* seqLimit;   /* suspend : mflimitPlusOne, or earlier, where the dictionary gets out of reach */
+	int const maybe_ext_mem = (dict_directive == USING_EXT_DICT) ||
+				  (dict_directive == USING_DICT_CTX);
+	u32 const prefix_idx_limit =
+		start_index - dict_size; /* used when dictDirective == dictSmall */
+	const u8 *const dict_end = dictionary ? dictionary + dict_size : dictionary;
+	const u8 *anchor = resume ? resume->ip : (const u8 *)source;
+	const u8 *const iend = (const u8 *)source + input_size;
+	/* set after the size check : would precede a small input */
+	const u8 *mflimit_plus_one;
+	const u8 *matchlimit;
+	/* suspend : mflimitPlusOne, or earlier, where the dictionary gets out of reach */
+	const u8 *seq_limit;
 
-    /* the dictCtx currentOffset is indexed on the start of the dictionary,
-     * while a dictionary in the current context precedes the currentOffset */
-    const BYTE* dictBase = (dictionary == NULL) ? NULL :
-                           (dictDirective == usingDictCtx) ?
-                            dictionary + dictSize - dictCtx->currentOffset :
-                            dictionary + dictSize - startIndex;
+	/*
+	 * the dictCtx currentOffset is indexed on the start of the dictionary,
+	 * while a dictionary in the current context precedes the currentOffset
+	 */
+	const u8 *dict_base = (!dictionary) ? NULL :
+			      (dict_directive == USING_DICT_CTX) ?
+					      dictionary + dict_size - dict_ctx->current_offset :
+					      dictionary + dict_size - start_index;
 
-    BYTE* op = resume ? resume->op : (BYTE*)dest;
-    BYTE* const olimit = (BYTE*)dest + maxOutputSize;
+	u8 *op = resume ? resume->op : (u8 *)dest;
+	u8 *const olimit = (u8 *)dest + max_output_size;
 
-    U32 offset = 0;
-    U32 forwardH;
-    const BYTE* filledIp = NULL;   /* fillOutput only ; set by catch up (resume : never with fillOutput) */
+	u32 offset = 0;
+	u32 forward_h;
+	const u8 *filled_ip =
+		NULL; /* fillOutput only ; set by catch up (resume : never with fillOutput) */
 
-    DEBUGLOG(5, "LZ4_compress_generic_validated: srcSize=%i, tableType=%u", inputSize, tableType);
-    assert(ip != NULL);
-    if (tableType == byU16) assert(inputSize<LZ4_64Klimit);  /* Size too large (not within 64K limit) */
-    if (tableType == byPtr) assert(dictDirective==noDict);   /* only supported use case with byPtr */
-    /* If init conditions are not met, we don't have to mark stream
-     * as having dirty context, since no action was taken yet */
-    if (outputDirective == fillOutput && maxOutputSize < 1) { return 0; } /* Impossible to store anything */
-    assert(acceleration >= 1);
+	/* Size too large (not within 64K limit) */
+	/* only supported use case with byPtr */
+	/*
+	 * If init conditions are not met, we don't have to mark stream
+	 * as having dirty context, since no action was taken yet
+	 */
+	/* Impossible to store anything */
+	if (output_directive == FILL_OUTPUT && max_output_size < 1)
+		return 0;
 
-    /* resume : candidates are within source (see LZ4_compress_generic()) */
-    lowLimit = (const BYTE*)source - ((dictDirective == withPrefix64k) && !resume ? dictSize : 0);
+	/* resume : candidates are within source (see LZ4_compress_generic()) */
+	low_limit = (const u8 *)source -
+		    ((dict_directive == WITH_PREFIX_64K) && !resume ? dict_size : 0);
 
-    if (!resume) {   /* resume : context state already updated */
-        /* Update context state */
-        if (dictDirective == usingDictCtx) {
-            /* Subsequent linked blocks can't use the dictionary. */
-            /* Instead, they use the block we just compressed. */
-            cctx->dictCtx = NULL;
-            cctx->dictSize = (U32)inputSize;
-        } else {
-            cctx->dictSize += (U32)inputSize;
-        }
-        cctx->currentOffset += (U32)inputSize;
-        cctx->tableType = (U32)tableType;
+	if (!resume) { /* resume : context state already updated */
+		/* Update context state */
+		if (dict_directive == USING_DICT_CTX) {
+			/* Subsequent linked blocks can't use the dictionary. */
+			/* Instead, they use the block we just compressed. */
+			cctx->dict_ctx = NULL;
+			cctx->dict_size = (u32)input_size;
+		} else {
+			cctx->dict_size += (u32)input_size;
+		}
+		cctx->current_offset += (u32)input_size;
+		cctx->table_type = (u32)table_type;
 
-        if (inputSize<LZ4_minLength) goto _last_literals;        /* Input too small, no compression (all literals) */
-    }
-    mflimitPlusOne = iend - MFLIMIT + 1;
-    matchlimit = iend - LASTLITERALS;
-    seqLimit = mflimitPlusOne;
-    if ((suspend != NULL) && (inputSize > LZ4_DISTANCE_MAX + MFLIMIT - 1))   /* source + LZ4_DISTANCE_MAX < mflimitPlusOne */
-        seqLimit = (const BYTE*)source + LZ4_DISTANCE_MAX;
+		if (input_size < lz4_min_length)
+			/* Input too small, no compression (all literals) */
+			goto _last_literals;
+	}
+	mflimit_plus_one = iend - MFLIMIT + 1;
+	matchlimit = iend - LASTLITERALS;
+	seq_limit = mflimit_plus_one;
+	if ((suspend) &&
+	    (input_size >
+	     LZ4_DISTANCE_MAX + MFLIMIT - 1)) /* source + LZ4_DISTANCE_MAX < mflimitPlusOne */
+		seq_limit = (const u8 *)source + LZ4_DISTANCE_MAX;
 
-    if (resume) goto _resume;
+	if (resume)
+		goto _resume;
 
-    /* First Byte */
-    LZ4_putPosition(ip, cctx->hashTable, tableType, base);
-    ip++; forwardH = LZ4_hashPosition(ip, tableType);
+	/* First Byte */
+	lz4_put_position(ip, cctx->hash_table, table_type, base);
+	ip++;
+	forward_h = lz4_hash_position(ip, table_type);
 
-    /* Main Loop */
-    for ( ; ; ) {
-        const BYTE* match;
-        BYTE* token;
+	/* Main Loop */
+	for (;;) {
+		const u8 *match;
+		u8 *token;
 
-        /* Find a match */
-        if (tableType == byPtr) {
-            const BYTE* forwardIp = ip;
-            int step = 1;
-            int searchMatchNb = acceleration << LZ4_skipTrigger;
-            do {
-                U32 const h = forwardH;
-                ip = forwardIp;
-                forwardIp += step;
-                step = (searchMatchNb++ >> LZ4_skipTrigger);
+		/* Find a match */
+		if (table_type == BY_PTR) {
+			const u8 *forward_ip = ip;
+			int step = 1;
+			int search_match_nb = acceleration << lz4_skip_trigger;
 
-                if (unlikely(forwardIp > mflimitPlusOne)) goto _last_literals;
-                assert(ip < mflimitPlusOne);
+			do {
+				u32 const h = forward_h;
 
-                match = LZ4_getPositionOnHash(h, cctx->hashTable, tableType);
-                forwardH = LZ4_hashPosition(forwardIp, tableType);
-                LZ4_putPositionOnHash(ip, h, cctx->hashTable, tableType);
+				ip = forward_ip;
+				forward_ip += step;
+				step = (search_match_nb++ >> lz4_skip_trigger);
 
-            } while ( (match+LZ4_DISTANCE_MAX < ip)
-                   || (LZ4_read32(match) != LZ4_read32(ip)) );
+				if (unlikely(forward_ip > mflimit_plus_one))
+					goto _last_literals;
 
-        } else {   /* byU32, byU16 */
+				match = lz4_get_position_on_hash(h, cctx->hash_table, table_type);
+				forward_h = lz4_hash_position(forward_ip, table_type);
+				lz4_put_position_on_hash(ip, h, cctx->hash_table, table_type);
 
-            const BYTE* forwardIp = ip;
-            int step = 1;
-            int searchMatchNb = acceleration << LZ4_skipTrigger;
-            do {
-                U32 const h = forwardH;
-                U32 const curIndex = (U32)(forwardIp - base);
-                U32 matchIndex = LZ4_getIndexOnHash(h, cctx->hashTable, tableType);
-                assert(matchIndex <= curIndex);
-                assert(forwardIp - base < (ptrdiff_t)(2 GB - 1));
-                ip = forwardIp;
-                forwardIp += step;
-                step = (searchMatchNb++ >> LZ4_skipTrigger);
+			} while ((match + LZ4_DISTANCE_MAX < ip) ||
+				 (lz4_read32(match) != lz4_read32(ip)));
 
-                if (unlikely(forwardIp > mflimitPlusOne)) goto _last_literals;
-                assert(ip < mflimitPlusOne);
+		} else { /* byU32, byU16 */
 
-                if (dictDirective == usingDictCtx) {
-                    if (matchIndex < startIndex) {
-                        /* there was no match, try the dictionary */
-                        assert(tableType == byU32);
-                        matchIndex = LZ4_getIndexOnHash(h, dictCtx->hashTable, byU32);
-                        match = dictBase + matchIndex;
-                        matchIndex += dictDelta;   /* make dictCtx index comparable with current context */
-                        lowLimit = dictionary;
-                    } else {
-                        match = base + matchIndex;
-                        lowLimit = (const BYTE*)source;
-                    }
-                } else if (dictDirective == usingExtDict) {
-                    /* select without branch : dictionary and prefix candidates alternate unpredictably.
-                     * relative to dictEnd or source, within their buffers (base can be NULL) */
-                    ptrdiff_t const relIdx = (ptrdiff_t)matchIndex - (ptrdiff_t)startIndex;   /* < 0 : within dictionary */
-                    match = ((relIdx < 0) ? dictEnd : (const BYTE*)source) + relIdx;
-                } else {   /* single continuous memory segment */
-                    match = base + matchIndex;
-                }
-                forwardH = LZ4_hashPosition(forwardIp, tableType);
-                LZ4_putIndexOnHash(curIndex, h, cctx->hashTable, tableType);
+			const u8 *forward_ip = ip;
+			int step = 1;
+			int search_match_nb = acceleration << lz4_skip_trigger;
 
-                DEBUGLOG(7, "candidate at pos=%u  (offset=%u \n", matchIndex, curIndex - matchIndex);
-                if ((dictIssue == dictSmall) && (matchIndex < prefixIdxLimit)) { continue; }    /* match outside of valid area */
-                assert(matchIndex < curIndex);
-                /* noDict : the candidate is within input, so it is compared before checking its distance :
-                 * this order is faster (better branch prediction) */
-                assert((dictDirective != noDict) || (match >= (const BYTE*)source));
-                if ( (dictDirective != noDict)
-                  && ((tableType != byU16) || (LZ4_DISTANCE_MAX < LZ4_DISTANCE_ABSOLUTE_MAX))
-                  && (matchIndex+LZ4_DISTANCE_MAX < curIndex)) {
-                    continue;
-                } /* too far */
+			do {
+				u32 const h = forward_h;
+				u32 const cur_index = (u32)(forward_ip - base);
+				u32 match_index =
+					lz4_get_index_on_hash(h, cctx->hash_table, table_type);
 
-                if (LZ4_read32(match) == LZ4_read32(ip)) {
-                    if ( (dictDirective == noDict)
-                      && ((tableType != byU16) || (LZ4_DISTANCE_MAX < LZ4_DISTANCE_ABSOLUTE_MAX))
-                      && (matchIndex+LZ4_DISTANCE_MAX < curIndex)) {
-                        continue;
-                    } /* too far */
-                    assert((curIndex - matchIndex) <= LZ4_DISTANCE_MAX);  /* match now expected within distance */
-                    if (maybe_extMem) offset = curIndex - matchIndex;
-                    if (dictDirective == usingExtDict)   /* lowLimit : only needed once a match is found */
-                        lowLimit = (matchIndex < startIndex) ? dictionary : (const BYTE*)source;
-                    break;   /* match found */
-                }
+				ip = forward_ip;
+				forward_ip += step;
+				step = (search_match_nb++ >> lz4_skip_trigger);
 
-            } while(1);
-        }
+				if (unlikely(forward_ip > mflimit_plus_one))
+					goto _last_literals;
 
-        /* Catch up */
-        filledIp = ip;
-        assert(ip > anchor); /* this is always true as ip has been advanced before entering the main loop */
-        if ((match > lowLimit) && unlikely(ip[-1] == match[-1])) {
-            do { ip--; match--; } while (((ip > anchor) & (match > lowLimit)) && (unlikely(ip[-1] == match[-1])));
-        }
+				if (dict_directive == USING_DICT_CTX) {
+					if (match_index < start_index) {
+						/* there was no match, try the dictionary */
 
-        /* Encode Literals */
-        {   unsigned const litLength = (unsigned)(ip - anchor);
-            token = op++;
-            if ((outputDirective == limitedOutput) &&  /* Check output buffer overflow */
-                (unlikely(op + litLength + (2 + 1 + LASTLITERALS) + (litLength/255) > olimit)) ) {
-                return 0;   /* cannot compress within `dst` budget. Stored indexes in hash table are nonetheless fine */
-            }
-            if ((outputDirective == fillOutput) &&
-                (unlikely(op + (litLength+240)/255 /* litlen */ + litLength /* literals */ + 2 /* offset */ + 1 /* token */ + MFLIMIT - MINMATCH /* min last literals so last match is <= end - MFLIMIT */ > olimit))) {
-                op--;
-                goto _last_literals;
-            }
-            if (litLength >= RUN_MASK) {
-                unsigned len = litLength - RUN_MASK;
-                *token = (RUN_MASK<<ML_BITS);
-                for(; len >= 255 ; len-=255) *op++ = 255;
-                *op++ = (BYTE)len;
-            }
-            else *token = (BYTE)(litLength<<ML_BITS);
+						match_index =
+							lz4_get_index_on_hash(h,
+									      dict_ctx->hash_table,
+									      BY_U32);
+						match = dict_base + match_index;
+						match_index +=
+							/*
+							 * make dictCtx index comparable with
+							 * current context
+							 */
+							dict_delta;
+						low_limit = dictionary;
+					} else {
+						match = base + match_index;
+						low_limit = (const u8 *)source;
+					}
+				} else if (dict_directive == USING_EXT_DICT) {
+					/*
+					 * select without branch : dictionary and prefix
+					 * candidates alternate unpredictably.
+					 * relative to dictEnd or source, within their buffers
+					 * (base can be NULL)
+					 */
+					ptrdiff_t const rel_idx = (ptrdiff_t)match_index -
+								  (ptrdiff_t)
+								/* < 0 : within dictionary */
+								  start_index;
+					match = ((rel_idx < 0) ? dict_end : (const u8 *)source) +
+						rel_idx;
+				} else { /* single continuous memory segment */
+					match = base + match_index;
+				}
+				forward_h = lz4_hash_position(forward_ip, table_type);
+				lz4_put_index_on_hash(cur_index, h, cctx->hash_table, table_type);
 
-            /* Copy Literals */
-            LZ4_wildCopy8(op, anchor, op+litLength);
-            op+=litLength;
-            DEBUGLOG(6, "seq.start:%i, literals=%u, match.start:%i",
-                        (int)(anchor-(const BYTE*)source), litLength, (int)(ip-(const BYTE*)source));
-        }
+				if (dict_issue == DICT_SMALL &&
+				    match_index < prefix_idx_limit)
+					continue;
+
+				/*
+				 * noDict : the candidate is within input, so it is compared
+				 * before checking its distance :
+				 * this order is faster (better branch prediction)
+				 */
+
+				if (dict_directive != NO_DICT &&
+				    (table_type != BY_U16 ||
+				     LZ4_DISTANCE_MAX < LZ4_DISTANCE_ABSOLUTE_MAX) &&
+				    (match_index + LZ4_DISTANCE_MAX < cur_index))
+					continue;
+
+				if (lz4_read32(match) == lz4_read32(ip)) {
+					if (dict_directive == NO_DICT &&
+					    (table_type != BY_U16 ||
+					     LZ4_DISTANCE_MAX < LZ4_DISTANCE_ABSOLUTE_MAX) &&
+					    (match_index + LZ4_DISTANCE_MAX < cur_index))
+						continue;
+					/* match now expected within distance */
+					if (maybe_ext_mem)
+						offset = cur_index - match_index;
+					if (dict_directive ==
+					/* lowLimit : only needed once a match is found */
+					    USING_EXT_DICT)
+						low_limit = (match_index < start_index) ?
+								    dictionary :
+								    (const u8 *)source;
+					break; /* match found */
+				}
+
+			} while (1);
+		}
+
+		/* Catch up */
+		filled_ip = ip;
+		/* this is always true as ip has been advanced before entering the main loop */
+		if (match > low_limit && unlikely(ip[-1] == match[-1])) {
+			do {
+				ip--;
+				match--;
+			} while (((ip > anchor) & (match > low_limit)) &&
+				 (unlikely(ip[-1] == match[-1])));
+		}
+
+		/* Encode Literals */
+		{
+			unsigned int const lit_length = (unsigned int)(ip - anchor);
+
+			token = op++;
+			if (output_directive == LIMITED_OUTPUT &&
+			    unlikely(op + lit_length + (2 + 1 + LASTLITERALS) +
+				     (lit_length / 255) > olimit)) {
+				/*
+				 * cannot compress within `dst` budget. Stored indexes in hash
+				 * table are nonetheless fine
+				 */
+				return 0;
+			}
+			if (output_directive == FILL_OUTPUT &&
+			    (unlikely(op + (lit_length + 240) / 255 /* litlen */ +
+					      lit_length /* literals */ + 2 /* offset */ +
+					      1 /* token */ + MFLIMIT -
+					/*
+					 * min last literals so last match is <= end - MFLIMIT
+					 */
+					      MINMATCH >
+				      olimit))) {
+				op--;
+				goto _last_literals;
+			}
+			if (lit_length >= RUN_MASK) {
+				unsigned int len = lit_length - RUN_MASK;
+				*token = (RUN_MASK << ML_BITS);
+				for (; len >= 255; len -= 255)
+					*op++ = 255;
+				*op++ = (u8)len;
+			} else {
+				*token = (u8)(lit_length << ML_BITS);
+			}
+
+			/* Copy Literals */
+			lz4_wild_copy8(op, anchor, op + lit_length);
+			op += lit_length;
+		}
 
 _next_match:
-        /* at this stage, the following variables must be correctly set :
-         * - ip : at start of LZ operation
-         * - match : at start of previous pattern occurrence; can be within current prefix, or within extDict
-         * - offset : if maybe_ext_memSegment==1 (constant)
-         * - lowLimit : must be == dictionary to mean "match is within extDict"; must be == source otherwise
-         * - token and *token : position to write 4-bits for match length; higher 4-bits for literal length supposed already written
-         */
+		/*
+		 * at this stage, the following variables must be correctly set :
+		 * - ip : at start of LZ operation
+		 * - match : at start of previous pattern occurrence; can be within current
+		 * prefix, or within extDict
+		 * - offset : if maybe_ext_memSegment==1 (constant)
+		 * - lowLimit : must be == dictionary to mean "match is within extDict"; must
+		 * be == source otherwise
+		 * - token and *token : position to write 4-bits for match length; higher
+		 * 4-bits for literal length supposed already written
+		 */
 
-        if ((outputDirective == fillOutput) &&
-            (op + 2 /* offset */ + 1 /* token */ + MFLIMIT - MINMATCH /* min last literals so last match is <= end - MFLIMIT */ > olimit)) {
-            /* the match was too close to the end, rewind and go to last literals */
-            op = token;
-            goto _last_literals;
-        }
+		if (output_directive == FILL_OUTPUT &&
+		    (op + 2 /* offset */ + 1 /* token */ + MFLIMIT -
+			     MINMATCH /* min last literals so last match is <= end - MFLIMIT */
+		     > olimit)) {
+			/*
+			 * the match was too close to the end, rewind and go to last literals
+			 */
+			op = token;
+			goto _last_literals;
+		}
 
-        /* Encode Offset */
-        if (maybe_extMem) {   /* static test */
-            DEBUGLOG(6, "             with offset=%u  (ext if > %i)", offset, (int)(ip - (const BYTE*)source));
-            assert(offset <= LZ4_DISTANCE_MAX && offset > 0);
-            LZ4_writeLE16(op, (U16)offset); op+=2;
-        } else  {
-            DEBUGLOG(6, "             with offset=%u  (same segment)", (U32)(ip - match));
-            assert(ip-match <= LZ4_DISTANCE_MAX);
-            LZ4_writeLE16(op, (U16)(ip - match)); op+=2;
-        }
+		/* Encode Offset */
+		if (maybe_ext_mem) { /* static test */
 
-        /* Encode MatchLength */
-        {   unsigned matchCode;
+			lz4_write_le16(op, (u16)offset);
+			op += 2;
+		} else {
+			lz4_write_le16(op, (u16)(ip - match));
+			op += 2;
+		}
 
-            if ( (dictDirective==usingExtDict || dictDirective==usingDictCtx)
-              && (lowLimit==dictionary) /* match within extDict */ ) {
-                const BYTE* limit = ip + (dictEnd-match);
-                assert(dictEnd > match);
-                if (limit > matchlimit) limit = matchlimit;
-                matchCode = LZ4_count(ip+MINMATCH, match+MINMATCH, limit);
-                ip += (size_t)matchCode + MINMATCH;
-                if (ip==limit) {
-                    unsigned const more = LZ4_count(limit, (const BYTE*)source, matchlimit);
-                    matchCode += more;
-                    ip += more;
-                }
-                DEBUGLOG(6, "             with matchLength=%u starting in extDict", matchCode+MINMATCH);
-            } else {
-                matchCode = LZ4_count(ip+MINMATCH, match+MINMATCH, matchlimit);
-                ip += (size_t)matchCode + MINMATCH;
-                DEBUGLOG(6, "             with matchLength=%u", matchCode+MINMATCH);
-            }
+		/* Encode MatchLength */
+		{
+			unsigned int match_code;
 
-            if ((outputDirective) &&    /* Check output buffer overflow */
-                (unlikely(op + (1 + LASTLITERALS) + (matchCode+240)/255 > olimit)) ) {
-                if (outputDirective == fillOutput) {
-                    /* Match description too long : reduce it */
-                    U32 newMatchCode = 15 /* in token */ - 1 /* to avoid needing a zero byte */ + ((U32)(olimit - op) - 1 - LASTLITERALS) * 255;
-                    ip -= matchCode - newMatchCode;
-                    assert(newMatchCode < matchCode);
-                    matchCode = newMatchCode;
-                    if (unlikely(ip <= filledIp)) {
-                        /* We have already filled up to filledIp so if ip ends up less than filledIp
-                         * we have positions in the hash table beyond the current position. This is
-                         * a problem if we reuse the hash table. So we have to remove these positions
-                         * from the hash table.
-                         */
-                        const BYTE* ptr;
-                        DEBUGLOG(5, "Clearing %u positions", (U32)(filledIp - ip));
-                        for (ptr = ip; ptr <= filledIp; ++ptr) {
-                            U32 const h = LZ4_hashPosition(ptr, tableType);
-                            LZ4_clearHash(h, cctx->hashTable, tableType);
-                        }
-                    }
-                } else {
-                    assert(outputDirective == limitedOutput);
-                    return 0;   /* cannot compress within `dst` budget. Stored indexes in hash table are nonetheless fine */
-                }
-            }
-            if (matchCode >= ML_MASK) {
-                *token += ML_MASK;
-                matchCode -= ML_MASK;
-                LZ4_write32(op, 0xFFFFFFFF);
-                while (matchCode >= 4*255) {
-                    op+=4;
-                    LZ4_write32(op, 0xFFFFFFFF);
-                    matchCode -= 4*255;
-                }
-                op += matchCode / 255;
-                *op++ = (BYTE)(matchCode % 255);
-            } else
-                *token += (BYTE)(matchCode);
-        }
-        /* Ensure we have enough space for the last literals. */
-        assert(!(outputDirective == fillOutput && op + 1 + LASTLITERALS > olimit));
+			if ((dict_directive == USING_EXT_DICT ||
+			     dict_directive == USING_DICT_CTX) &&
+			    low_limit == dictionary /* match within extDict */) {
+				const u8 *limit = ip + (dict_end - match);
 
-        anchor = ip;
+				if (limit > matchlimit)
+					limit = matchlimit;
+				match_code = lz4_count(ip + MINMATCH, match + MINMATCH, limit);
+				ip += (size_t)match_code + MINMATCH;
+				if (ip == limit) {
+					unsigned int const more =
+						lz4_count(limit, (const u8 *)source, matchlimit);
+					match_code += more;
+					ip += more;
+				}
 
-        /* Test end of chunk */
-        if (ip >= seqLimit) {
-            if ((suspend == NULL) || (ip >= mflimitPlusOne)) break;
-            /* extDict : from ip, all candidates (and catch up) are beyond reach of the dictionary :
-             * stop, to resume in prefix mode, which is faster */
-            suspend->ip = ip;
-            suspend->op = op;
-            suspend->startIndex = startIndex;
-            return 0;
-        }
+			} else {
+				match_code =
+					lz4_count(ip + MINMATCH, match + MINMATCH, matchlimit);
+				ip += (size_t)match_code + MINMATCH;
+			}
+
+			if ((output_directive) && /* Check output buffer overflow */
+			    (unlikely(op + (1 + LASTLITERALS) + (match_code + 240) / 255 >
+				      olimit))) {
+				if (output_directive == FILL_OUTPUT) {
+					/* Match description too long : reduce it */
+					u32 new_match_code =
+						15 /* in token */ -
+						1 /* to avoid needing a zero byte */ +
+						((u32)(olimit - op) - 1 - LASTLITERALS) * 255;
+					ip -= match_code - new_match_code;
+
+					match_code = new_match_code;
+					if (unlikely(ip <= filled_ip))
+						lz4_clear_hash_range(ip, filled_ip,
+								     cctx->hash_table,
+								     table_type);
+				} else {
+					/*
+					 * cannot compress within `dst` budget. Stored indexes
+					 * in hash table are nonetheless fine
+					 */
+					return 0;
+				}
+			}
+			if (match_code >= ML_MASK) {
+				*token += ML_MASK;
+				match_code -= ML_MASK;
+				lz4_write32(op, 0xFFFFFFFF);
+				while (match_code >= 4 * 255) {
+					op += 4;
+					lz4_write32(op, 0xFFFFFFFF);
+					match_code -= 4 * 255;
+				}
+				op += match_code / 255;
+				*op++ = (u8)(match_code % 255);
+			} else {
+				*token += (u8)match_code;
+			}
+		}
+		/* Ensure we have enough space for the last literals. */
+
+		anchor = ip;
+
+		/* Test end of chunk */
+		if (ip >= seq_limit) {
+			if (!suspend || ip >= mflimit_plus_one)
+				break;
+			/*
+			 * extDict : from ip, all candidates (and catch up) are beyond reach of
+			 * the dictionary :
+			 * stop, to resume in prefix mode, which is faster
+			 */
+			suspend->ip = ip;
+			suspend->op = op;
+			suspend->start_index = start_index;
+			return 0;
+		}
 
 _resume:
-        /* Fill table, and test next position.
-         * First, the position after the previous occurrence of ip-1, if it matches 8+ bytes :
-         * it breaks chains of short matches, which the table alone can produce on periodic data. */
-        if (tableType == byPtr) {
+		/*
+		 * Fill table, and test next position.
+		 * First, the position after the previous occurrence of ip-1, if it matches 8+
+		 * bytes :
+		 * it breaks chains of short matches, which the table alone can produce on
+		 * periodic data.
+		 */
+		if (table_type == BY_PTR) {
+			u32 const h_prev = lz4_hash_position(ip - 1, table_type);
+			const u8 *const prev =
+				lz4_get_position_on_hash(h_prev, cctx->hash_table, table_type);
+			u32 const h = lz4_hash_position(ip, table_type);
 
-            U32 const hPrev = LZ4_hashPosition(ip-1, tableType);
-            const BYTE* const prev = LZ4_getPositionOnHash(hPrev, cctx->hashTable, tableType);
-            U32 const h = LZ4_hashPosition(ip, tableType);
-            LZ4_putPositionOnHash(ip-1, hPrev, cctx->hashTable, tableType);
-            match = LZ4_getPositionOnHash(h, cctx->hashTable, tableType);
-            if ((prev+1+LZ4_DISTANCE_MAX >= ip) && LZ4_match8(prev+1, ip)) match = prev+1;
-            LZ4_putPositionOnHash(ip, h, cctx->hashTable, tableType);
-            if ( (match+LZ4_DISTANCE_MAX >= ip)
-              && (LZ4_read32(match) == LZ4_read32(ip)) )
-            { token=op++; *token=0; goto _next_match; }
+			lz4_put_position_on_hash(ip - 1, h_prev, cctx->hash_table, table_type);
+			match = lz4_get_position_on_hash(h, cctx->hash_table, table_type);
+			if ((prev + 1 + LZ4_DISTANCE_MAX >= ip) && lz4_match8(prev + 1, ip))
+				match = prev + 1;
+			lz4_put_position_on_hash(ip, h, cctx->hash_table, table_type);
+			if ((match + LZ4_DISTANCE_MAX >= ip) &&
+			    (lz4_read32(match) == lz4_read32(ip))) {
+				token = op++;
+				*token = 0;
+				goto _next_match;
+			}
 
-        } else {   /* byU32, byU16 */
+		} else { /* byU32, byU16 */
 
-            U32 const h = LZ4_hashPosition(ip, tableType);
-            U32 const curIndex = (U32)(ip-base);
-            U32 const hPrev = LZ4_hashPosition(ip-1, tableType);
-            U32 prevIndex = LZ4_getIndexOnHash(hPrev, cctx->hashTable, tableType);
-            U32 matchIndex;
-            LZ4_putIndexOnHash(curIndex-1, hPrev, cctx->hashTable, tableType);
-            if ((dictDirective == usingDictCtx) && (prevIndex < startIndex)) {
-                /* no occurrence in the current context : try the dictionary */
-                prevIndex = LZ4_getIndexOnHash(hPrev, dictCtx->hashTable, byU32) + dictDelta;
-            }
-            {   /* used table (small block, see LZ4_prepareTable()) : a stale entry yields the candidate of an empty slot
-                 * of a cleared table (0), the position after the first one : the output doesn't depend on the table's history */
-                int const usedTable = (dictDirective == noDict) && (dictIssue == dictSmall);
-                U32 const ctxIndex = ((usedTable && (prevIndex < startIndex)) ? startIndex : prevIndex) + 1;
-                int const inDict = (dictDirective == usingExtDict || dictDirective == usingDictCtx) && (ctxIndex < startIndex);
-                if ( ((dictIssue==dictSmall) ? (ctxIndex >= prefixIdxLimit) : 1)
-                  && (((tableType==byU16) && (LZ4_DISTANCE_MAX == LZ4_DISTANCE_ABSOLUTE_MAX)) ? 1 : (ctxIndex+LZ4_DISTANCE_MAX >= curIndex))
-                  && (!inDict || (ctxIndex + 8 <= startIndex))   /* the 8 compared bytes are within the dictionary */
-                  && LZ4_match8(inDict ? dictBase + (ctxIndex - dictDelta) : base + ctxIndex, ip) ) {
-                    matchIndex = ctxIndex;
-                } else {
-                    matchIndex = LZ4_getIndexOnHash(h, cctx->hashTable, tableType);
-                    if ((dictDirective == usingDictCtx) && (matchIndex < startIndex))
-                        matchIndex = LZ4_getIndexOnHash(h, dictCtx->hashTable, byU32) + dictDelta;
-                }
-            }
-            assert(matchIndex < curIndex);
-            if (dictDirective == usingExtDict) {   /* select without branch */
-                ptrdiff_t const relIdx = (ptrdiff_t)matchIndex - (ptrdiff_t)startIndex;   /* < 0 : within dictionary */
-                match = ((relIdx < 0) ? dictEnd : (const BYTE*)source) + relIdx;
-            } else if ((dictDirective == usingDictCtx) && (matchIndex < startIndex)) {
-                match = dictBase + (matchIndex - dictDelta);
-                lowLimit = dictionary;   /* required for match length counter */
-            } else {
-                match = base + matchIndex;
-                if (dictDirective == usingDictCtx)
-                    lowLimit = (const BYTE*)source;   /* required for match length counter */
-            }
-            LZ4_putIndexOnHash(curIndex, h, cctx->hashTable, tableType);
-            assert(matchIndex < curIndex);
-            if ( ((dictIssue==dictSmall) ? (matchIndex >= prefixIdxLimit) : 1)
-              && (((tableType==byU16) && (LZ4_DISTANCE_MAX == LZ4_DISTANCE_ABSOLUTE_MAX)) ? 1 : (matchIndex+LZ4_DISTANCE_MAX >= curIndex))
-              && (LZ4_read32(match) == LZ4_read32(ip)) ) {
-                token=op++;
-                *token=0;
-                if (maybe_extMem) offset = curIndex - matchIndex;
-                if (dictDirective == usingExtDict)
-                    lowLimit = (matchIndex < startIndex) ? dictionary : (const BYTE*)source;   /* required for match length counter */
-                DEBUGLOG(6, "seq.start:%i, literals=%u, match.start:%i",
-                            (int)(anchor-(const BYTE*)source), 0, (int)(ip-(const BYTE*)source));
-                goto _next_match;
-            }
-        }
+			u32 const h = lz4_hash_position(ip, table_type);
+			u32 const cur_index = (u32)(ip - base);
+			u32 const h_prev = lz4_hash_position(ip - 1, table_type);
+			u32 prev_index =
+				lz4_get_index_on_hash(h_prev, cctx->hash_table, table_type);
+			u32 match_index;
 
-        /* Prepare next loop */
-        forwardH = LZ4_hashPosition(++ip, tableType);
+			lz4_put_index_on_hash(cur_index - 1, h_prev, cctx->hash_table,
+					      table_type);
+			if (dict_directive == USING_DICT_CTX && prev_index < start_index) {
+				/* no occurrence in the current context : try the dictionary */
+				prev_index = lz4_get_index_on_hash(h_prev, dict_ctx->hash_table,
+								   BY_U32) +
+					     dict_delta;
+			}
+			/*
+			 * used table (small block, see LZ4_prepareTable()) : a stale entry
+			 * yields the candidate of an empty slot of a cleared table (0), the
+			 * position after the first one : the output doesn't depend on the
+			 * table's history
+			 */
+			{
+				int const used_table = (dict_directive == NO_DICT) &&
+						       (dict_issue == DICT_SMALL);
+				u32 const ctx_index =
+					((used_table && (prev_index < start_index)) ?
+						 start_index :
+						 prev_index) +
+					1;
+				int const in_dict = (dict_directive == USING_EXT_DICT ||
+						     dict_directive == USING_DICT_CTX) &&
+						    (ctx_index < start_index);
+				if ((dict_issue == DICT_SMALL ?
+					     ctx_index >= prefix_idx_limit :
+					     1) &&
+				    ((table_type == BY_U16 &&
+				      LZ4_DISTANCE_MAX == LZ4_DISTANCE_ABSOLUTE_MAX) ?
+					     1 :
+					     (ctx_index + LZ4_DISTANCE_MAX >= cur_index)) &&
+				    (!in_dict || (ctx_index + 8 <= start_index)) &&
 
-    }
+				    lz4_match8(in_dict ? dict_base + (ctx_index - dict_delta) :
+							 base + ctx_index,
+					       ip)) {
+					match_index = ctx_index;
+				} else {
+					match_index = lz4_get_index_on_hash(h, cctx->hash_table,
+									    table_type);
+					if (dict_directive == USING_DICT_CTX &&
+					    match_index < start_index)
+						match_index =
+							lz4_get_index_on_hash(h,
+									      dict_ctx->hash_table,
+									      BY_U32) +
+							dict_delta;
+				}
+			}
+
+			if (dict_directive == USING_EXT_DICT) { /* select without branch */
+				ptrdiff_t const rel_idx =
+					(ptrdiff_t)match_index -
+					(ptrdiff_t)start_index; /* < 0 : within dictionary */
+				match = ((rel_idx < 0) ? dict_end : (const u8 *)source) + rel_idx;
+			} else if ((dict_directive == USING_DICT_CTX) &&
+				   (match_index < start_index)) {
+				match = dict_base + (match_index - dict_delta);
+				low_limit = dictionary; /* required for match length counter */
+			} else {
+				match = base + match_index;
+				if (dict_directive == USING_DICT_CTX)
+					low_limit = (const u8 *)
+						source; /* required for match length counter */
+			}
+			lz4_put_index_on_hash(cur_index, h, cctx->hash_table, table_type);
+
+			if ((dict_issue == DICT_SMALL ? match_index >= prefix_idx_limit :
+							  1) &&
+			    ((table_type == BY_U16 &&
+			      LZ4_DISTANCE_MAX == LZ4_DISTANCE_ABSOLUTE_MAX) ?
+				     1 :
+				     (match_index + LZ4_DISTANCE_MAX >= cur_index)) &&
+			    (lz4_read32(match) == lz4_read32(ip))) {
+				token = op++;
+				*token = 0;
+				if (maybe_ext_mem)
+					offset = cur_index - match_index;
+				if (dict_directive == USING_EXT_DICT)
+					low_limit = (match_index < start_index) ? dictionary :
+										  (const u8 *)
+							/*
+							 * required for match length
+							 * counter
+							 */
+							    source;
+
+				goto _next_match;
+			}
+		}
+
+		/* Prepare next loop */
+		forward_h = lz4_hash_position(++ip, table_type);
+	}
 
 _last_literals:
-    /* Encode Last Literals */
-    {   size_t lastRun = (size_t)(iend - anchor);
-        if ( (outputDirective) &&  /* Check output buffer overflow */
-            (op + lastRun + 1 + ((lastRun+255-RUN_MASK)/255) > olimit)) {
-            if (outputDirective == fillOutput) {
-                /* adapt lastRun to fill 'dst' */
-                assert(olimit >= op);
-                lastRun  = (size_t)(olimit-op) - 1/*token*/;
-                lastRun -= (lastRun + 256 - RUN_MASK) / 256;  /*additional length tokens*/
-            } else {
-                assert(outputDirective == limitedOutput);
-                return 0;   /* cannot compress within `dst` budget. Stored indexes in hash table are nonetheless fine */
-            }
-        }
-        DEBUGLOG(6, "Final literal run : %i literals", (int)lastRun);
-        if (lastRun >= RUN_MASK) {
-            size_t accumulator = lastRun - RUN_MASK;
-            *op++ = RUN_MASK << ML_BITS;
-            for(; accumulator >= 255 ; accumulator-=255) *op++ = 255;
-            *op++ = (BYTE) accumulator;
-        } else {
-            *op++ = (BYTE)(lastRun<<ML_BITS);
-        }
-        LZ4_memcpy(op, anchor, lastRun);
-        ip = anchor + lastRun;
-        op += lastRun;
-    }
+	/* Encode Last Literals */
+	{
+		size_t last_run = (size_t)(iend - anchor);
 
-    if (outputDirective == fillOutput) {
-        *inputConsumed = (int) (((const char*)ip)-source);
-    }
-    result = (int)(((char*)op) - dest);
-    assert(result > 0);
-    DEBUGLOG(5, "LZ4_compress_generic: compressed %i bytes into %i bytes", inputSize, result);
-    return result;
+		if ((output_directive) && /* Check output buffer overflow */
+		    (op + last_run + 1 + ((last_run + 255 - RUN_MASK) / 255) > olimit)) {
+			if (output_directive == FILL_OUTPUT) {
+				/* adapt lastRun to fill 'dst' */
+
+				last_run = (size_t)(olimit - op) - 1 /* token */;
+				last_run -= (last_run + 256 - RUN_MASK) /
+					    256; /* additional length tokens */
+			} else {
+				/*
+				 * cannot compress within `dst` budget. Stored indexes in hash
+				 * table are nonetheless fine
+				 */
+				return 0;
+			}
+		}
+
+		if (last_run >= RUN_MASK) {
+			size_t accumulator = last_run - RUN_MASK;
+			*op++ = RUN_MASK << ML_BITS;
+			for (; accumulator >= 255; accumulator -= 255)
+				*op++ = 255;
+			*op++ = (u8)accumulator;
+		} else {
+			*op++ = (u8)(last_run << ML_BITS);
+		}
+		LZ4_memcpy(op, anchor, last_run);
+		ip = anchor + last_run;
+		op += last_run;
+	}
+
+	if (output_directive == FILL_OUTPUT)
+		*input_consumed = (int)(((const char *)ip) - source);
+	result = (int)(((char *)op) - dest);
+
+	return result;
 }
 
-/* second part of an extDict compression, in prefix mode (see LZ4_compress_generic()).
- * not inlined : a single instance serves all invocations */
-LZ4_FORCE_NOINLINE int LZ4_compress_resumeWithPrefix(LZ4_stream_t_internal* cctx,
-                 const char* src, char* dst, int srcSize, int dstCapacity, int acceleration,
-                 const LZ4_resume_t* state)
+/*
+ * second part of an extDict compression, in prefix mode (see LZ4_compress_generic()).
+ * not inlined : a single instance serves all invocations
+ */
+static noinline int lz4_compress_resume_with_prefix(struct lz4_stream_internal *cctx,
+						    const char *src, char *dst, int src_size,
+						    int dst_capacity, int acceleration,
+						    const struct lz4_resume *state)
 {
-    return LZ4_compress_generic_validated(cctx, src, dst, srcSize, NULL, dstCapacity, limitedOutput,
-                byU32, withPrefix64k, noDictIssue, acceleration, NULL, state);
+	return lz4_compress_generic_validated(cctx, src, dst, src_size, NULL, dst_capacity,
+					      LIMITED_OUTPUT, BY_U32, WITH_PREFIX_64K,
+					      NO_DICT_ISSUE, acceleration, NULL, state);
 }
 
-/** LZ4_compress_generic() :
- *  inlined, to ensure branches are decided at compilation time;
- *  takes care of src == (NULL, 0)
- *  and forward the rest to LZ4_compress_generic_validated */
-LZ4_FORCE_INLINE int LZ4_compress_generic(
-                 LZ4_stream_t_internal* const cctx,
-                 const char* const src,
-                 char* const dst,
-                 const int srcSize,
-                 int *inputConsumed, /* only written when outputDirective == fillOutput */
-                 const int dstCapacity,
-                 const limitedOutput_directive outputDirective,
-                 const tableType_t tableType,
-                 const dict_directive dictDirective,
-                 const dictIssue_directive dictIssue,
-                 const int acceleration)
+/*
+ * LZ4_compress_generic() :
+ * inlined, to ensure branches are decided at compilation time;
+ * takes care of src == (NULL, 0)
+ * and forward the rest to LZ4_compress_generic_validated
+ */
+static __always_inline int
+lz4_compress_generic(struct lz4_stream_internal *const cctx,
+		     const char *const src, char *const dst,
+		     const int src_size, int *input_consumed,
+		     const int dst_capacity,
+		     const enum lz4_limited_output_directive output_directive,
+		     const enum lz4_table_type table_type,
+		     const enum lz4_dict_directive dict_directive,
+		     const enum lz4_dict_issue_directive dict_issue,
+		     const int acceleration)
 {
-    DEBUGLOG(5, "LZ4_compress_generic: srcSize=%i, dstCapacity=%i",
-                srcSize, dstCapacity);
+	/* Unsupported srcSize, too large (or negative) */
+	if ((u32)src_size > (u32)LZ4_MAX_INPUT_SIZE)
+		return 0;
+	if (src_size == 0) { /* !src supported if srcSize == 0 */
+		if (output_directive != NOT_LIMITED && dst_capacity <= 0)
+			return 0; /* no output, can't write anything */
 
-    if ((U32)srcSize > (U32)LZ4_MAX_INPUT_SIZE) { return 0; }  /* Unsupported srcSize, too large (or negative) */
-    if (srcSize == 0) {   /* src == NULL supported if srcSize == 0 */
-        if (outputDirective != notLimited && dstCapacity <= 0) return 0;  /* no output, can't write anything */
-        DEBUGLOG(5, "Generating an empty block");
-        assert(outputDirective == notLimited || dstCapacity >= 1);
-        assert(dst != NULL);
-        dst[0] = 0;
-        if (outputDirective == fillOutput) {
-            assert (inputConsumed != NULL);
-            *inputConsumed = 0;
-        }
-        return 1;
-    }
-    assert(src != NULL);
+		dst[0] = 0;
+		if (output_directive == FILL_OUTPUT)
+			*input_consumed = 0;
+		return 1;
+	}
 
-    if ((dictDirective == usingExtDict) && (dictIssue == noDictIssue)) {
-        /* beyond LZ4_DISTANCE_MAX, the dictionary is out of reach : the rest of the input is compressed in prefix mode */
-        LZ4_resume_t state;
-        int result;
-        assert(tableType == byU32);
-        assert(outputDirective != fillOutput);
-        state.ip = NULL;
-        result = LZ4_compress_generic_validated(cctx, src, dst, srcSize, inputConsumed, dstCapacity, outputDirective,
-                    tableType, usingExtDict, noDictIssue, acceleration, &state, NULL);
-        if (state.ip == NULL) return result;   /* completed (or failed) in extDict mode */
-        /* notLimited : dst is presumed large enough for LZ4_compressBound() */
-        return LZ4_compress_resumeWithPrefix(cctx, src, dst, srcSize,
-                    (outputDirective == notLimited) ? LZ4_COMPRESSBOUND(srcSize) : dstCapacity,
-                    acceleration, &state);
-    }
+	if (dict_directive == USING_EXT_DICT && dict_issue == NO_DICT_ISSUE) {
+		/*
+		 * beyond LZ4_DISTANCE_MAX, the dictionary is out of reach : the rest of the
+		 * input is compressed in prefix mode
+		 */
+		struct lz4_resume state;
+		int result;
 
-    return LZ4_compress_generic_validated(cctx, src, dst, srcSize,
-                inputConsumed, /* only written into if outputDirective == fillOutput */
-                dstCapacity, outputDirective,
-                tableType, dictDirective, dictIssue, acceleration, NULL, NULL);
+		state.ip = NULL;
+		result = lz4_compress_generic_validated(cctx, src, dst, src_size, input_consumed,
+							dst_capacity, output_directive,
+							table_type, USING_EXT_DICT, NO_DICT_ISSUE,
+							acceleration, &state, NULL);
+		if (!state.ip)
+			return result; /* completed (or failed) in extDict mode */
+		/* notLimited : dst is presumed large enough for LZ4_compressBound() */
+		return lz4_compress_resume_with_prefix(cctx, src, dst, src_size,
+						       (output_directive == NOT_LIMITED) ?
+							       LZ4_COMPRESSBOUND(src_size) :
+							       dst_capacity,
+						       acceleration, &state);
+	}
+
+	return lz4_compress_generic_validated(cctx, src, dst, src_size,
+					      input_consumed, dst_capacity,
+					      output_directive, table_type,
+					      dict_directive, dict_issue,
+					      acceleration, NULL, NULL);
 }
-
 
 /* values < 1 select the default, values > LZ4_ACCELERATION_MAX are capped */
-static int LZ4_clampAcceleration(int acceleration)
+static int lz4_clamp_acceleration(int acceleration)
 {
-    if (acceleration < 1) return LZ4_ACCELERATION_DEFAULT;
-    if (acceleration > LZ4_ACCELERATION_MAX) return LZ4_ACCELERATION_MAX;
-    return acceleration;
+	if (acceleration < 1)
+		return LZ4_ACCELERATION_DEFAULT;
+	if (acceleration > LZ4_ACCELERATION_MAX)
+		return LZ4_ACCELERATION_MAX;
+	return acceleration;
 }
 
-/* table type for inputs too large for byU16.
+/*
+ * table type for inputs too large for byU16.
  * byPtr (32-bit only) requires src > LZ4_DISTANCE_MAX,
- * so that empty (NULL) entries are always beyond the maximum distance */
-static tableType_t LZ4_largeInputTableType(const char* src)
+ * so that empty (NULL) entries are always beyond the maximum distance
+ */
+static enum lz4_table_type lz4_large_input_table_type(const char *src)
 {
-    (void)src;   /* unused on 64-bit systems */
-    return ((sizeof(void*)==4) && ((uptrval)src > LZ4_DISTANCE_MAX)) ? byPtr : byU32;
+	(void)src; /* unused on 64-bit systems */
+	return ((sizeof(void *) == 4) && ((uintptr_t)src > LZ4_DISTANCE_MAX)) ? BY_PTR : BY_U32;
 }
 
 /* outputDirective must be a compile-time constant */
-LZ4_FORCE_INLINE int LZ4_compress_fastReset_generic(
-                 LZ4_stream_t_internal* const ctx,
-                 const char* const src,
-                 char* const dst,
-                 const int srcSize,
-                 const int dstCapacity,
-                 const limitedOutput_directive outputDirective,
-                 const int acceleration)
+static __always_inline int
+lz4_compress_fast_reset_generic(struct lz4_stream_internal *const ctx, const char *const src,
+				char *const dst, const int src_size, const int dst_capacity,
+				const enum lz4_limited_output_directive output_directive,
+				const int acceleration)
 {
-    if (srcSize < LZ4_64Klimit) {
-        LZ4_prepareTable(ctx, srcSize, byU16);
-        if (ctx->currentOffset) {  /* table re-used : stale entries must be rejected */
-            return LZ4_compress_generic(ctx, src, dst, srcSize, NULL, dstCapacity, outputDirective, byU16, noDict, dictSmall, acceleration);
-        } else {
-            return LZ4_compress_generic(ctx, src, dst, srcSize, NULL, dstCapacity, outputDirective, byU16, noDict, noDictIssue, acceleration);
-        }
-    } else {
-        const tableType_t tableType = LZ4_largeInputTableType(src);
-        LZ4_prepareTable(ctx, srcSize, tableType);
-        return LZ4_compress_generic(ctx, src, dst, srcSize, NULL, dstCapacity, outputDirective, tableType, noDict, noDictIssue, acceleration);
-    }
+	if (src_size < lz4_64k_limit) {
+		lz4_prepare_table(ctx, src_size, BY_U16);
+		if (ctx->current_offset) { /* table re-used : stale entries must be rejected */
+			return lz4_compress_generic(ctx, src, dst, src_size, NULL, dst_capacity,
+						    output_directive, BY_U16, NO_DICT, DICT_SMALL,
+						    acceleration);
+		} else {
+			return lz4_compress_generic(ctx, src, dst, src_size, NULL, dst_capacity,
+						    output_directive, BY_U16, NO_DICT,
+						    NO_DICT_ISSUE, acceleration);
+		}
+	} else {
+		const enum lz4_table_type table_type = lz4_large_input_table_type(src);
+
+		lz4_prepare_table(ctx, src_size, table_type);
+		return lz4_compress_generic(ctx, src, dst, src_size, NULL, dst_capacity,
+					    output_directive, table_type, NO_DICT, NO_DICT_ISSUE,
+					    acceleration);
+	}
 }
 
-int LZ4_compress_fast_extState(void* state, const char* source, char* dest, int inputSize, int maxOutputSize, int acceleration)
+static LZ4_stream_t *lz4_init_stream(void *buffer, size_t size);
+
+static int lz4_compress_fast_ext_state(void *state, const char *source, char *dest,
+				       int input_size, int max_output_size, int acceleration)
 {
-    /* a freshly initialized state is valid for _fastReset() */
-    LZ4_stream_t* const s = LZ4_initStream(state, sizeof(LZ4_stream_t));
-    assert(s != NULL);
-    return LZ4_compress_fast_extState_fastReset(s, source, dest, inputSize, maxOutputSize, acceleration);
+	/* a freshly initialized state is valid for _fastReset() */
+	LZ4_stream_t *const s = lz4_init_stream(state, sizeof(LZ4_stream_t));
+
+	return LZ4_compress_fast_extState_fastReset(s, source, dest, input_size, max_output_size,
+						    acceleration);
 }
 
-/**
+/*
  * LZ4_compress_fast_extState_fastReset() :
  * A variant of LZ4_compress_fast_extState().
  *
@@ -1494,1378 +1416,1318 @@ int LZ4_compress_fast_extState(void* state, const char* source, char* dest, int 
  * (see comment in lz4.h on LZ4_resetStream_fast() for a definition of
  * "correctly initialized").
  */
-int LZ4_compress_fast_extState_fastReset(void* state, const char* src, char* dst, int srcSize, int dstCapacity, int acceleration)
+int LZ4_compress_fast_extState_fastReset(void *state, const char *src, char *dst, int src_size,
+					 int dst_capacity, int acceleration)
 {
-    LZ4_stream_t_internal* const ctx = &((LZ4_stream_t*)state)->internal_donotuse;
-    acceleration = LZ4_clampAcceleration(acceleration);
-    assert(ctx != NULL);
+	struct lz4_stream_internal *const ctx = &((LZ4_stream_t *)state)->internal_donotuse;
 
-    if (dstCapacity >= LZ4_compressBound(srcSize)) {
-        return LZ4_compress_fastReset_generic(ctx, src, dst, srcSize, 0, notLimited, acceleration);
-    } else {
-        return LZ4_compress_fastReset_generic(ctx, src, dst, srcSize, dstCapacity, limitedOutput, acceleration);
-    }
+	acceleration = lz4_clamp_acceleration(acceleration);
+
+	if (dst_capacity >= LZ4_compressBound(src_size)) {
+		return lz4_compress_fast_reset_generic(ctx, src, dst, src_size, 0, NOT_LIMITED,
+						       acceleration);
+	} else {
+		return lz4_compress_fast_reset_generic(ctx, src, dst, src_size, dst_capacity,
+						       LIMITED_OUTPUT, acceleration);
+	}
 }
 
-
-int LZ4_compress_fast(const char* src, char* dest, int srcSize, int dstCapacity, int acceleration, void *wrkmem)
+int LZ4_compress_fast(const char *src, char *dest, int src_size, int dst_capacity,
+		      int acceleration, void *wrkmem)
 {
-    return LZ4_compress_fast_extState(wrkmem, src, dest, srcSize, dstCapacity, acceleration);
+	return lz4_compress_fast_ext_state(wrkmem, src, dest, src_size, dst_capacity,
+					   acceleration);
 }
 EXPORT_SYMBOL(LZ4_compress_fast);
 
-
-int LZ4_compress_default(const char* src, char* dst, int srcSize, int dstCapacity, void *wrkmem)
+int LZ4_compress_default(const char *src, char *dst, int src_size, int dst_capacity, void *wrkmem)
 {
-    return LZ4_compress_fast_extState(wrkmem, src, dst, srcSize, dstCapacity, 1);
+	return lz4_compress_fast_ext_state(wrkmem, src, dst, src_size, dst_capacity, 1);
 }
 EXPORT_SYMBOL(LZ4_compress_default);
 
-
-/* Note!: This function leaves the stream in an unclean/broken state!
+/*
+ * Note!: This function leaves the stream in an unclean/broken state
  * It is not safe to subsequently use the same state with a _fastReset() or
- * _continue() call without resetting it. */
-static int LZ4_compress_destSize_extState_internal(LZ4_stream_t* state, const char* src, char* dst, int* srcSizePtr, int targetDstSize, int acceleration)
+ * _continue() call without resetting it.
+ */
+static int lz4_compress_dest_size_ext_state_internal(LZ4_stream_t *state, const char *src,
+						     char *dst, int *src_size_ptr,
+						     int target_dst_size, int acceleration)
 {
-    void* const s = LZ4_initStream(state, sizeof (*state));
-    assert(s != NULL); (void)s;
-    acceleration = LZ4_clampAcceleration(acceleration);
+	lz4_init_stream(state, sizeof(*state));
 
-    if (targetDstSize >= LZ4_compressBound(*srcSizePtr)) {  /* compression success is guaranteed */
-        return LZ4_compress_fast_extState_fastReset(state, src, dst, *srcSizePtr, targetDstSize, acceleration);
-    } else {
-        if (*srcSizePtr < LZ4_64Klimit) {
-            return LZ4_compress_generic(&state->internal_donotuse, src, dst, *srcSizePtr, srcSizePtr, targetDstSize, fillOutput, byU16, noDict, noDictIssue, acceleration);
-        } else {
-            return LZ4_compress_generic(&state->internal_donotuse, src, dst, *srcSizePtr, srcSizePtr, targetDstSize, fillOutput, LZ4_largeInputTableType(src), noDict, noDictIssue, acceleration);
-    }   }
+	acceleration = lz4_clamp_acceleration(acceleration);
+
+	if (target_dst_size >=
+	    LZ4_compressBound(*src_size_ptr)) { /* compression success is guaranteed */
+		return LZ4_compress_fast_extState_fastReset(state, src, dst, *src_size_ptr,
+							    target_dst_size, acceleration);
+	} else {
+		if (*src_size_ptr < lz4_64k_limit) {
+			return lz4_compress_generic(&state->internal_donotuse, src, dst,
+						    *src_size_ptr, src_size_ptr, target_dst_size,
+						    FILL_OUTPUT, BY_U16, NO_DICT, NO_DICT_ISSUE,
+						    acceleration);
+		} else {
+			return lz4_compress_generic(&state->internal_donotuse, src, dst,
+						    *src_size_ptr, src_size_ptr, target_dst_size,
+						    FILL_OUTPUT, lz4_large_input_table_type(src),
+						    NO_DICT, NO_DICT_ISSUE, acceleration);
+		}
+	}
 }
 
-int LZ4_compress_destSize_extState(void* state, const char* src, char* dst, int* srcSizePtr, int targetDstSize, int acceleration)
+int LZ4_compress_destSize_extState(void *state, const char *src, char *dst, int *src_size_ptr,
+				   int target_dst_size, int acceleration)
 {
-    int const r = LZ4_compress_destSize_extState_internal((LZ4_stream_t*)state, src, dst, srcSizePtr, targetDstSize, acceleration);
-    /* clean the state on exit */
-    LZ4_initStream(state, sizeof (LZ4_stream_t));
-    return r;
+	int const r =
+		lz4_compress_dest_size_ext_state_internal((LZ4_stream_t *)state, src, dst,
+							  src_size_ptr, target_dst_size,
+							  acceleration);
+	/* clean the state on exit */
+	lz4_init_stream(state, sizeof(LZ4_stream_t));
+	return r;
 }
 EXPORT_SYMBOL(LZ4_compress_destSize_extState);
 
+/* Streaming functions */
 
-/*-******************************
-*  Streaming functions
-********************************/
-
-#if !defined(LZ4_STATIC_LINKING_ONLY_DISABLE_MEMORY_ALLOCATION)
-LZ4_stream_t* LZ4_createStream(void)
-{
-    LZ4_stream_t* const lz4s = (LZ4_stream_t*)ALLOC(sizeof(LZ4_stream_t));
-    LZ4_STATIC_ASSERT(sizeof(LZ4_stream_t) >= sizeof(LZ4_stream_t_internal));
-    DEBUGLOG(4, "LZ4_createStream %p", (void*)lz4s);
-    if (lz4s == NULL) return NULL;
-    LZ4_initStream(lz4s, sizeof(*lz4s));
-    return lz4s;
-}
-#endif
-
-static size_t LZ4_stream_t_alignment(void)
+static size_t lz4_stream_t_alignment(void)
 {
 #if LZ4_ALIGN_TEST
-    typedef struct { char c; LZ4_stream_t t; } t_a;
-    return sizeof(t_a) - sizeof(LZ4_stream_t);
+	return __alignof__(LZ4_stream_t);
 #else
-    return 1;  /* effectively disabled */
+	return 1;
 #endif
 }
 
-LZ4_stream_t* LZ4_initStream (void* buffer, size_t size)
+static LZ4_stream_t *lz4_init_stream(void *buffer, size_t size)
 {
-    DEBUGLOG(5, "LZ4_initStream");
-    if (buffer == NULL) { return NULL; }
-    if (size < sizeof(LZ4_stream_t)) { return NULL; }
-    if (!LZ4_isAligned(buffer, LZ4_stream_t_alignment())) return NULL;
-    MEM_INIT(buffer, 0, sizeof(LZ4_stream_t_internal));
-    return (LZ4_stream_t*)buffer;
+	if (!buffer)
+		return NULL;
+	if (size < sizeof(LZ4_stream_t))
+		return NULL;
+	if (!lz4_is_aligned(buffer, lz4_stream_t_alignment()))
+		return NULL;
+	MEM_INIT(buffer, 0, sizeof(struct lz4_stream_internal));
+	return (LZ4_stream_t *)buffer;
 }
 
-/* resetStream is now deprecated,
- * prefer initStream() which is more general */
-void LZ4_resetStream (LZ4_stream_t* LZ4_stream)
+/*
+ * resetStream is now deprecated,
+ * prefer initStream() which is more general
+ */
+static void lz4_reset_stream(LZ4_stream_t *lz4_stream)
 {
-    DEBUGLOG(5, "LZ4_resetStream (ctx:%p)", (void*)LZ4_stream);
-    MEM_INIT(LZ4_stream, 0, sizeof(LZ4_stream_t_internal));
+	MEM_INIT(lz4_stream, 0, sizeof(struct lz4_stream_internal));
 }
 
-void LZ4_resetStream_fast(LZ4_stream_t* ctx) {
-    LZ4_prepareTable(&(ctx->internal_donotuse), 0, byU32);
+enum lz4_load_dict_mode { LD_FAST, LD_SLOW };
+#define HASH_UNIT sizeof(size_t)
+static int lz4_load_dict_internal(LZ4_stream_t *lz4_dict, const char *dictionary, int dict_size,
+				  enum lz4_load_dict_mode _ld)
+{
+	struct lz4_stream_internal *const dict = &lz4_dict->internal_donotuse;
+	const enum lz4_table_type table_type = BY_U32;
+	const u8 *p = (const u8 *)dictionary;
+	const u8 *const dict_end = p + dict_size;
+	u32 idx32;
+
+	/*
+	 * It's necessary to reset the context,
+	 * and not just continue it with prepareTable()
+	 * to avoid any risk of generating overflowing matchIndex
+	 * when compressing using this dictionary
+	 */
+	lz4_reset_stream(lz4_dict);
+
+	/*
+	 * We always increment the offset by LZ4_64K, since, if the dict is longer,
+	 * we truncate it to the last 64k, and if it's shorter, we still want to
+	 * advance by a whole window length so we can provide the guarantee that
+	 * there are only valid offsets in the window, which allows an optimization
+	 * in LZ4_compress_fast_continue() where it uses noDictIssue even when the
+	 * dictionary isn't a full 64k.
+	 */
+	dict->current_offset += LZ4_64K;
+	/*
+	 * no longer a cleared table : LZ4_prepareTable() must check it,
+	 * even when the dictionary is too small to be used
+	 */
+	dict->table_type = (u32)table_type;
+
+	if (dict_size < (int)HASH_UNIT)
+		return 0;
+
+	if ((dict_end - p) > LZ4_64K)
+		p = dict_end - LZ4_64K;
+	dict->dictionary = p;
+	dict->dict_size = (u32)(dict_end - p);
+	idx32 = dict->current_offset - dict->dict_size;
+
+	while (p <= dict_end - HASH_UNIT) {
+		u32 const h = lz4_hash_position(p, table_type);
+		/* Note: overwriting => favors positions end of dictionary */
+		lz4_put_index_on_hash(idx32, h, dict->hash_table, table_type);
+		p += 3;
+		idx32 += 3;
+	}
+
+	if (_ld == LD_SLOW) {
+		/*
+		 * Fill hash table with additional references, to improve compression
+		 * capability
+		 */
+		p = dict->dictionary;
+		idx32 = dict->current_offset - dict->dict_size;
+		while (p <= dict_end - HASH_UNIT) {
+			u32 const h = lz4_hash_position(p, table_type);
+			u32 const limit = dict->current_offset - LZ4_64K;
+
+			if (lz4_get_index_on_hash(h, dict->hash_table, table_type) <= limit) {
+				/*
+				 * Note: not overwriting => favors positions beginning of
+				 * dictionary
+				 */
+				lz4_put_index_on_hash(idx32, h, dict->hash_table, table_type);
+			}
+			p++;
+			idx32++;
+		}
+	}
+
+	return (int)dict->dict_size;
 }
 
-#if !defined(LZ4_STATIC_LINKING_ONLY_DISABLE_MEMORY_ALLOCATION)
-int LZ4_freeStream (LZ4_stream_t* LZ4_stream)
+int LZ4_loadDict(LZ4_stream_t *lz4_dict, const char *dictionary, int dict_size)
 {
-    if (!LZ4_stream) return 0;   /* support free on NULL */
-    DEBUGLOG(5, "LZ4_freeStream %p", (void*)LZ4_stream);
-    FREEMEM(LZ4_stream);
-    return (0);
-}
-#endif
-
-
-typedef enum { _ld_fast, _ld_slow } LoadDict_mode_e;
-#define HASH_UNIT sizeof(reg_t)
-static int LZ4_loadDict_internal(LZ4_stream_t* LZ4_dict,
-                    const char* dictionary, int dictSize,
-                    LoadDict_mode_e _ld)
-{
-    LZ4_stream_t_internal* const dict = &LZ4_dict->internal_donotuse;
-    const tableType_t tableType = byU32;
-    const BYTE* p = (const BYTE*)dictionary;
-    const BYTE* const dictEnd = p + dictSize;
-    U32 idx32;
-
-    DEBUGLOG(4, "LZ4_loadDict (%i bytes from %p into %p)", dictSize, (void*)dictionary, (void*)LZ4_dict);
-
-    /* It's necessary to reset the context,
-     * and not just continue it with prepareTable()
-     * to avoid any risk of generating overflowing matchIndex
-     * when compressing using this dictionary */
-    LZ4_resetStream(LZ4_dict);
-
-    /* We always increment the offset by 64 KB, since, if the dict is longer,
-     * we truncate it to the last 64k, and if it's shorter, we still want to
-     * advance by a whole window length so we can provide the guarantee that
-     * there are only valid offsets in the window, which allows an optimization
-     * in LZ4_compress_fast_continue() where it uses noDictIssue even when the
-     * dictionary isn't a full 64k. */
-    dict->currentOffset += 64 KB;
-    /* no longer a cleared table : LZ4_prepareTable() must check it,
-     * even when the dictionary is too small to be used */
-    dict->tableType = (U32)tableType;
-
-    if (dictSize < (int)HASH_UNIT) {
-        return 0;
-    }
-
-    if ((dictEnd - p) > 64 KB) p = dictEnd - 64 KB;
-    dict->dictionary = p;
-    dict->dictSize = (U32)(dictEnd - p);
-    idx32 = dict->currentOffset - dict->dictSize;
-
-    while (p <= dictEnd-HASH_UNIT) {
-        U32 const h = LZ4_hashPosition(p, tableType);
-        /* Note: overwriting => favors positions end of dictionary */
-        LZ4_putIndexOnHash(idx32, h, dict->hashTable, tableType);
-        p+=3; idx32+=3;
-    }
-
-    if (_ld == _ld_slow) {
-        /* Fill hash table with additional references, to improve compression capability */
-        p = dict->dictionary;
-        idx32 = dict->currentOffset - dict->dictSize;
-        while (p <= dictEnd-HASH_UNIT) {
-            U32 const h = LZ4_hashPosition(p, tableType);
-            U32 const limit = dict->currentOffset - 64 KB;
-            if (LZ4_getIndexOnHash(h, dict->hashTable, tableType) <= limit) {
-                /* Note: not overwriting => favors positions beginning of dictionary */
-                LZ4_putIndexOnHash(idx32, h, dict->hashTable, tableType);
-            }
-            p++; idx32++;
-        }
-    }
-
-    return (int)dict->dictSize;
-}
-
-int LZ4_loadDict(LZ4_stream_t* LZ4_dict, const char* dictionary, int dictSize)
-{
-    return LZ4_loadDict_internal(LZ4_dict, dictionary, dictSize, _ld_fast);
+	return lz4_load_dict_internal(lz4_dict, dictionary, dict_size, LD_FAST);
 }
 EXPORT_SYMBOL(LZ4_loadDict);
 
-int LZ4_loadDictSlow(LZ4_stream_t* LZ4_dict, const char* dictionary, int dictSize)
+void LZ4_attach_dictionary(LZ4_stream_t *working_stream, const LZ4_stream_t *dictionary_stream)
 {
-    return LZ4_loadDict_internal(LZ4_dict, dictionary, dictSize, _ld_slow);
+	const struct lz4_stream_internal *dict_ctx =
+		(!dictionary_stream) ? NULL : &dictionary_stream->internal_donotuse;
+
+	if (dict_ctx) {
+		/*
+		 * If the current offset is zero, we will never look in the
+		 * external dictionary context, since there is no value a table
+		 * entry can take that indicate a miss. In that case, we need
+		 * to bump the offset to something non-zero.
+		 */
+		if (working_stream->internal_donotuse.current_offset == 0) {
+			working_stream->internal_donotuse.current_offset = LZ4_64K;
+			/* no longer a cleared table : LZ4_prepareTable() must check it */
+			working_stream->internal_donotuse.table_type = (u32)BY_U32;
+		}
+
+		/* Don't actually attach an empty dictionary. */
+		if (dict_ctx->dict_size == 0)
+			dict_ctx = NULL;
+	}
+	working_stream->internal_donotuse.dict_ctx = dict_ctx;
 }
 
-void LZ4_attach_dictionary(LZ4_stream_t* workingStream, const LZ4_stream_t* dictionaryStream)
+static void lz4_renorm_dict_t(struct lz4_stream_internal *lz4_dict, int next_size)
 {
-    const LZ4_stream_t_internal* dictCtx = (dictionaryStream == NULL) ? NULL :
-        &(dictionaryStream->internal_donotuse);
+	if (lz4_dict->current_offset + (unsigned int)next_size >
+	    0x80000000) { /* potential ptrdiff_t overflow (32-bits mode) */
+		/* rescale hash table */
+		u32 const delta = lz4_dict->current_offset - LZ4_64K;
+		const u8 *dict_end = lz4_dict->dictionary + lz4_dict->dict_size;
+		int i;
 
-    DEBUGLOG(4, "LZ4_attach_dictionary (%p, %p, size %u)",
-             (void*)workingStream, (void*)dictionaryStream,
-             dictCtx != NULL ? dictCtx->dictSize : 0);
-
-    if (dictCtx != NULL) {
-        /* If the current offset is zero, we will never look in the
-         * external dictionary context, since there is no value a table
-         * entry can take that indicate a miss. In that case, we need
-         * to bump the offset to something non-zero.
-         */
-        if (workingStream->internal_donotuse.currentOffset == 0) {
-            workingStream->internal_donotuse.currentOffset = 64 KB;
-            /* no longer a cleared table : LZ4_prepareTable() must check it */
-            workingStream->internal_donotuse.tableType = (U32)byU32;
-        }
-
-        /* Don't actually attach an empty dictionary.
-         */
-        if (dictCtx->dictSize == 0) {
-            dictCtx = NULL;
-        }
-    }
-    workingStream->internal_donotuse.dictCtx = dictCtx;
+		for (i = 0; i < (int)LZ4_HASH_SIZE_U32; i++) {
+			if (lz4_dict->hash_table[i] < delta)
+				lz4_dict->hash_table[i] = 0;
+			else
+				lz4_dict->hash_table[i] -= delta;
+		}
+		lz4_dict->current_offset = LZ4_64K;
+		if (lz4_dict->dict_size > LZ4_64K)
+			lz4_dict->dict_size = LZ4_64K;
+		lz4_dict->dictionary = dict_end - lz4_dict->dict_size;
+	}
 }
 
-
-static void LZ4_renormDictT(LZ4_stream_t_internal* LZ4_dict, int nextSize)
+/*
+ * The history covers neither the full window (LZ4_64K) nor all positions since the start of
+ * indexes :
+ * the table may contain stale entries, from before the history, which must be rejected
+ * (dictSmall).
+ */
+static int lz4_is_dict_small(const struct lz4_stream_internal *stream_ptr)
 {
-    assert(nextSize >= 0);
-    if (LZ4_dict->currentOffset + (unsigned)nextSize > 0x80000000) {   /* potential ptrdiff_t overflow (32-bits mode) */
-        /* rescale hash table */
-        U32 const delta = LZ4_dict->currentOffset - 64 KB;
-        const BYTE* dictEnd = LZ4_dict->dictionary + LZ4_dict->dictSize;
-        int i;
-        DEBUGLOG(4, "LZ4_renormDictT");
-        for (i=0; i<LZ4_HASH_SIZE_U32; i++) {
-            if (LZ4_dict->hashTable[i] < delta) LZ4_dict->hashTable[i]=0;
-            else LZ4_dict->hashTable[i] -= delta;
-        }
-        LZ4_dict->currentOffset = 64 KB;
-        if (LZ4_dict->dictSize > 64 KB) LZ4_dict->dictSize = 64 KB;
-        LZ4_dict->dictionary = dictEnd - LZ4_dict->dictSize;
-    }
+	return (stream_ptr->dict_size < LZ4_64K) &&
+	       (stream_ptr->dict_size < stream_ptr->current_offset);
 }
 
-
-/* The history covers neither the full window (64 KB) nor all positions since the start of indexes :
- * the table may contain stale entries, from before the history, which must be rejected (dictSmall). */
-static int LZ4_isDictSmall(const LZ4_stream_t_internal* streamPtr)
-{
-    return (streamPtr->dictSize < 64 KB) && (streamPtr->dictSize < streamPtr->currentOffset);
-}
-
-/* from this input size (2 KB by default, at most 4 KB),
+/*
+ * from this input size (2 KB by default, at most LZ4_4K),
  * copying the tables of an attached dictionary is faster than looking into both tables.
- * The copy cost follows the table size. */
-#define LZ4_DICTCTX_COPY_THRESHOLD ((LZ4_HASHTABLESIZE / 8 < 4 KB) ? (LZ4_HASHTABLESIZE / 8) : 4 KB)
+ * The copy cost follows the table size.
+ */
+#define LZ4_DICTCTX_COPY_THRESHOLD \
+	((int)((LZ4_HASHTABLESIZE / 8 < LZ4_4K) ? (LZ4_HASHTABLESIZE / 8) : LZ4_4K))
 
-
-int LZ4_compress_fast_continue (LZ4_stream_t* LZ4_stream,
-                                const char* source, char* dest,
-                                int inputSize, int maxOutputSize,
-                                int acceleration)
+int LZ4_compress_fast_continue(LZ4_stream_t *lz4_stream, const char *source, char *dest,
+			       int input_size, int max_output_size, int acceleration)
 {
-    const tableType_t tableType = byU32;
-    LZ4_stream_t_internal* const streamPtr = &LZ4_stream->internal_donotuse;
-    const char* dictEnd = streamPtr->dictSize ? (const char*)streamPtr->dictionary + streamPtr->dictSize : NULL;
+	const enum lz4_table_type table_type = BY_U32;
+	struct lz4_stream_internal *const stream_ptr = &lz4_stream->internal_donotuse;
+	const char *dict_end = stream_ptr->dict_size ? (const char *)stream_ptr->dictionary +
+							       stream_ptr->dict_size :
+						       NULL;
 
-    DEBUGLOG(5, "LZ4_compress_fast_continue (inputSize=%i, dictSize=%u)", inputSize, streamPtr->dictSize);
+	/* new stream (no history) : clear the table beyond LZ4_CLEAR_TABLE_THRESHOLD */
+	if (stream_ptr->dict_size == 0 && !stream_ptr->dict_ctx &&
+	    input_size >= LZ4_CLEAR_TABLE_THRESHOLD)
+		lz4_prepare_table(stream_ptr, input_size, BY_U32);
 
-    /* new stream (no history) : clear the table beyond LZ4_CLEAR_TABLE_THRESHOLD */
-    if ((streamPtr->dictSize == 0) && (streamPtr->dictCtx == NULL) && (inputSize >= LZ4_CLEAR_TABLE_THRESHOLD))
-        LZ4_prepareTable(streamPtr, inputSize, byU32);
+	lz4_renorm_dict_t(stream_ptr, input_size); /* fix index overflow */
+	acceleration = lz4_clamp_acceleration(acceleration);
 
-    LZ4_renormDictT(streamPtr, inputSize);   /* fix index overflow */
-    acceleration = LZ4_clampAcceleration(acceleration);
+	/* invalidate tiny dictionaries */
+	if (stream_ptr->dict_size < 4 && dict_end != source &&
+	    input_size > 0 && !stream_ptr->dict_ctx) {
+		/* remove dictionary existence from history, to employ faster prefix mode */
+		stream_ptr->dict_size = 0;
+		stream_ptr->dictionary = (const u8 *)source;
+		dict_end = source;
+	}
 
-    /* invalidate tiny dictionaries */
-    if ( (streamPtr->dictSize < 4)     /* tiny dictionary : not enough for a hash */
-      && (dictEnd != source)           /* prefix mode */
-      && (inputSize > 0)               /* tolerance : don't lose history, in case next invocation would use prefix mode */
-      && (streamPtr->dictCtx == NULL)  /* usingDictCtx */
-      ) {
-        DEBUGLOG(5, "LZ4_compress_fast_continue: dictSize(%u) at addr:%p is too small", streamPtr->dictSize, (void*)streamPtr->dictionary);
-        /* remove dictionary existence from history, to employ faster prefix mode */
-        streamPtr->dictSize = 0;
-        streamPtr->dictionary = (const BYTE*)source;
-        dictEnd = source;
-    }
+	/* Check overlapping input/dictionary space */
+	{
+		const char *const source_end = source + input_size;
 
-    /* Check overlapping input/dictionary space */
-    {   const char* const sourceEnd = source + inputSize;
-        if ((sourceEnd > (const char*)streamPtr->dictionary) && (source < dictEnd)) {
-            /* only the part of the dictionary beyond input remains */
-            streamPtr->dictSize = (sourceEnd < dictEnd) ? (U32)(dictEnd - sourceEnd) : 0;
-            if (streamPtr->dictSize > 64 KB) streamPtr->dictSize = 64 KB;
-            if (streamPtr->dictSize < 4) streamPtr->dictSize = 0;
-            streamPtr->dictionary = (const BYTE*)dictEnd - streamPtr->dictSize;
-        }
-    }
+		if ((source_end > (const char *)stream_ptr->dictionary) && source < dict_end) {
+			/* only the part of the dictionary beyond input remains */
+			stream_ptr->dict_size =
+				(source_end < dict_end) ? (u32)(dict_end - source_end) : 0;
+			if (stream_ptr->dict_size > LZ4_64K)
+				stream_ptr->dict_size = LZ4_64K;
+			if (stream_ptr->dict_size < 4)
+				stream_ptr->dict_size = 0;
+			stream_ptr->dictionary = (const u8 *)dict_end - stream_ptr->dict_size;
+		}
+	}
 
-    /* prefix mode : source data follows dictionary */
-    if (dictEnd == source) {
-        if (LZ4_isDictSmall(streamPtr))
-            return LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, maxOutputSize, limitedOutput, tableType, withPrefix64k, dictSmall, acceleration);
-        else
-            return LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, maxOutputSize, limitedOutput, tableType, withPrefix64k, noDictIssue, acceleration);
-    }
+	/* prefix mode : source data follows dictionary */
+	if (dict_end == source) {
+		if (lz4_is_dict_small(stream_ptr))
+			return lz4_compress_generic(stream_ptr, source, dest, input_size, NULL,
+						    max_output_size, LIMITED_OUTPUT, table_type,
+						    WITH_PREFIX_64K, DICT_SMALL, acceleration);
+		else
+			return lz4_compress_generic(stream_ptr, source, dest, input_size, NULL,
+						    max_output_size, LIMITED_OUTPUT, table_type,
+						    WITH_PREFIX_64K, NO_DICT_ISSUE, acceleration);
+	}
 
-    /* external dictionary mode */
-    {   int result;
-        if (streamPtr->dictCtx) {
-            /* We depend here on the fact that dictCtx'es (produced by
-             * LZ4_loadDict) guarantee that their tables contain no references
-             * to offsets between dictCtx->currentOffset - 64 KB and
-             * dictCtx->currentOffset - dictCtx->dictSize. This makes it safe
-             * to use noDictIssue even when the dict isn't a full 64 KB.
-             */
-            if (inputSize >= LZ4_DICTCTX_COPY_THRESHOLD) {
-                /* For compressing large blobs, it is faster to pay the setup
-                 * cost to copy the dictionary's tables into the active context,
-                 * so that the compression loop is only looking into one table.
-                 */
-                LZ4_memcpy(streamPtr, streamPtr->dictCtx, sizeof(*streamPtr));
-                result = LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, maxOutputSize, limitedOutput, tableType, usingExtDict, noDictIssue, acceleration);
-            } else {
-                result = LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, maxOutputSize, limitedOutput, tableType, usingDictCtx, noDictIssue, acceleration);
-            }
-        } else {  /* external dictionary in the current context */
-            if (LZ4_isDictSmall(streamPtr)) {
-                result = LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, maxOutputSize, limitedOutput, tableType, usingExtDict, dictSmall, acceleration);
-            } else {
-                result = LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, maxOutputSize, limitedOutput, tableType, usingExtDict, noDictIssue, acceleration);
-            }
-        }
-        streamPtr->dictionary = (const BYTE*)source;
-        streamPtr->dictSize = (U32)inputSize;
-        return result;
-    }
+	/* external dictionary mode */
+	{
+		int result;
+
+		if (stream_ptr->dict_ctx) {
+			/*
+			 * We depend here on the fact that dictCtx'es (produced by
+			 * LZ4_loadDict) guarantee that their tables contain no references
+			 * to offsets between dictCtx->currentOffset - LZ4_64K and
+			 * dictCtx->currentOffset - dictCtx->dictSize. This makes it safe
+			 * to use noDictIssue even when the dict isn't a full LZ4_64K.
+			 */
+			if (input_size >= LZ4_DICTCTX_COPY_THRESHOLD) {
+				/*
+				 * For compressing large blobs, it is faster to pay the setup
+				 * cost to copy the dictionary's tables into the active
+				 * context,
+				 * so that the compression loop is only looking into one table.
+				 */
+				LZ4_memcpy(stream_ptr, stream_ptr->dict_ctx, sizeof(*stream_ptr));
+				result = lz4_compress_generic(stream_ptr, source, dest,
+							      input_size, NULL, max_output_size,
+							      LIMITED_OUTPUT, table_type,
+							      USING_EXT_DICT, NO_DICT_ISSUE,
+							      acceleration);
+			} else {
+				result = lz4_compress_generic(stream_ptr, source, dest,
+							      input_size, NULL, max_output_size,
+							      LIMITED_OUTPUT, table_type,
+							      USING_DICT_CTX, NO_DICT_ISSUE,
+							      acceleration);
+			}
+		} else { /* external dictionary in the current context */
+			if (lz4_is_dict_small(stream_ptr)) {
+				result = lz4_compress_generic(stream_ptr, source, dest,
+							      input_size, NULL, max_output_size,
+							      LIMITED_OUTPUT, table_type,
+							      USING_EXT_DICT, DICT_SMALL,
+							      acceleration);
+			} else {
+				result = lz4_compress_generic(stream_ptr, source, dest,
+							      input_size, NULL, max_output_size,
+							      LIMITED_OUTPUT, table_type,
+							      USING_EXT_DICT, NO_DICT_ISSUE,
+							      acceleration);
+			}
+		}
+		stream_ptr->dictionary = (const u8 *)source;
+		stream_ptr->dict_size = (u32)input_size;
+		return result;
+	}
 }
 EXPORT_SYMBOL(LZ4_compress_fast_continue);
 
-
-/* Hidden debug function, to force-test external dictionary mode */
-int LZ4_compress_forceExtDict (LZ4_stream_t* LZ4_dict, const char* source, char* dest, int srcSize)
-{
-    LZ4_stream_t_internal* const streamPtr = &LZ4_dict->internal_donotuse;
-    int result;
-
-    LZ4_renormDictT(streamPtr, srcSize);
-
-    if (LZ4_isDictSmall(streamPtr)) {
-        result = LZ4_compress_generic(streamPtr, source, dest, srcSize, NULL, 0, notLimited, byU32, usingExtDict, dictSmall, 1);
-    } else {
-        result = LZ4_compress_generic(streamPtr, source, dest, srcSize, NULL, 0, notLimited, byU32, usingExtDict, noDictIssue, 1);
-    }
-
-    streamPtr->dictionary = (const BYTE*)source;
-    streamPtr->dictSize = (U32)srcSize;
-
-    return result;
-}
-
-
-/*! LZ4_saveDict() :
- *  If previously compressed data block is not guaranteed to remain available at its memory location,
- *  save it into a safer place (char* safeBuffer).
- *  Note : no need to call LZ4_loadDict() afterwards, dictionary is immediately usable,
- *         one can therefore call LZ4_compress_fast_continue() right after.
+/*
+ * LZ4_saveDict() :
+ * If previously compressed data block is not guaranteed to remain available at its memory
+ * location,
+ * save it into a safer place (char* safeBuffer).
+ * Note : no need to call LZ4_loadDict() afterwards, dictionary is immediately usable,
+ * one can therefore call LZ4_compress_fast_continue() right after.
  * @return : saved dictionary size in bytes (necessarily <= dictSize), or 0 if error.
  */
-int LZ4_saveDict (LZ4_stream_t* LZ4_dict, char* safeBuffer, int dictSize)
+int LZ4_saveDict(LZ4_stream_t *lz4_dict, char *safe_buffer, int dict_size)
 {
-    LZ4_stream_t_internal* const dict = &LZ4_dict->internal_donotuse;
+	struct lz4_stream_internal *const dict = &lz4_dict->internal_donotuse;
 
-    DEBUGLOG(5, "LZ4_saveDict : dictSize=%i, safeBuffer=%p", dictSize, (void*)safeBuffer);
+	if (dict_size < 0)
+		dict_size = 0; /* invalid : save nothing, like LZ4_saveDictHC() */
+	/* useless to define a dictionary > LZ4_64K */
+	if ((u32)dict_size > LZ4_64K)
+		dict_size = LZ4_64K;
+	if ((u32)dict_size > dict->dict_size)
+		dict_size = (int)dict->dict_size;
 
-    if (dictSize < 0) dictSize = 0;   /* invalid : save nothing, like LZ4_saveDictHC() */
-    if ((U32)dictSize > 64 KB) { dictSize = 64 KB; } /* useless to define a dictionary > 64 KB */
-    if ((U32)dictSize > dict->dictSize) { dictSize = (int)dict->dictSize; }
+	if (dict_size > 0) {
+		const u8 *const previous_dict_end = dict->dictionary + dict->dict_size;
 
-    if (safeBuffer == NULL) assert(dictSize == 0);
-    if (dictSize > 0) {
-        const BYTE* const previousDictEnd = dict->dictionary + dict->dictSize;
-        assert(dict->dictionary);
-        LZ4_memmove(safeBuffer, previousDictEnd - dictSize, (size_t)dictSize);
-    }
+		LZ4_memmove(safe_buffer, previous_dict_end - dict_size, (size_t)dict_size);
+	}
 
-    dict->dictionary = (const BYTE*)safeBuffer;
-    dict->dictSize = (U32)dictSize;
+	dict->dictionary = (const u8 *)safe_buffer;
+	dict->dict_size = (u32)dict_size;
 
-    return dictSize;
+	return dict_size;
 }
 EXPORT_SYMBOL(LZ4_saveDict);
 
+/* Decompression functions */
 
-
-/*-*******************************
- *  Decompression functions
- ********************************/
-
-typedef enum { decode_full_block = 0, partial_decode = 1 } earlyEnd_directive;
+enum lz4_early_end_directive { DECODE_FULL_BLOCK = 0, PARTIAL_DECODE = 1 };
 
 #undef MIN
-#define MIN(a,b)    ( (a) < (b) ? (a) : (b) )
 
-
-/* variant for decompress_unsafe()
+/*
+ * variant for decompress_unsafe()
  * does not know end of input
  * presumes input is well formed
- * note : will consume at least one byte */
-static size_t read_long_length_no_check(const BYTE** pp)
+ * note : will consume at least one byte
+ */
+static size_t read_long_length_no_check(const u8 **pp)
 {
-    size_t b, l = 0;
-    do { b = **pp; (*pp)++; l += b; } while (b==255);
-    DEBUGLOG(6, "read_long_length_no_check: +length=%zu using %zu input bytes", l, l/255 + 1)
-    return l;
+	size_t b, l = 0;
+
+	do {
+		b = **pp;
+		(*pp)++;
+		l += b;
+	} while (b == 255);
+
+	return l;
 }
 
-/* core decoder variant for LZ4_decompress_fast*()
+/*
+ * core decoder variant for LZ4_decompress_fast*()
  * for legacy support only : these entry points are deprecated.
  * - Presumes input is correctly formed (no defense vs malformed inputs)
  * - Does not know input size (presume input buffer is "large enough")
  * - Decompress a full block (only)
  * @return : nb of bytes read from input.
  * Note : this variant is not optimized for speed, just for maintenance.
- *        the goal is to remove support of decompress_fast*() variants by v2.0
-**/
-LZ4_FORCE_INLINE int
-LZ4_decompress_unsafe_generic(
-                 const BYTE* const istart,
-                 BYTE* const ostart,
-                 int decompressedSize,
-
-                 size_t prefixSize,
-                 const BYTE* const dictStart,  /* only if dict==usingExtDict */
-                 const size_t dictSize         /* note: =0 if dictStart==NULL */
-                 )
+ * the goal is to remove support of decompress_fast*() variants by v2.0
+ */
+static __always_inline int
+lz4_decompress_unsafe_generic(const u8 *const istart, u8 *const ostart,
+			      int decompressed_size, size_t prefix_size,
+			      const u8 *const dict_start, const size_t dict_size)
 {
-    const BYTE* ip = istart;
-    BYTE* op = (BYTE*)ostart;
-    BYTE* oend;
-    const BYTE* const prefixStart = ostart - prefixSize;
+	const u8 *ip = istart;
+	u8 *op = (u8 *)ostart;
+	u8 *oend;
+	const u8 *const prefix_start = ostart - prefix_size;
 
-    DEBUGLOG(5, "LZ4_decompress_unsafe_generic");
-    if (dictStart == NULL) assert(dictSize == 0);
-    if (decompressedSize < 0) return -1;
-    oend = ostart + decompressedSize;
+	if (decompressed_size < 0)
+		return -1;
+	oend = ostart + decompressed_size;
 
-    while (1) {
-        /* start new sequence */
-        unsigned token = *ip++;
+	while (1) {
+		/* start new sequence */
+		unsigned int token = *ip++;
 
-        /* literals */
-        {   size_t ll = token >> ML_BITS;
-            if (ll==15) {
-                /* long literal length */
-                ll += read_long_length_no_check(&ip);
-            }
-            if ((size_t)(oend-op) < ll) return -1; /* output buffer overflow */
-            LZ4_memmove(op, ip, ll); /* support in-place decompression */
-            op += ll;
-            ip += ll;
-            if ((size_t)(oend-op) < MFLIMIT) {
-                if (op==oend) break;  /* end of block */
-                DEBUGLOG(5, "invalid: literals end at distance %zi from end of block", oend-op);
-                /* incorrect end of block :
-                 * last match must start at least MFLIMIT==12 bytes before end of output block */
-                return -1;
-        }   }
+		/* literals */
+		{
+			size_t ll = token >> ML_BITS;
 
-        /* match */
-        {   size_t ml = token & 15;
-            size_t const offset = LZ4_readLE16(ip);
-            ip+=2;
+			if (ll == 15) {
+				/* long literal length */
+				ll += read_long_length_no_check(&ip);
+			}
+			if ((size_t)(oend - op) < ll)
+				return -1; /* output buffer overflow */
+			LZ4_memmove(op, ip, ll); /* support in-place decompression */
+			op += ll;
+			ip += ll;
+			if ((size_t)(oend - op) < MFLIMIT) {
+				if (op == oend)
+					break; /* end of block */
 
-            if (ml==15) {
-                /* long literal length */
-                ml += read_long_length_no_check(&ip);
-            }
-            ml += MINMATCH;
+				/*
+				 * incorrect end of block :
+				 * last match must start at least MFLIMIT==12 bytes before end
+				 * of output block
+				 */
+				return -1;
+			}
+		}
 
-            if ((size_t)(oend-op) < ml) return -1; /* output buffer overflow */
+		/* match */
+		{
+			size_t ml = token & 15;
+			size_t const offset = lz4_read_le16(ip);
 
-            {   const BYTE* match = op - offset;
+			ip += 2;
 
-                /* out of range */
-                if (offset > (size_t)(op - prefixStart) + dictSize) {
-                    DEBUGLOG(6, "offset out of range");
-                    return -1;
-                }
+			if (ml == 15) {
+				/* long literal length */
+				ml += read_long_length_no_check(&ip);
+			}
+			ml += MINMATCH;
 
-                /* check special case : extDict */
-                if (offset > (size_t)(op - prefixStart)) {
-                    /* extDict scenario */
-                    const BYTE* const dictEnd = dictStart + dictSize;
-                    const BYTE* extMatch = dictEnd - (offset - (size_t)(op-prefixStart));
-                    size_t const extml = (size_t)(dictEnd - extMatch);
-                    if (extml > ml) {
-                        /* match entirely within extDict */
-                        LZ4_memmove(op, extMatch, ml);
-                        op += ml;
-                        ml = 0;
-                    } else {
-                        /* match split between extDict & prefix */
-                        LZ4_memmove(op, extMatch, extml);
-                        op += extml;
-                        ml -= extml;
-                    }
-                    match = prefixStart;
-                }
+			if ((size_t)(oend - op) < ml)
+				return -1; /* output buffer overflow */
 
-                /* match copy - slow variant, supporting overlap copy */
-                {   size_t u;
-                    for (u=0; u<ml; u++) {
-                        op[u] = match[u];
-            }   }   }
-            op += ml;
-            if ((size_t)(oend-op) < LASTLITERALS) {
-                DEBUGLOG(5, "invalid: match ends at distance %zi from end of block", oend-op);
-                /* incorrect end of block :
-                 * last match must stop at least LASTLITERALS==5 bytes before end of output block */
-                return -1;
-            }
-        } /* match */
-    } /* main loop */
-    return (int)(ip - istart);
+			{
+				const u8 *match = op - offset;
+
+				/* out of range */
+				if (offset > (size_t)(op - prefix_start) + dict_size)
+					return -1;
+
+				/* check special case : extDict */
+				if (offset > (size_t)(op - prefix_start)) {
+					/* extDict scenario */
+					const u8 *const dict_end = dict_start + dict_size;
+					const u8 *ext_match =
+						dict_end - (offset - (size_t)(op - prefix_start));
+					size_t const extml = (size_t)(dict_end - ext_match);
+
+					if (extml > ml) {
+						/* match entirely within extDict */
+						LZ4_memmove(op, ext_match, ml);
+						op += ml;
+						ml = 0;
+					} else {
+						/* match split between extDict & prefix */
+						LZ4_memmove(op, ext_match, extml);
+						op += extml;
+						ml -= extml;
+					}
+					match = prefix_start;
+				}
+
+				/* match copy - slow variant, supporting overlap copy */
+				{
+					size_t u;
+
+					for (u = 0; u < ml; u++)
+						op[u] = match[u];
+				}
+			}
+			op += ml;
+			if ((size_t)(oend - op) < LASTLITERALS) {
+				/*
+				 * incorrect end of block :
+				 * last match must stop at least LASTLITERALS==5 bytes before
+				 * end of output block
+				 */
+				return -1;
+			}
+		} /* match */
+	} /* main loop */
+	return (int)(ip - istart);
 }
 
-
-/* Read the variable-length literal or match length.
+/*
+ * Read the variable-length literal or match length.
  *
  * @ipPtr : pointer to input pointer, will be advanced
  * @ilimit : read is forbidden beyond this position (must be within input buffer)
-**/
-typedef size_t Rvl_t;
-static const Rvl_t rvl_error = (Rvl_t)(-1);
-LZ4_FORCE_INLINE Rvl_t
-read_variable_length(const BYTE** ipPtr, const BYTE* ilimit)
+ */
+static const size_t rvl_error = (size_t)(-1);
+static __always_inline size_t read_variable_length(const u8 **ip_ptr, const u8 *ilimit)
 {
-    Rvl_t s, length = 0;
-    assert(ipPtr != NULL);
-    assert(*ipPtr !=  NULL);
-    assert(ilimit != NULL);
-    if (unlikely((*ipPtr) >= ilimit)) {    /* read limit reached */
-        return rvl_error;
-    }
-    s = **ipPtr;
-    (*ipPtr)++;
-    length += s;
-    if (likely(s != 255)) return length;
-    do {
-        if (unlikely((*ipPtr) >= ilimit)) {    /* read limit reached */
-            return rvl_error;
-        }
-        s = **ipPtr;
-        (*ipPtr)++;
-        length += s;
-        /* accumulator overflow detection (32-bit mode only) */
-        if ((sizeof(length) < 8) && unlikely(length > ((Rvl_t)(-1)/2)) ) {
-            return rvl_error;
-        }
-    } while (s == 255);
+	size_t s, length = 0;
 
-    return length;
+	if (unlikely((*ip_ptr) >= ilimit)) { /* read limit reached */
+		return rvl_error;
+	}
+	s = **ip_ptr;
+	(*ip_ptr)++;
+	length += s;
+	if (likely(s != 255))
+		return length;
+	do {
+		if (unlikely((*ip_ptr) >= ilimit)) { /* read limit reached */
+			return rvl_error;
+		}
+		s = **ip_ptr;
+		(*ip_ptr)++;
+		length += s;
+		/* accumulator overflow detection (32-bit mode only) */
+		if ((sizeof(length) < 8) && unlikely(length > ((size_t)(-1) / 2)))
+			return rvl_error;
+	} while (s == 255);
+
+	return length;
 }
 
-/* LZ4_copyMatchExact() :
+/*
+ * LZ4_copyMatchExact() :
  * copy a match of length bytes from match to op (match < op, overlap allowed),
  * writing nothing beyond op+length. Invalid offset 0 (match == op) produces 0 bytes.
  * Not inlined : rarely used, its memcpy() calls would burden the decoder's hot loops.
- * @return : output position after the match */
-LZ4_FORCE_NOINLINE BYTE*
-LZ4_copyMatchExact(BYTE* op, const BYTE* match, size_t length)
+ * @return : output position after the match
+ */
+static noinline u8 *lz4_copy_match_exact(u8 *op, const u8 *match, size_t length)
 {
-    if (unlikely(match == op)) {   /* invalid offset 0 : clear the match segment, see doc/lz4_Block_format.md */
-        MEM_INIT(op, 0, length);
-        return op + length;
-    }
-    /* bytes from match to op repeat with period (op-match) :
-     * copy all of them, so the distance doubles at each round.
-     * Beyond 2 KB, keep the distance : larger copies of just written data are slower */
-    while (length > (size_t)(op - match)) {
-        size_t const available = (size_t)(op - match);
-        LZ4_memcpy(op, match, available);
-        op += available;
-        length -= available;
-        if (available >= 2048) match += available;
-    }
-    LZ4_memcpy(op, match, length);
-    return op + length;
+	if (unlikely(match ==
+		/* invalid offset 0 : clear the match segment, see doc/lz4_Block_format.md */
+		     op)) {
+		MEM_INIT(op, 0, length);
+		return op + length;
+	}
+	/*
+	 * bytes from match to op repeat with period (op-match) :
+	 * copy all of them, so the distance doubles at each round.
+	 * Beyond 2 KB, keep the distance : larger copies of just written data are slower
+	 */
+	while (length > (size_t)(op - match)) {
+		size_t const available = (size_t)(op - match);
+
+		LZ4_memcpy(op, match, available);
+		op += available;
+		length -= available;
+		if (available >= 2048)
+			match += available;
+	}
+	LZ4_memcpy(op, match, length);
+	return op + length;
 }
 
-/* LZ4_copyExtDictMatch() :
+/*
+ * LZ4_copyExtDictMatch() :
  * copy a match starting within the external dictionary (match < lowPrefix),
  * possibly stretching into the current block.
- * @return : output position after the match */
-LZ4_FORCE_INLINE BYTE*
-LZ4_copyExtDictMatch(BYTE* op, const BYTE* match, size_t length,
-                     const BYTE* lowPrefix, const BYTE* dictEnd)
-{
-    if (length <= (size_t)(lowPrefix-match)) {
-        /* match fits entirely within external dictionary : just copy */
-        LZ4_memmove(op, dictEnd - (lowPrefix-match), length);
-        return op + length;
-    } else {
-        /* match stretches into both external dictionary and current block */
-        size_t const copySize = (size_t)(lowPrefix - match);
-        LZ4_memcpy(op, dictEnd - copySize, copySize);
-        return LZ4_copyMatchExact(op + copySize, lowPrefix, length - copySize);
-    }
-}
-
-/*! LZ4_decompress_generic() :
- *  This generic decompression function covers all use cases.
- *  It shall be instantiated several times, using different sets of directives.
- *  Note that it is important for performance that this function really get inlined,
- *  in order to remove useless branches during compilation optimization.
+ * @return : output position after the match
  */
-LZ4_FORCE_INLINE int
-LZ4_decompress_generic(
-                 const char* const src,
-                 char* const dst,
-                 int srcSize,
-                 int outputSize,         /* dstCapacity, or MIN(targetOutputSize, dstCapacity) when partialDecoding */
-
-                 earlyEnd_directive partialDecoding,  /* full, partial */
-                 dict_directive dict,                 /* noDict, withPrefix64k, usingExtDict */
-                 const BYTE* const lowPrefix,  /* always <= dst, == dst when no prefix */
-                 const BYTE* const dictStart,  /* only if dict==usingExtDict */
-                 const size_t dictSize         /* note : = 0 if noDict */
-                 )
+static __always_inline u8 *lz4_copy_ext_dict_match(u8 *op, const u8 *match, size_t length,
+						   const u8 *low_prefix, const u8 *dict_end)
 {
-    if ((src == NULL) || (outputSize < 0)) { return -1; }
+	if (length <= (size_t)(low_prefix - match)) {
+		/* match fits entirely within external dictionary : just copy */
+		LZ4_memmove(op, dict_end - (low_prefix - match), length);
+		return op + length;
+	}
+	/* match stretches into both external dictionary and current block */
+	size_t const copy_size = (size_t)(low_prefix - match);
 
-    {   const BYTE* ip = (const BYTE*) src;
-        const BYTE* const iend = ip + srcSize;
-
-        BYTE* op = (BYTE*) dst;
-        BYTE* const oend = op + outputSize;
-
-        const BYTE* const dictEnd = (dictStart == NULL) ? NULL : dictStart + dictSize;
-
-        /* withPrefix64k : offset <= 65535 can't reach beyond the 64 KB prefix */
-        const int checkOffset = (dict != withPrefix64k) && (dictSize < (int)(64 KB));
-
-
-        /* Set up the "end" pointers for the shortcut. */
-        const BYTE* const shortiend = iend - 14 /*maxLL*/ - 2 /*offset*/;
-        const BYTE* const shortoend = oend - 14 /*maxLL*/ - 18 /*maxML*/;
-
-        /* shared by both loops : the fast loop can hand over a decoded match (safe_match_copy) */
-        const BYTE* match;
-        size_t offset;
-        size_t ml;   /* match length */
-
-
-        DEBUGLOG(5, "LZ4_decompress_generic (srcSize:%i, dstSize:%i)", srcSize, outputSize);
-
-        /* Special cases */
-        assert(lowPrefix <= op);
-        if (unlikely(outputSize==0)) {
-            /* Empty output buffer */
-            if (partialDecoding) return 0;
-            if ((srcSize==1) && (*ip==0)) return 0;   /* empty block */
-            return (srcSize > 1) ? -2 : -1;   /* -2 : output buffer too small */
-        }
-        if (unlikely(srcSize<=0)) { return -1; }
-
-    /* LZ4_FAST_DEC_LOOP:
-     * designed for modern OoO performance cpus,
-     * where copying reliably 32-bytes is preferable to an unpredictable branch.
-     * note : fast loop may show a regression for some client arm chips. */
-#if LZ4_FAST_DEC_LOOP
-        if ((oend - op) < FASTLOOP_SAFE_DISTANCE) {
-            DEBUGLOG(6, "move to safe decode loop");
-            goto safe_decode;
-        }
-        /* Ring buffer restarting at its beginning : the oldest referenced history (max distance behind op)
-         * lies in the external dictionary, ahead of op, always at the same distance.
-         * Rings sized with the former LZ4_DECODER_RING_BUFFER_SIZE() (margin 14, up to v1.10.0)
-         * still work, but leave as little as 16 bytes :
-         * the fast loop's wide copies could overwrite it, the safe loop's can't. */
-        if ( (dict==usingExtDict)
-          && ((uptrval)dictEnd - (uptrval)lowPrefix - LZ4_DISTANCE_ABSOLUTE_MAX < FASTLOOP_SAFE_DISTANCE) ) {
-            DEBUGLOG(6, "history just ahead : move to safe decode loop");
-            goto safe_decode;
-        }
-
-        /* Fast loop : decode sequences as long as output < oend-FASTLOOP_SAFE_DISTANCE,
-         * and input is not too close to iend.
-         * It hands over to the safe loop either at a sequence start (break),
-         * or once a match is fully decoded (goto safe_match_copy). */
-        DEBUGLOG(6, "using fast decode loop");
-        while (1) {
-            unsigned token;
-            size_t ll;   /* literal length */
-            BYTE* cpy;
-            /* Main fastloop assertion: We can always wildcopy FASTLOOP_SAFE_DISTANCE */
-            assert(oend - op >= FASTLOOP_SAFE_DISTANCE);
-            assert(ip < iend);
-            token = *ip++;
-            ll = token >> ML_BITS;
-            DEBUGLOG(7, "blockPos%6u: litLength token = %u", (unsigned)(op-(BYTE*)dst), (unsigned)ll);
-
-            /* too close to input end : the safe loop restarts this sequence */
-            if (ip > iend-(16 + 1/*max lit + offset + nextToken*/)) { ip--; break; }
-
-            /* decode literal length */
-            if (ll == RUN_MASK) {
-                /* literal length >= RUN_MASK means >= RUN_MASK literal bytes follow the extension bytes,
-                 * so extension bytes cannot reach the last RUN_MASK bytes of input */
-                const BYTE* const tokenPos = ip-1;
-                size_t const addl = read_variable_length(&ip, iend - RUN_MASK);
-                if (addl == rvl_error) {
-                    DEBUGLOG(6, "error reading long literal length");
-                    goto _output_error;
-                }
-                ll += addl;
-                if (unlikely((uptrval)(op)+ll<(uptrval)(op))) { goto _output_error; } /* overflow detection */
-                if (unlikely((uptrval)(ip)+ll<(uptrval)(ip))) { goto _output_error; } /* overflow detection */
-
-                /* copy literals, unless too close to the end for a wild copy :
-                 * nothing is written yet, so the safe loop can restart this sequence */
-                cpy = op+ll;
-                LZ4_STATIC_ASSERT(MFLIMIT >= WILDCOPYLENGTH);
-              #if LZ4_WILDCOPY64
-                if ((cpy>oend-64) || (ip+ll>iend-64)) { ip = tokenPos; break; }
-                LZ4_wildCopy64(op, ip, cpy);
-              #else
-                if ((cpy>oend-32) || (ip+ll>iend-32)) { ip = tokenPos; break; }
-                LZ4_wildCopy32(op, ip, cpy);
-              #endif
-                ip += ll; op = cpy;
-            } else {
-                DEBUGLOG(7, "copy %u bytes in a 16-bytes stripe", (unsigned)ll);
-                /* Literals can only be <= 14, but hope compilers optimize better when copy by a register size */
-                LZ4_memcpy(op, ip, 16);
-                ip += ll; op += ll;
-            }
-
-            /* get offset */
-            offset = LZ4_readLE16(ip); ip+=2;
-            DEBUGLOG(6, "blockPos%6u: offset = %u", (unsigned)(op-(BYTE*)dst), (unsigned)offset);
-            match = op - offset;
-            assert(match <= op);  /* overflow check */
-
-            /* get matchlength */
-            ml = token & ML_MASK;
-            DEBUGLOG(7, "  match length token = %u (len==%u)", (unsigned)ml, (unsigned)ml+MINMATCH);
-
-            if (ml == ML_MASK) {
-                /* after match length extension bytes, at least 1 token + LASTLITERALS literals must remain */
-                size_t const addl = read_variable_length(&ip, iend - (1 + LASTLITERALS));
-                if (addl == rvl_error) {
-                    DEBUGLOG(5, "error reading long match length");
-                    goto _output_error;
-                }
-                ml += addl;
-                DEBUGLOG(7, "  long match length == %u", (unsigned)ml + MINMATCH);
-                if (unlikely((uptrval)(op)+ml<(uptrval)op)) { goto _output_error; } /* overflow detection */
-            }
-            ml += MINMATCH;
-
-            if (op + ml >= oend - FASTLOOP_SAFE_DISTANCE) {
-                DEBUGLOG(7, "moving to safe_match_copy (ml==%u)", (unsigned)ml);
-                goto safe_match_copy;
-            }
-
-            /* match length from token only (<= 18), no overlap, within prefix : copy 18 bytes */
-            if ( ((token & ML_MASK) != ML_MASK) && (offset >= 8)
-              && ((dict == withPrefix64k) || (match >= lowPrefix)) ) {
-                assert(match >= lowPrefix);
-                assert(match <= op);
-                assert(op + 18 <= oend);
-                LZ4_memcpy(op, match, 8);
-                LZ4_memcpy(op+8, match+8, 8);
-                LZ4_memcpy(op+16, match+16, 2);
-                op += ml;
-                continue;
-            }
-
-            /* match ends far from oend : no end-of-block condition to check */
-            assert(op + ml < oend - FASTLOOP_SAFE_DISTANCE);
-
-            if ( checkOffset && (unlikely(match + dictSize < lowPrefix)) ) {
-                DEBUGLOG(5, "Error : pos=%zi, offset=%zi => outside buffers", op-lowPrefix, op-match);
-                goto _offset_error;
-            }
-            /* match starting within external dictionary */
-            if ((dict==usingExtDict) && (match < lowPrefix)) {
-                size_t const inDict = (size_t)(lowPrefix - match);
-                assert(dictEnd != NULL);
-                if (ml + 16 <= inDict) {
-                    /* match within dictionary, followed by 16 more bytes of dictionary : wild copy */
-                    LZ4_wildCopy16(op, dictEnd - inDict, op + ml);
-                    op += ml;
-                    continue;
-                }
-                op = LZ4_copyExtDictMatch(op, match, ml, lowPrefix, dictEnd);
-                continue;
-            }
-
-            /* copy match within block */
-            cpy = op + ml;
-
-            assert((op <= oend) && (oend-op >= 64));
-            if (unlikely(offset<16)) {
-                LZ4_memcpy_using_offset(op, match, cpy, offset);
-    #if LZ4_WILDCOPY64
-            } else if (offset >= 64) {
-                LZ4_wildCopy64(op, match, cpy);
-    #endif
-            } else {
-                LZ4_wildCopy32(op, match, cpy);
-            }
-
-            op = cpy;   /* wildcopy correction */
-        }
-    safe_decode:
-#endif
-
-        /* Safe loop : decode remaining sequences, without writing beyond oend nor reading beyond iend.
-         * With LZ4_FAST_DEC_LOOP, that's the end of the block (or a block too small for the fast loop),
-         * entered at a sequence start, or at safe_match_copy with a decoded match.
-         * Without it, that's the whole block. */
-        DEBUGLOG(6, "using safe decode loop");
-        while (1) {
-            unsigned token;
-            size_t ll;   /* literal length */
-            BYTE* cpy;
-            assert(ip < iend);
-            token = *ip++;
-            ll = token >> ML_BITS;
-            DEBUGLOG(7, "blockPos%6u: litLength token = %u", (unsigned)(op-(BYTE*)dst), (unsigned)ll);
-
-            /* A two-stage shortcut for the most common case:
-             * 1) If the literal length is 0..14, and there is enough space,
-             * enter the shortcut and copy 16 bytes on behalf of the literals.
-             * 2) Further if the match length is 4..18, copy 18 bytes in a similar
-             * manner; but we ensure that there's enough space in the output for
-             * those 18 bytes earlier, upon entering the shortcut (in other words,
-             * there is a combined check for both stages).
-             */
-            if ( (ll != RUN_MASK)
-                /* strictly "less than" on input, to re-enter the loop with at least one byte */
-              && likely((ip < shortiend) & (op <= shortoend)) ) {
-                /* Copy the literals */
-                LZ4_memcpy(op, ip, 16);
-                op += ll; ip += ll;
-
-                /* The second stage: prepare for match copying, decode full info.
-                 * If it doesn't work out, the info won't be wasted. */
-                offset = LZ4_readLE16(ip); ip += 2;
-                match = op - offset;
-                assert(match <= op); /* check overflow */
-                ml = token & ML_MASK;
-                DEBUGLOG(7, "blockPos%6u: matchLength token = %u (len=%u)", (unsigned)(op-(BYTE*)dst), (unsigned)ml, (unsigned)ml + 4);
-
-                /* Do not deal with overlapping matches. */
-                if ( (ml != ML_MASK)
-                  && (offset >= 8)
-                  && (dict==withPrefix64k || match >= lowPrefix) ) {
-                    /* Copy the match. */
-                    LZ4_memcpy(op + 0, match + 0, 8);
-                    LZ4_memcpy(op + 8, match + 8, 8);
-                    LZ4_memcpy(op +16, match +16, 2);
-                    op += ml + MINMATCH;
-                    /* Both stages worked, load the next token. */
-                    continue;
-                }
-                /* The second stage didn't work out, but the info is ready for the match copy below. */
-            } else {
-                /* decode literal length */
-                if (ll == RUN_MASK) {
-                    /* literal length >= RUN_MASK means >= RUN_MASK literal bytes follow the extension bytes,
-                     * so extension bytes cannot reach the last RUN_MASK bytes of input */
-                    size_t const addl = read_variable_length(&ip, iend-RUN_MASK);
-                    if (addl == rvl_error) { goto _output_error; }
-                    ll += addl;
-                    if (unlikely((uptrval)(op)+ll<(uptrval)(op))) { goto _output_error; } /* overflow detection */
-                    if (unlikely((uptrval)(ip)+ll<(uptrval)(ip))) { goto _output_error; } /* overflow detection */
-                }
-
-                /* copy literals */
-                cpy = op+ll;
-                LZ4_STATIC_ASSERT(MFLIMIT >= WILDCOPYLENGTH);
-                if ((cpy>oend-MFLIMIT) || (ip+ll>iend-(2+1+LASTLITERALS))) {
-                    /* close to input or output end : these must be the last literals of the block,
-                     * except with partialDecoding, which can also stop within them */
-                    if (partialDecoding) {
-                        /* stop at input end, or when output is full */
-                        ll = MIN(ll, (size_t)(iend-ip));
-                        ll = MIN(ll, (size_t)(oend-op));
-                    } else if ((ip+ll != iend) || (cpy > oend)) {
-                        /* last literals must end exactly at input end, within output */
-                        DEBUGLOG(5, "invalid last literals : they end at iend%+zi and oend%+zi", (ip+ll)-iend, cpy-oend);
-                        if ((ip+ll <= iend) && (cpy > oend-MFLIMIT)) goto _dst_too_small;   /* output full, input left */
-                        goto _output_error;
-                    }
-                    LZ4_memmove(op, ip, ll);  /* supports overlapping memory regions, for in-place decompression scenarios */
-                    ip += ll;
-                    op += ll;
-                    /* end of block, unless partialDecoding can go on : output not full, input left for a match */
-                    if (!partialDecoding || (op == oend) || (ip >= (iend-2))) {
-                        break;
-                    }
-                } else {
-                    LZ4_wildCopy8(op, ip, cpy);   /* can overwrite up to 8 bytes beyond cpy */
-                    ip += ll; op = cpy;
-                }
-
-                /* get offset */
-                offset = LZ4_readLE16(ip); ip+=2;
-                match = op - offset;
-
-                /* get matchlength */
-                ml = token & ML_MASK;
-                DEBUGLOG(7, "blockPos%6u: matchLength token = %u", (unsigned)(op-(BYTE*)dst), (unsigned)ml);
-            }
-
-            /* literals copied, offset decoded, ml == match length token */
-            if (ml == ML_MASK) {
-                /* after match length extension bytes, at least 1 token + LASTLITERALS literals must remain */
-                size_t const addl = read_variable_length(&ip, iend - (1 + LASTLITERALS));
-                if (addl == rvl_error) { goto _output_error; }
-                ml += addl;
-                if (unlikely((uptrval)(op)+ml<(uptrval)op)) goto _output_error;   /* overflow detection */
-            }
-            ml += MINMATCH;
-
-#if LZ4_FAST_DEC_LOOP
-        safe_match_copy:
-#endif
-            /* literals copied, match fully decoded (ml includes MINMATCH), offset not validated yet */
-            if ((checkOffset) && (unlikely(match + dictSize < lowPrefix))) goto _offset_error;   /* Error : offset outside buffers */
-
-            /* end of block : the last LASTLITERALS bytes must be literals */
-            assert(op <= oend);
-            if (unlikely(op+ml > oend-LASTLITERALS)) {
-                if (partialDecoding) ml = MIN(ml, (size_t)(oend-op));   /* partialDecoding : may end anywhere */
-                else goto _dst_too_small;
-            }
-
-            /* match starting within external dictionary */
-            if ((dict==usingExtDict) && (match < lowPrefix)) {
-                assert(dictEnd != NULL);
-                op = LZ4_copyExtDictMatch(op, match, ml, lowPrefix, dictEnd);
-                continue;
-            }
-            assert(match >= lowPrefix);
-
-            /* close to block end : no wild copy */
-            if (unlikely(op+ml > oend-MATCH_SAFEGUARD_DISTANCE)) {
-                op = LZ4_copyMatchExact(op, match, ml);
-                if (op == oend) { break; }   /* partialDecoding : output buffer full */
-                continue;
-            }
-
-            /* copy match within block */
-            cpy = op + ml;
-            LZ4_memcpy_using_offset_base(op, match, cpy, offset);
-            op = cpy;   /* wildcopy correction */
-        }
-
-        /* end of decoding */
-        DEBUGLOG(5, "decoded %i bytes", (int) (((char*)op)-dst));
-        return (int) (((char*)op)-dst);     /* Nb of output bytes decoded */
-
-        /* errors : see LZ4_decompress_safe() in lz4.h */
-    _output_error:
-        return -1;
-    _dst_too_small:
-        return -2;
-    _offset_error:
-        return -3;
-    }
+	LZ4_memcpy(op, dict_end - copy_size, copy_size);
+	return lz4_copy_match_exact(op + copy_size, low_prefix, length - copy_size);
 }
 
-
-/*===== Instantiate the API decoding functions. =====*/
-
-LZ4_FORCE_O2
-int LZ4_decompress_safe(const char* source, char* dest, int compressedSize, int maxDecompressedSize)
+/*
+ * LZ4_decompress_generic() :
+ * This generic decompression function covers all use cases.
+ * It shall be instantiated several times, using different sets of directives.
+ * Note that it is important for performance that this function really get inlined,
+ * in order to remove useless branches during compilation optimization.
+ */
+static __always_inline int
+__lz4_decompress_generic(const char *const src, char *const dst, const u8 *ip,
+			 u8 *op, int src_size, int output_size,
+			 enum lz4_early_end_directive partial_decoding,
+			 enum lz4_dict_directive dict,
+			 const u8 *const low_prefix,
+			 const u8 *const dict_start, const size_t dict_size)
 {
-    return LZ4_decompress_generic(source, dest, compressedSize, maxDecompressedSize,
-                                  decode_full_block, noDict,
-                                  (BYTE*)dest, NULL, 0);
+	if (!src || output_size < 0)
+		return -1;
+
+	{
+		const u8 *const iend = (const u8 *)src + src_size;
+		u8 *const oend = (u8 *)dst + output_size;
+
+		const u8 *const dict_end = (!dict_start) ? NULL : dict_start + dict_size;
+
+		/* withPrefix64k : offset <= 65535 can't reach beyond the LZ4_64K prefix */
+		const int check_offset = (dict != WITH_PREFIX_64K) &&
+					 (dict_size < (int)(LZ4_64K));
+
+		/* Set up the "end" pointers for the shortcut. */
+		const u8 *const shortiend = iend - 14 /* maxLL */ - 2 /* offset */;
+		const u8 *const shortoend = oend - 14 /* maxLL */ - 18 /* maxML */;
+
+		/*
+		 * shared by both loops : the fast loop can hand over a decoded match
+		 * (safe_match_copy)
+		 */
+		const u8 *match;
+		size_t offset;
+		size_t ml; /* match length */
+
+		/* Special cases */
+
+		if (unlikely(output_size == 0)) {
+			/* Empty output buffer */
+			if (partial_decoding)
+				return 0;
+			if (src_size == 1 && (*ip == 0))
+				return 0; /* empty block */
+			return (src_size > 1) ? -2 : -1; /* -2 : output buffer too small */
+		}
+		if (unlikely(src_size <= 0))
+			return -1;
+
+		/*
+		 * LZ4_FAST_DEC_LOOP:
+		 * designed for modern OoO performance cpus,
+		 * where copying reliably 32-bytes is preferable to an unpredictable branch.
+		 * note : fast loop may show a regression for some client arm chips.
+		 */
+#if LZ4_FAST_DEC_LOOP
+		if ((oend - op) < FASTLOOP_SAFE_DISTANCE)
+			goto safe_decode;
+		/*
+		 * Ring buffer restarting at its beginning : the oldest referenced history (max
+		 * distance behind op)
+		 * lies in the external dictionary, ahead of op, always at the same distance.
+		 * Rings sized with the former LZ4_DECODER_RING_BUFFER_SIZE() (margin 14, up to
+		 * v1.10.0)
+		 * still work, but leave as little as 16 bytes :
+		 * the fast loop's wide copies could overwrite it, the safe loop's can't.
+		 */
+		if (dict == USING_EXT_DICT &&
+		    ((uintptr_t)dict_end - (uintptr_t)low_prefix - LZ4_DISTANCE_ABSOLUTE_MAX <
+		     FASTLOOP_SAFE_DISTANCE))
+			goto safe_decode;
+
+		/*
+		 * Fast loop : decode sequences as long as output <
+		 * oend-FASTLOOP_SAFE_DISTANCE,
+		 * and input is not too close to iend.
+		 * It hands over to the safe loop either at a sequence start (break),
+		 * or once a match is fully decoded (goto safe_match_copy).
+		 */
+
+		while (1) {
+			unsigned int token;
+			size_t ll; /* literal length */
+			u8 *cpy;
+			/*
+			 * Main fastloop assertion: We can always wildcopy
+			 * FASTLOOP_SAFE_DISTANCE
+			 */
+
+			token = *ip++;
+			ll = token >> ML_BITS;
+
+			/* too close to input end : the safe loop restarts this sequence */
+			if (ip > iend - (16 + 1 /* max lit + offset + nextToken */)) {
+				ip--;
+				break;
+			}
+
+			/* decode literal length */
+			if (ll == RUN_MASK) {
+				/*
+				 * literal length >= RUN_MASK means >= RUN_MASK literal bytes
+				 * follow the extension bytes,
+				 * so extension bytes cannot reach the last RUN_MASK bytes of
+				 * input
+				 */
+				const u8 *const token_pos = ip - 1;
+				size_t const addl = read_variable_length(&ip, iend - RUN_MASK);
+
+				if (addl == rvl_error)
+					goto _output_error;
+				ll += addl;
+				/* overflow detection */
+				if (unlikely((uintptr_t)(op) + ll < (uintptr_t)(op)))
+					goto _output_error;
+				/* overflow detection */
+				if (unlikely((uintptr_t)(ip) + ll < (uintptr_t)(ip)))
+					goto _output_error;
+
+				/*
+				 * copy literals, unless too close to the end for a wild copy :
+				 * nothing is written yet, so the safe loop can restart this
+				 * sequence
+				 */
+				cpy = op + ll;
+				BUILD_BUG_ON(!(MFLIMIT >= WILDCOPYLENGTH));
+#if LZ4_WILDCOPY64
+				if ((cpy > oend - 64) || (ip + ll > iend - 64)) {
+					ip = token_pos;
+					break;
+				}
+				lz4_wild_copy64(op, ip, cpy);
+#else
+				if ((cpy > oend - 32) || (ip + ll > iend - 32)) {
+					ip = token_pos;
+					break;
+				}
+				lz4_wild_copy32(op, ip, cpy);
+#endif
+				ip += ll;
+				op = cpy;
+			} else {
+				/*
+				 * Literals can only be <= 14, but hope compilers optimize
+				 * better when copy by a register size
+				 */
+				LZ4_memcpy(op, ip, 16);
+				ip += ll;
+				op += ll;
+			}
+
+			/* get offset */
+			offset = lz4_read_le16(ip);
+			ip += 2;
+
+			match = op - offset;
+			/* overflow check */
+
+			/* get matchlength */
+			ml = token & ML_MASK;
+
+			if (ml == ML_MASK) {
+				/*
+				 * after match length extension bytes, at least 1 token +
+				 * LASTLITERALS literals must remain
+				 */
+				size_t const addl =
+					read_variable_length(&ip, iend - (1 + LASTLITERALS));
+				if (addl == rvl_error)
+					goto _output_error;
+				ml += addl;
+
+				/* overflow detection */
+				if (unlikely((uintptr_t)(op) + ml < (uintptr_t)op))
+					goto _output_error;
+			}
+			ml += MINMATCH;
+
+			if (op + ml >= oend - FASTLOOP_SAFE_DISTANCE)
+				goto safe_match_copy;
+
+			/*
+			 * match length from token only (<= 18), no overlap, within prefix :
+			 * copy 18 bytes
+			 */
+			if (((token & ML_MASK) != ML_MASK) && offset >= 8 &&
+			    (dict == WITH_PREFIX_64K || match >= low_prefix)) {
+				LZ4_memcpy(op, match, 8);
+				LZ4_memcpy(op + 8, match + 8, 8);
+				LZ4_memcpy(op + 16, match + 16, 2);
+				op += ml;
+				continue;
+			}
+
+			/* match ends far from oend : no end-of-block condition to check */
+
+			if (check_offset && (unlikely(match + dict_size < low_prefix)))
+				goto _offset_error;
+			/* match starting within external dictionary */
+			if (dict == USING_EXT_DICT && match < low_prefix) {
+				size_t const in_dict = (size_t)(low_prefix - match);
+
+				if (ml + 16 <= in_dict) {
+					/*
+					 * match within dictionary, followed by 16 more bytes
+					 * of dictionary : wild copy
+					 */
+					lz4_wild_copy16(op, dict_end - in_dict, op + ml);
+					op += ml;
+					continue;
+				}
+				op = lz4_copy_ext_dict_match(op, match, ml, low_prefix, dict_end);
+				continue;
+			}
+
+			/* copy match within block */
+			cpy = op + ml;
+
+			if (unlikely(offset < 16)) {
+				lz4_memcpy_using_offset(op, match, cpy, offset);
+#if LZ4_WILDCOPY64
+			} else if (offset >= 64) {
+				lz4_wild_copy64(op, match, cpy);
+#endif
+			} else {
+				lz4_wild_copy32(op, match, cpy);
+			}
+
+			op = cpy; /* wildcopy correction */
+		}
+safe_decode:
+#endif
+
+		/*
+		 * Safe loop : decode remaining sequences, without writing beyond oend nor
+		 * reading beyond iend.
+		 * With LZ4_FAST_DEC_LOOP, that's the end of the block (or a block too small
+		 * for the fast loop),
+		 * entered at a sequence start, or at safe_match_copy with a decoded match.
+		 * Without it, that's the whole block.
+		 */
+
+		while (1) {
+			unsigned int token;
+			size_t ll; /* literal length */
+			u8 *cpy;
+
+			token = *ip++;
+			ll = token >> ML_BITS;
+
+			/*
+			 * A two-stage shortcut for the most common case:
+			 * 1) If the literal length is 0..14, and there is enough space,
+			 * enter the shortcut and copy 16 bytes on behalf of the literals.
+			 * 2) Further if the match length is 4..18, copy 18 bytes in a similar
+			 * manner; but we ensure that there's enough space in the output for
+			 * those 18 bytes earlier, upon entering the shortcut (in other words,
+			 * there is a combined check for both stages).
+			 */
+			if (ll != RUN_MASK && likely(ip < shortiend & op <= shortoend)) {
+				/* Copy the literals */
+				LZ4_memcpy(op, ip, 16);
+				op += ll;
+				ip += ll;
+
+				/*
+				 * The second stage: prepare for match copying, decode full
+				 * info.
+				 * If it doesn't work out, the info won't be wasted.
+				 */
+				offset = lz4_read_le16(ip);
+				ip += 2;
+				match = op - offset;
+				/* check overflow */
+				ml = token & ML_MASK;
+
+				/* Do not deal with overlapping matches. */
+				if (ml != ML_MASK && offset >= 8 &&
+				    (dict == WITH_PREFIX_64K || match >= low_prefix)) {
+					/* Copy the match. */
+					LZ4_memcpy(op + 0, match + 0, 8);
+					LZ4_memcpy(op + 8, match + 8, 8);
+					LZ4_memcpy(op + 16, match + 16, 2);
+					op += ml + MINMATCH;
+					/* Both stages worked, load the next token. */
+					continue;
+				}
+				/*
+				 * The second stage didn't work out, but the info is ready for
+				 * the match copy below.
+				 */
+			} else {
+				/* decode literal length */
+				if (ll == RUN_MASK) {
+					/*
+					 * literal length >= RUN_MASK means >= RUN_MASK literal
+					 * bytes follow the extension bytes,
+					 * so extension bytes cannot reach the last RUN_MASK
+					 * bytes of input
+					 */
+					size_t const addl =
+						read_variable_length(&ip, iend - RUN_MASK);
+					if (addl == rvl_error)
+						goto _output_error;
+					ll += addl;
+					/* overflow detection */
+					if (unlikely((uintptr_t)(op) + ll < (uintptr_t)(op)))
+						goto _output_error;
+					/* overflow detection */
+					if (unlikely((uintptr_t)(ip) + ll < (uintptr_t)(ip)))
+						goto _output_error;
+				}
+
+				/* copy literals */
+				cpy = op + ll;
+				BUILD_BUG_ON(!(MFLIMIT >= WILDCOPYLENGTH));
+				if ((cpy > oend - MFLIMIT) ||
+				    (ip + ll > iend - (2 + 1 + LASTLITERALS))) {
+					/*
+					 * close to input or output end : these must be the
+					 * last literals of the block,
+					 * except with partialDecoding, which can also stop
+					 * within them
+					 */
+					if (partial_decoding) {
+						/* stop at input end, or when output is full */
+						ll = lz4_min_sz(ll, (size_t)(iend - ip));
+						ll = lz4_min_sz(ll, (size_t)(oend - op));
+					} else if (ip + ll <= iend && cpy > oend - MFLIMIT &&
+						   (ip + ll != iend || cpy > oend)) {
+						goto _dst_too_small;
+					} else if (ip + ll != iend || cpy > oend) {
+						goto _output_error;
+					}
+					/*
+					 * supports overlapping memory regions, for
+					 * in-place decompression scenarios
+					 */
+					LZ4_memmove(op, ip, ll);
+					ip += ll;
+					op += ll;
+					/*
+					 * end of block, unless partialDecoding can go on :
+					 * output not full, input left for a match
+					 */
+					if (!partial_decoding || op == oend ||
+					    (ip >= (iend - 2)))
+						break;
+				} else {
+					/* can overwrite up to 8 bytes beyond cpy */
+					lz4_wild_copy8(op, ip, cpy);
+					ip += ll;
+					op = cpy;
+				}
+
+				/* get offset */
+				offset = lz4_read_le16(ip);
+				ip += 2;
+				match = op - offset;
+
+				/* get matchlength */
+				ml = token & ML_MASK;
+			}
+
+			/* literals copied, offset decoded, ml == match length token */
+			if (ml == ML_MASK) {
+				/*
+				 * after match length extension bytes, at least 1 token +
+				 * LASTLITERALS literals must remain
+				 */
+				size_t const addl =
+					read_variable_length(&ip, iend - (1 + LASTLITERALS));
+				if (addl == rvl_error)
+					goto _output_error;
+				ml += addl;
+				if (unlikely((uintptr_t)(op) + ml < (uintptr_t)op))
+					goto _output_error; /* overflow detection */
+			}
+			ml += MINMATCH;
+
+#if LZ4_FAST_DEC_LOOP
+safe_match_copy:
+#endif
+			/*
+			 * literals copied, match fully decoded (ml includes MINMATCH), offset
+			 * not validated yet
+			 */
+			if ((check_offset) && (unlikely(match + dict_size < low_prefix)))
+				goto _offset_error; /* Error : offset outside buffers */
+
+			/* end of block : the last LASTLITERALS bytes must be literals */
+
+			if (unlikely(op + ml > oend - LASTLITERALS)) {
+				if (partial_decoding)
+					ml = lz4_min_sz(ml, (size_t)(oend -
+								/*
+								 * partialDecoding : may end
+								 * anywhere
+								 */
+								     op));
+				else
+					goto _dst_too_small;
+			}
+
+			/* match starting within external dictionary */
+			if (dict == USING_EXT_DICT && match < low_prefix) {
+				op = lz4_copy_ext_dict_match(op, match, ml, low_prefix, dict_end);
+				continue;
+			}
+
+			/* close to block end : no wild copy */
+			if (unlikely(op + ml > oend - MATCH_SAFEGUARD_DISTANCE)) {
+				op = lz4_copy_match_exact(op, match, ml);
+				/* partialDecoding : output buffer full */
+				if (op == oend)
+					break;
+				continue;
+			}
+
+			/* copy match within block */
+			cpy = op + ml;
+			lz4_memcpy_using_offset_base(op, match, cpy, offset);
+			op = cpy; /* wildcopy correction */
+		}
+
+		/* end of decoding */
+
+		return (int)(((char *)op) - dst); /* Nb of output bytes decoded */
+
+		/* errors : see LZ4_decompress_safe() in lz4.h */
+_output_error:
+		return -1;
+_dst_too_small:
+		return -2;
+_offset_error:
+		return -3;
+	}
+}
+
+static __always_inline int
+lz4_decompress_generic(const char *const src, char *const dst, int src_size, int output_size,
+		       int partial_decoding, enum lz4_dict_directive dict,
+		       const u8 *const low_prefix, const u8 *const dict_start,
+		       const size_t dict_size)
+{
+	return __lz4_decompress_generic(src, dst, (const u8 *)src, (u8 *)dst, src_size,
+					output_size, partial_decoding, dict, low_prefix,
+					dict_start, dict_size);
+}
+
+/* Instantiate the API decoding functions. */
+
+int LZ4_decompress_safe(const char *src, char *dst, int src_size, int dst_capacity)
+{
+	return lz4_decompress_generic(src, dst, src_size, dst_capacity, DECODE_FULL_BLOCK,
+				      (enum lz4_dict_directive)0, (u8 *)dst, NULL, 0);
 }
 EXPORT_SYMBOL(LZ4_decompress_safe);
 
-LZ4_FORCE_O2
-int LZ4_decompress_safe_partial(const char* src, char* dst, int compressedSize, int targetOutputSize, int dstCapacity)
+int LZ4_decompress_safe_partial(const char *src, char *dst, int src_size, int target_size,
+				int dst_capacity)
 {
-    dstCapacity = MIN(targetOutputSize, dstCapacity);
-    return LZ4_decompress_generic(src, dst, compressedSize, dstCapacity,
-                                  partial_decode,
-                                  noDict, (BYTE*)dst, NULL, 0);
+	dst_capacity = lz4_min_int(target_size, dst_capacity);
+	return lz4_decompress_generic(src, dst, src_size, dst_capacity, PARTIAL_DECODE,
+				      (enum lz4_dict_directive)0, (u8 *)dst, NULL, 0);
 }
 EXPORT_SYMBOL(LZ4_decompress_safe_partial);
 
-LZ4_FORCE_O2
-int LZ4_decompress_fast(const char* source, char* dest, int originalSize)
+int LZ4_decompress_fast(const char *source, char *dest, int original_size)
 {
-    DEBUGLOG(5, "LZ4_decompress_fast");
-    return LZ4_decompress_unsafe_generic(
-                (const BYTE*)source, (BYTE*)dest, originalSize,
-                0, NULL, 0);
+	return lz4_decompress_unsafe_generic((const u8 *)source, (u8 *)dest, original_size, 0,
+					     NULL, 0);
 }
 
-/*===== Instantiate a few more decoding cases, used more than once. =====*/
+/* Instantiate a few more decoding cases, used more than once. */
 
-LZ4_FORCE_O2 /* Exported, an obsolete API function. */
-int LZ4_decompress_safe_withPrefix64k(const char* source, char* dest, int compressedSize, int maxOutputSize)
+/* Exported, an obsolete API function. */
+static int lz4_decompress_safe_with_prefix64k(const char *source, char *dest, int compressed_size,
+					      int max_output_size)
 {
-    return LZ4_decompress_generic(source, dest, compressedSize, maxOutputSize,
-                                  decode_full_block, withPrefix64k,
-                                  (BYTE*)dest - 64 KB, NULL, 0);
+	return lz4_decompress_generic(source, dest, compressed_size, max_output_size,
+				      DECODE_FULL_BLOCK, WITH_PREFIX_64K, (u8 *)dest - LZ4_64K,
+				      NULL, 0);
 }
 
-LZ4_FORCE_O2
-static int LZ4_decompress_safe_partial_withPrefix64k(const char* source, char* dest, int compressedSize, int targetOutputSize, int dstCapacity)
+static int lz4_decompress_safe_with_small_prefix(const char *source, char *dest,
+						 int compressed_size, int max_output_size,
+						 size_t prefix_size)
 {
-    dstCapacity = MIN(targetOutputSize, dstCapacity);
-    return LZ4_decompress_generic(source, dest, compressedSize, dstCapacity,
-                                  partial_decode, withPrefix64k,
-                                  (BYTE*)dest - 64 KB, NULL, 0);
+	return lz4_decompress_generic(source, dest, compressed_size, max_output_size,
+				      DECODE_FULL_BLOCK, NO_DICT, (u8 *)dest - prefix_size, NULL,
+				      0);
 }
 
-/* Another obsolete API function, paired with the previous one. */
-int LZ4_decompress_fast_withPrefix64k(const char* source, char* dest, int originalSize)
+static int lz4_decompress_safe_force_ext_dict(const char *source, char *dest, int compressed_size,
+					      int max_output_size, const void *dict_start,
+					      size_t dict_size)
 {
-    return LZ4_decompress_unsafe_generic(
-                (const BYTE*)source, (BYTE*)dest, originalSize,
-                64 KB, NULL, 0);
+	return lz4_decompress_generic(source, dest, compressed_size, max_output_size,
+				      DECODE_FULL_BLOCK, USING_EXT_DICT, (u8 *)dest,
+				      (const u8 *)dict_start, dict_size);
 }
 
-LZ4_FORCE_O2
-static int LZ4_decompress_safe_withSmallPrefix(const char* source, char* dest, int compressedSize, int maxOutputSize,
-                                               size_t prefixSize)
+static int lz4_decompress_fast_ext_dict(const char *source, char *dest, int original_size,
+					const void *dict_start, size_t dict_size)
 {
-    return LZ4_decompress_generic(source, dest, compressedSize, maxOutputSize,
-                                  decode_full_block, noDict,
-                                  (BYTE*)dest-prefixSize, NULL, 0);
+	return lz4_decompress_unsafe_generic((const u8 *)source, (u8 *)dest, original_size, 0,
+					     (const u8 *)dict_start, dict_size);
 }
 
-LZ4_FORCE_O2
-static int LZ4_decompress_safe_partial_withSmallPrefix(const char* source, char* dest, int compressedSize, int targetOutputSize, int dstCapacity,
-                                               size_t prefixSize)
-{
-    dstCapacity = MIN(targetOutputSize, dstCapacity);
-    return LZ4_decompress_generic(source, dest, compressedSize, dstCapacity,
-                                  partial_decode, noDict,
-                                  (BYTE*)dest-prefixSize, NULL, 0);
-}
-
-LZ4_FORCE_O2
-int LZ4_decompress_safe_forceExtDict(const char* source, char* dest,
-                                     int compressedSize, int maxOutputSize,
-                                     const void* dictStart, size_t dictSize)
-{
-    DEBUGLOG(5, "LZ4_decompress_safe_forceExtDict");
-    return LZ4_decompress_generic(source, dest, compressedSize, maxOutputSize,
-                                  decode_full_block, usingExtDict,
-                                  (BYTE*)dest, (const BYTE*)dictStart, dictSize);
-}
-
-LZ4_FORCE_O2
-int LZ4_decompress_safe_partial_forceExtDict(const char* source, char* dest,
-                                     int compressedSize, int targetOutputSize, int dstCapacity,
-                                     const void* dictStart, size_t dictSize)
-{
-    dstCapacity = MIN(targetOutputSize, dstCapacity);
-    return LZ4_decompress_generic(source, dest, compressedSize, dstCapacity,
-                                  partial_decode, usingExtDict,
-                                  (BYTE*)dest, (const BYTE*)dictStart, dictSize);
-}
-
-LZ4_FORCE_O2
-static int LZ4_decompress_fast_extDict(const char* source, char* dest, int originalSize,
-                                       const void* dictStart, size_t dictSize)
-{
-    return LZ4_decompress_unsafe_generic(
-                (const BYTE*)source, (BYTE*)dest, originalSize,
-                0, (const BYTE*)dictStart, dictSize);
-}
-
-/* The "double dictionary" mode, for use with e.g. ring buffers: the first part
+/*
+ * The "double dictionary" mode, for use with e.g. ring buffers: the first part
  * of the dictionary is passed as prefix, and the second via dictStart + dictSize.
  * These routines are used only once, in LZ4_decompress_*_continue().
  */
-LZ4_FORCE_INLINE
-int LZ4_decompress_safe_doubleDict(const char* source, char* dest, int compressedSize, int maxOutputSize,
-                                   size_t prefixSize, const void* dictStart, size_t dictSize)
+static __always_inline int
+lz4_decompress_safe_double_dict(const char *source, char *dest, int compressed_size,
+				int max_output_size, size_t prefix_size, const void *dict_start,
+				size_t dict_size)
 {
-    return LZ4_decompress_generic(source, dest, compressedSize, maxOutputSize,
-                                  decode_full_block, usingExtDict,
-                                  (BYTE*)dest-prefixSize, (const BYTE*)dictStart, dictSize);
+	return lz4_decompress_generic(source, dest, compressed_size, max_output_size,
+				      DECODE_FULL_BLOCK, USING_EXT_DICT, (u8 *)dest - prefix_size,
+				      (const u8 *)dict_start, dict_size);
 }
 
-/*===== streaming decompression functions =====*/
+/* streaming decompression functions */
 
-#if !defined(LZ4_STATIC_LINKING_ONLY_DISABLE_MEMORY_ALLOCATION)
-LZ4_streamDecode_t* LZ4_createStreamDecode(void)
-{
-    LZ4_STATIC_ASSERT(sizeof(LZ4_streamDecode_t) >= sizeof(LZ4_streamDecode_t_internal));
-    return (LZ4_streamDecode_t*) ALLOC_AND_ZERO(sizeof(LZ4_streamDecode_t));
-}
-
-int LZ4_freeStreamDecode (LZ4_streamDecode_t* LZ4_stream)
-{
-    if (LZ4_stream == NULL) { return 0; }  /* support free on NULL */
-    FREEMEM(LZ4_stream);
-    return 0;
-}
-#endif
-
-/*! LZ4_setStreamDecode() :
- *  Use this function to instruct where to find the dictionary.
- *  This function is not necessary if previous data is still available where it was decoded.
- *  Loading a size of 0 is allowed (same effect as no dictionary).
+/*
+ * LZ4_setStreamDecode() :
+ * Use this function to instruct where to find the dictionary.
+ * This function is not necessary if previous data is still available where it was decoded.
+ * Loading a size of 0 is allowed (same effect as no dictionary).
  * @return : 1 if OK, 0 if error
  */
-int LZ4_setStreamDecode (LZ4_streamDecode_t* LZ4_streamDecode, const char* dictionary, int dictSize)
+int LZ4_setStreamDecode(LZ4_streamDecode_t *lz4_stream_decode, const char *dictionary,
+			int dict_size)
 {
-    LZ4_streamDecode_t_internal* lz4sd = &LZ4_streamDecode->internal_donotuse;
-    if (dictSize < 0) return 0;
-    lz4sd->prefixSize = (size_t)dictSize;
-    if (dictSize) {
-        assert(dictionary != NULL);
-        lz4sd->prefixEnd = (const BYTE*) dictionary + dictSize;
-    } else {
-        lz4sd->prefixEnd = (const BYTE*) dictionary;
-    }
-    lz4sd->externalDict = NULL;
-    lz4sd->extDictSize  = 0;
-    return 1;
+	struct lz4_stream_decode_internal *lz4sd = &lz4_stream_decode->internal_donotuse;
+
+	if (dict_size < 0)
+		return 0;
+	lz4sd->prefix_size = (size_t)dict_size;
+	if (dict_size)
+		lz4sd->prefix_end = (const u8 *)dictionary + dict_size;
+	else
+		lz4sd->prefix_end = (const u8 *)dictionary;
+	lz4sd->external_dict = NULL;
+	lz4sd->ext_dict_size = 0;
+	return 1;
 }
 EXPORT_SYMBOL(LZ4_setStreamDecode);
 
-/*! LZ4_decoderRingBufferSize() :
- *  when setting a ring buffer for streaming decompression (optional scenario),
- *  provides the minimum size of this ring buffer
- *  to be compatible with any source respecting maxBlockSize condition.
- *  Note : in a ring buffer scenario,
- *  blocks are presumed decompressed next to each other.
- *  When not enough space remains for next block (remainingSize < maxBlockSize),
- *  decoding resumes from beginning of ring buffer.
- * @return : minimum ring buffer size,
- *           or 0 if there is an error (invalid maxBlockSize).
- */
-int LZ4_decoderRingBufferSize(int maxBlockSize)
-{
-    /* the margin must cover the widest write beyond a copy of the safe loop (16 bytes), minus 2 :
-     * LZ4_decompress_generic() avoids the fast loop when history is closer than FASTLOOP_SAFE_DISTANCE,
-     * which the current margin (64) never is. The former margin (14) remains valid. */
-    LZ4_STATIC_ASSERT(LZ4_DECODER_RING_BUFFER_SIZE(0) - 65536 >= 16 - 2);
-    if (maxBlockSize < 0) return 0;
-    if (maxBlockSize > LZ4_MAX_INPUT_SIZE) return 0;
-    if (maxBlockSize < 16) maxBlockSize = 16;
-    return LZ4_DECODER_RING_BUFFER_SIZE(maxBlockSize);
-}
-
 /*
-*_continue() :
-    These decoding functions allow decompression of multiple blocks in "streaming" mode.
-    Previously decoded blocks must still be available at the memory position where they were decoded.
-    If it's not possible, save the relevant part of decoded data into a safe buffer,
-    and indicate where it stands using LZ4_setStreamDecode()
-*/
-LZ4_FORCE_O2
-int LZ4_decompress_safe_continue (LZ4_streamDecode_t* LZ4_streamDecode, const char* source, char* dest, int compressedSize, int maxOutputSize)
+ * _continue() :
+ * These decoding functions allow decompression of multiple blocks in "streaming" mode.
+ * Previously decoded blocks must still be available at the memory position where they were
+ * decoded.
+ * If it's not possible, save the relevant part of decoded data into a safe buffer,
+ * and indicate where it stands using LZ4_setStreamDecode()
+ */
+
+int LZ4_decompress_safe_continue(LZ4_streamDecode_t *lz4_stream_decode, const char *source,
+				 char *dest, int compressed_size, int max_output_size)
 {
-    LZ4_streamDecode_t_internal* lz4sd = &LZ4_streamDecode->internal_donotuse;
-    int result;
+	struct lz4_stream_decode_internal *lz4sd = &lz4_stream_decode->internal_donotuse;
+	int result;
 
-    if (lz4sd->prefixSize == 0) {
-        /* The first call, no dictionary yet. */
-        assert(lz4sd->extDictSize == 0);
-        result = LZ4_decompress_safe(source, dest, compressedSize, maxOutputSize);
-        if (result <= 0) return result;
-        lz4sd->prefixSize = (size_t)result;
-        lz4sd->prefixEnd = (BYTE*)dest + result;
-    } else if (lz4sd->prefixEnd == (BYTE*)dest) {
-        /* They're rolling the current segment. */
-        if (lz4sd->prefixSize >= 64 KB - 1)
-            result = LZ4_decompress_safe_withPrefix64k(source, dest, compressedSize, maxOutputSize);
-        else if (lz4sd->extDictSize == 0)
-            result = LZ4_decompress_safe_withSmallPrefix(source, dest, compressedSize, maxOutputSize,
-                                                         lz4sd->prefixSize);
-        else
-            result = LZ4_decompress_safe_doubleDict(source, dest, compressedSize, maxOutputSize,
-                                                    lz4sd->prefixSize, lz4sd->externalDict, lz4sd->extDictSize);
-        if (result <= 0) return result;
-        lz4sd->prefixSize += (size_t)result;
-        lz4sd->prefixEnd  += result;
-    } else {
-        /* The buffer wraps around, or they're switching to another buffer. */
-        lz4sd->extDictSize = lz4sd->prefixSize;
-        lz4sd->externalDict = lz4sd->prefixEnd - lz4sd->extDictSize;
-        result = LZ4_decompress_safe_forceExtDict(source, dest, compressedSize, maxOutputSize,
-                                                  lz4sd->externalDict, lz4sd->extDictSize);
-        if (result <= 0) return result;
-        lz4sd->prefixSize = (size_t)result;
-        lz4sd->prefixEnd  = (BYTE*)dest + result;
-    }
+	if (lz4sd->prefix_size == 0) {
+		/* The first call, no dictionary yet. */
 
-    return result;
+		result = LZ4_decompress_safe(source, dest, compressed_size, max_output_size);
+		if (result <= 0)
+			return result;
+		lz4sd->prefix_size = (size_t)result;
+		lz4sd->prefix_end = (u8 *)dest + result;
+	} else if (lz4sd->prefix_end == (u8 *)dest) {
+		/* They're rolling the current segment. */
+		if (lz4sd->prefix_size >= LZ4_64K - 1)
+			result = lz4_decompress_safe_with_prefix64k(source, dest, compressed_size,
+								    max_output_size);
+		else if (lz4sd->ext_dict_size == 0)
+			result = lz4_decompress_safe_with_small_prefix(source, dest,
+								       compressed_size,
+								       max_output_size,
+								       lz4sd->prefix_size);
+		else
+			result = lz4_decompress_safe_double_dict(source, dest, compressed_size,
+								 max_output_size,
+								 lz4sd->prefix_size,
+								 lz4sd->external_dict,
+								 lz4sd->ext_dict_size);
+		if (result <= 0)
+			return result;
+		lz4sd->prefix_size += (size_t)result;
+		lz4sd->prefix_end += result;
+	} else {
+		/* The buffer wraps around, or they're switching to another buffer. */
+		lz4sd->ext_dict_size = lz4sd->prefix_size;
+		lz4sd->external_dict = lz4sd->prefix_end - lz4sd->ext_dict_size;
+		result = lz4_decompress_safe_force_ext_dict(source, dest, compressed_size,
+							    max_output_size, lz4sd->external_dict,
+							    lz4sd->ext_dict_size);
+		if (result <= 0)
+			return result;
+		lz4sd->prefix_size = (size_t)result;
+		lz4sd->prefix_end = (u8 *)dest + result;
+	}
+
+	return result;
 }
 EXPORT_SYMBOL(LZ4_decompress_safe_continue);
 
-LZ4_FORCE_O2 int
-LZ4_decompress_fast_continue (LZ4_streamDecode_t* LZ4_streamDecode,
-                        const char* source, char* dest, int originalSize)
+int LZ4_decompress_fast_continue(LZ4_streamDecode_t *lz4_stream_decode, const char *source,
+				 char *dest, int original_size)
 {
-    LZ4_streamDecode_t_internal* const lz4sd =
-        (assert(LZ4_streamDecode!=NULL), &LZ4_streamDecode->internal_donotuse);
-    int result;
+	struct lz4_stream_decode_internal *const lz4sd = &lz4_stream_decode->internal_donotuse;
+	int result;
 
-    DEBUGLOG(5, "LZ4_decompress_fast_continue (toDecodeSize=%i)", originalSize);
-    assert(originalSize >= 0);
+	if (lz4sd->prefix_size == 0) {
+		result = LZ4_decompress_fast(source, dest, original_size);
+		if (result <= 0)
+			return result;
+		lz4sd->prefix_size = (size_t)original_size;
+		lz4sd->prefix_end = (u8 *)dest + original_size;
+	} else if (lz4sd->prefix_end == (u8 *)dest) {
+		result = lz4_decompress_unsafe_generic((const u8 *)source, (u8 *)dest,
+						       original_size, lz4sd->prefix_size,
+						       lz4sd->external_dict,
+						       lz4sd->ext_dict_size);
+		if (result <= 0)
+			return result;
+		lz4sd->prefix_size += (size_t)original_size;
+		lz4sd->prefix_end += original_size;
+	} else {
+		lz4sd->ext_dict_size = lz4sd->prefix_size;
+		lz4sd->external_dict = lz4sd->prefix_end - lz4sd->ext_dict_size;
+		result = lz4_decompress_fast_ext_dict(source, dest, original_size,
+						      lz4sd->external_dict, lz4sd->ext_dict_size);
+		if (result <= 0)
+			return result;
+		lz4sd->prefix_size = (size_t)original_size;
+		lz4sd->prefix_end = (u8 *)dest + original_size;
+	}
 
-    if (lz4sd->prefixSize == 0) {
-        DEBUGLOG(5, "first invocation : no prefix nor extDict");
-        assert(lz4sd->extDictSize == 0);
-        result = LZ4_decompress_fast(source, dest, originalSize);
-        if (result <= 0) return result;
-        lz4sd->prefixSize = (size_t)originalSize;
-        lz4sd->prefixEnd = (BYTE*)dest + originalSize;
-    } else if (lz4sd->prefixEnd == (BYTE*)dest) {
-        DEBUGLOG(5, "continue using existing prefix");
-        result = LZ4_decompress_unsafe_generic(
-                        (const BYTE*)source, (BYTE*)dest, originalSize,
-                        lz4sd->prefixSize,
-                        lz4sd->externalDict, lz4sd->extDictSize);
-        if (result <= 0) return result;
-        lz4sd->prefixSize += (size_t)originalSize;
-        lz4sd->prefixEnd  += originalSize;
-    } else {
-        DEBUGLOG(5, "prefix becomes extDict");
-        lz4sd->extDictSize = lz4sd->prefixSize;
-        lz4sd->externalDict = lz4sd->prefixEnd - lz4sd->extDictSize;
-        result = LZ4_decompress_fast_extDict(source, dest, originalSize,
-                                             lz4sd->externalDict, lz4sd->extDictSize);
-        if (result <= 0) return result;
-        lz4sd->prefixSize = (size_t)originalSize;
-        lz4sd->prefixEnd  = (BYTE*)dest + originalSize;
-    }
-
-    return result;
+	return result;
 }
 EXPORT_SYMBOL(LZ4_decompress_fast_continue);
 
-
 /*
-Advanced decoding functions :
-*_usingDict() :
-    These decoding functions work the same as "_continue" ones,
-    the dictionary must be explicitly provided within parameters
-*/
+ * Advanced decoding functions :
+ * _usingDict() :
+ * These decoding functions work the same as "_continue" ones,
+ * the dictionary must be explicitly provided within parameters
+ */
 
-int LZ4_decompress_safe_usingDict(const char* source, char* dest, int compressedSize, int maxOutputSize, const char* dictStart, int dictSize)
+int LZ4_decompress_safe_usingDict(const char *source, char *dest, int compressed_size,
+				  int max_output_size, const char *dict_start, int dict_size)
 {
-    if (dictSize < 0) return -1;
-    if (dictSize==0)
-        return LZ4_decompress_safe(source, dest, compressedSize, maxOutputSize);
-    if (dictStart+dictSize == dest) {
-        if (dictSize >= 64 KB - 1) {
-            return LZ4_decompress_safe_withPrefix64k(source, dest, compressedSize, maxOutputSize);
-        }
-        assert(dictSize >= 0);
-        return LZ4_decompress_safe_withSmallPrefix(source, dest, compressedSize, maxOutputSize, (size_t)dictSize);
-    }
-    assert(dictSize >= 0);
-    return LZ4_decompress_safe_forceExtDict(source, dest, compressedSize, maxOutputSize, dictStart, (size_t)dictSize);
+	if (dict_size < 0)
+		return -1;
+	if (dict_size == 0)
+		return LZ4_decompress_safe(source, dest, compressed_size, max_output_size);
+	if (dict_start + dict_size == dest) {
+		if (dict_size >= LZ4_64K - 1) {
+			return lz4_decompress_safe_with_prefix64k(source, dest, compressed_size,
+								  max_output_size);
+		}
+
+		return lz4_decompress_safe_with_small_prefix(source, dest, compressed_size,
+							     max_output_size, (size_t)dict_size);
+	}
+
+	return lz4_decompress_safe_force_ext_dict(source, dest, compressed_size, max_output_size,
+						  dict_start, (size_t)dict_size);
 }
 EXPORT_SYMBOL(LZ4_decompress_safe_usingDict);
 
-int LZ4_decompress_safe_partial_usingDict(const char* source, char* dest, int compressedSize, int targetOutputSize, int dstCapacity, const char* dictStart, int dictSize)
-{
-    if (dictSize < 0) return -1;
-    if (dictSize==0)
-        return LZ4_decompress_safe_partial(source, dest, compressedSize, targetOutputSize, dstCapacity);
-    if (dictStart+dictSize == dest) {
-        if (dictSize >= 64 KB - 1) {
-            return LZ4_decompress_safe_partial_withPrefix64k(source, dest, compressedSize, targetOutputSize, dstCapacity);
-        }
-        assert(dictSize >= 0);
-        return LZ4_decompress_safe_partial_withSmallPrefix(source, dest, compressedSize, targetOutputSize, dstCapacity, (size_t)dictSize);
-    }
-    assert(dictSize >= 0);
-    return LZ4_decompress_safe_partial_forceExtDict(source, dest, compressedSize, targetOutputSize, dstCapacity, dictStart, (size_t)dictSize);
-}
-
-int LZ4_decompress_fast_usingDict(const char* source, char* dest, int originalSize, const char* dictStart, int dictSize)
-{
-    if (dictSize < 0) return -1;
-    if (dictSize==0 || dictStart+dictSize == dest)
-        return LZ4_decompress_unsafe_generic(
-                        (const BYTE*)source, (BYTE*)dest, originalSize,
-                        (size_t)dictSize, NULL, 0);
-    assert(dictSize >= 0);
-    return LZ4_decompress_fast_extDict(source, dest, originalSize, dictStart, (size_t)dictSize);
-}
-
-
-#if 0
-/*=*************************************************
-*  Obsolete Functions
-***************************************************/
-/* obsolete compression functions */
-int LZ4_compress_limitedOutput(const char* source, char* dest, int inputSize, int maxOutputSize)
-{
-    return LZ4_compress_default(source, dest, inputSize, maxOutputSize);
-}
-int LZ4_compress(const char* src, char* dest, int srcSize)
-{
-    return LZ4_compress_default(src, dest, srcSize, LZ4_compressBound(srcSize));
-}
-int LZ4_compress_limitedOutput_withState (void* state, const char* src, char* dst, int srcSize, int dstSize)
-{
-    return LZ4_compress_fast_extState(state, src, dst, srcSize, dstSize, 1);
-}
-int LZ4_compress_withState (void* state, const char* src, char* dst, int srcSize)
-{
-    return LZ4_compress_fast_extState(state, src, dst, srcSize, LZ4_compressBound(srcSize), 1);
-}
-int LZ4_compress_limitedOutput_continue (LZ4_stream_t* LZ4_stream, const char* src, char* dst, int srcSize, int dstCapacity)
-{
-    return LZ4_compress_fast_continue(LZ4_stream, src, dst, srcSize, dstCapacity, 1);
-}
-int LZ4_compress_continue (LZ4_stream_t* LZ4_stream, const char* source, char* dest, int inputSize)
-{
-    return LZ4_compress_fast_continue(LZ4_stream, source, dest, inputSize, LZ4_compressBound(inputSize), 1);
-}
-#endif
-
-/*
-These decompression functions are deprecated and should no longer be used.
-They are only provided here for compatibility with older user programs.
-- LZ4_uncompress is totally equivalent to LZ4_decompress_fast
-- LZ4_uncompress_unknownOutputSize is totally equivalent to LZ4_decompress_safe
-*/
-int LZ4_uncompress (const char* source, char* dest, int outputSize)
-{
-    return LZ4_decompress_fast(source, dest, outputSize);
-}
-int LZ4_uncompress_unknownOutputSize (const char* source, char* dest, int isize, int maxOutputSize)
-{
-    return LZ4_decompress_safe(source, dest, isize, maxOutputSize);
-}
-
-/* Obsolete Streaming functions */
-
-int LZ4_sizeofStreamState(void) { return sizeof(LZ4_stream_t); }
-
-int LZ4_resetStreamState(void* state, char* inputBuffer)
-{
-    (void)inputBuffer;
-    LZ4_resetStream((LZ4_stream_t*)state);
-    return 0;
-}
-
-#if !defined(LZ4_STATIC_LINKING_ONLY_DISABLE_MEMORY_ALLOCATION)
-void* LZ4_create (char* inputBuffer)
-{
-    (void)inputBuffer;
-    return LZ4_createStream();
-}
-#endif
-
-char* LZ4_slideInputBuffer (void* state)
-{
-    /* avoid const char * -> char * conversion warning */
-    return (char *)(uptrval)((LZ4_stream_t*)state)->internal_donotuse.dictionary;
-}
-
-#endif   /* LZ4_COMMONDEFS_ONLY */
+#endif /* LZ4_COMMONDEFS_ONLY */
