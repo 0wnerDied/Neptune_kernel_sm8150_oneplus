@@ -1111,16 +1111,24 @@ retry:
 		smp_rmb();
 		max_seq = READ_ONCE(lrugen->max_seq);
 		max_gen = lru_gen_from_seq(max_seq);
-		if (old_gen == max_gen)
+		if (old_gen == max_gen) {
+			if ((flags & LRU_REF_PROTECTED) &&
+			    refs < LRU_REFS_PROTECTED)
+				refs = LRU_REFS_PROTECTED;
 			goto out;
-		if (flags & (LRU_REF_MAPPED | LRU_REF_EXEC | LRU_REF_FORCE)) {
+		}
+		if (flags & (LRU_REF_MAPPED | LRU_REF_EXEC | LRU_REF_FORCE |
+			     LRU_REF_PROTECTED)) {
 			if (lru_refs_is_workingset(refs) ||
-			    flags & (LRU_REF_EXEC | LRU_REF_FORCE))
+			    flags & (LRU_REF_EXEC | LRU_REF_FORCE |
+				     LRU_REF_PROTECTED))
 				gen = max_gen;
 			/* First access only defers eviction of an old generation */
 			else if (lru_gen_is_old(lruvec, file, old_gen))
 				gen = (old_gen + 1) % MAX_NR_GENS;
-			refs = min(refs, LRU_REFS_PROTECTED);
+			refs = (flags & LRU_REF_PROTECTED) ?
+			       LRU_REFS_PROTECTED :
+			       min(refs, LRU_REFS_PROTECTED);
 		} else if (refs > LRU_REFS_MAX) {
 			/* LRU refs counting overflow, bump the gen */
 			gen = (old_gen + 1) % MAX_NR_GENS;
@@ -1220,8 +1228,9 @@ bool folio_reset_lru_refs(struct folio *folio)
  * cmpxchg are all stored by returning arguments.
  */
 static int folio_inc_lru_refs_walk(struct folio *folio, struct lruvec *lruvec,
-				   const vma_flags_t *vma_flags, int *new_gen,
-				   int *old_refs, int *new_refs, int *type)
+				   const vma_flags_t *vma_flags, bool promote,
+				   int *new_gen, int *old_refs, int *new_refs,
+				   int *type)
 {
 	unsigned long new_flags, old_flags = READ_ONCE(*folio_flags(folio, 0));
 	unsigned int refs;
@@ -1237,9 +1246,11 @@ static int folio_inc_lru_refs_walk(struct folio *folio, struct lruvec *lruvec,
 		new_flags = old_flags;
 
 		if (old_gen >= 0 && old_gen != max_gen) {
-			*new_refs = min(refs, LRU_REFS_PROTECTED);
-			/* Promote second page table access or executable */
-			if (lru_refs_is_workingset(refs) || is_exec_file_folio(folio, vma_flags))
+			*new_refs = promote ? LRU_REFS_PROTECTED :
+				    min(refs, LRU_REFS_PROTECTED);
+			/* Promote second access, executable, or top-app */
+			if (promote || lru_refs_is_workingset(refs) ||
+			    is_exec_file_folio(folio, vma_flags))
 				*new_gen = max_gen;
 			/* First access only defers eviction of an old generation */
 			else if (lru_gen_is_old(lruvec, *type, old_gen))
@@ -1250,6 +1261,8 @@ static int folio_inc_lru_refs_walk(struct folio *folio, struct lruvec *lruvec,
 			lru_set_refs_flags(&new_flags, *new_refs);
 		} else {
 			*new_gen = old_gen;
+			if (promote && refs < LRU_REFS_PROTECTED)
+				refs = LRU_REFS_PROTECTED;
 			*new_refs = min(refs, LRU_REFS_MAX);
 			lru_set_refs_flags(&new_flags, *new_refs);
 		}
@@ -3993,8 +4006,31 @@ static bool suitable_to_scan(int total, int young)
 	return young * n >= total;
 }
 
-static void walk_update_folio(struct lru_gen_mm_walk *walk, struct vm_area_struct *vma,
-		struct lruvec *lruvec, struct folio *folio, bool dirty)
+static bool mm_is_top_app(struct mm_struct *mm)
+{
+#ifdef CONFIG_MEMCG
+	struct task_struct *owner;
+	bool top_app = false;
+
+	if (!mm)
+		return false;
+
+	rcu_read_lock();
+	owner = rcu_dereference(mm->owner);
+	if (owner)
+		top_app = schedtune_compat_prefer_idle(owner);
+	rcu_read_unlock();
+
+	return top_app;
+#else
+	return false;
+#endif
+}
+
+static void walk_update_folio(struct lru_gen_mm_walk *walk,
+			      struct vm_area_struct *vma,
+			      struct lruvec *lruvec, struct folio *folio,
+			      bool dirty, bool promote)
 {
 	int new_gen, old_gen, old_refs, new_refs, type;
 	unsigned int flags = LRU_REF_MAPPED;
@@ -4009,13 +4045,16 @@ static void walk_update_folio(struct lru_gen_mm_walk *walk, struct vm_area_struc
 
 	if (walk) {
 		old_gen = folio_inc_lru_refs_walk(folio, lruvec, &vma->flags,
-						  &new_gen, &old_refs, &new_refs, &type);
+						  promote, &new_gen, &old_refs,
+						  &new_refs, &type);
 		if (old_gen >= 0)
 			update_batch_size(walk, folio, old_gen, new_gen,
 					  old_refs, new_refs, type);
 	} else {
 		if (is_exec_file_folio(folio, &vma->flags))
 			flags |= LRU_REF_EXEC;
+		if (promote)
+			flags |= LRU_REF_PROTECTED;
 		folio_inc_lru_refs(folio, flags);
 	}
 }
@@ -4034,6 +4073,7 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 	struct lru_gen_mm_walk *walk = args->private;
 	struct mem_cgroup *memcg = lruvec_memcg(walk->lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(walk->lruvec);
+	bool promote = mm_is_top_app(args->mm);
 	unsigned int nr;
 	pmd_t pmdval;
 
@@ -4084,7 +4124,7 @@ restart:
 			continue;
 
 		if (last != folio) {
-			walk_update_folio(walk, args->vma, walk->lruvec, last, dirty);
+			walk_update_folio(walk, args->vma, walk->lruvec, last, dirty, promote);
 
 			last = folio;
 			dirty = false;
@@ -4097,7 +4137,7 @@ restart:
 		walk->mm_stats[MM_LEAF_YOUNG] += nr;
 	}
 
-	walk_update_folio(walk, args->vma, walk->lruvec, last, dirty);
+	walk_update_folio(walk, args->vma, walk->lruvec, last, dirty, promote);
 	last = NULL;
 
 	if (i < PTRS_PER_PTE && get_next_vma(PMD_MASK, PAGE_SIZE, args, &start, &end))
@@ -4120,6 +4160,7 @@ static void walk_pmd_range_locked(pud_t *pud, unsigned long addr, struct vm_area
 	struct lru_gen_mm_walk *walk = args->private;
 	struct mem_cgroup *memcg = lruvec_memcg(walk->lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(walk->lruvec);
+	bool promote = mm_is_top_app(args->mm);
 
 	VM_WARN_ON_ONCE(pud_leaf(*pud));
 
@@ -4173,7 +4214,7 @@ static void walk_pmd_range_locked(pud_t *pud, unsigned long addr, struct vm_area
 			goto next;
 
 		if (last != folio) {
-			walk_update_folio(walk, vma, walk->lruvec, last, dirty);
+			walk_update_folio(walk, vma, walk->lruvec, last, dirty, promote);
 
 			last = folio;
 			dirty = false;
@@ -4187,7 +4228,7 @@ next:
 		i = i > MIN_LRU_BATCH ? 0 : find_next_bit(bitmap, MIN_LRU_BATCH, i) + 1;
 	} while (i <= MIN_LRU_BATCH);
 
-	walk_update_folio(walk, vma, walk->lruvec, last, dirty);
+	walk_update_folio(walk, vma, walk->lruvec, last, dirty, promote);
 
 	lazy_mmu_mode_disable();
 	spin_unlock(ptl);
@@ -4762,6 +4803,7 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw, unsigned int nr)
 	struct pglist_data *pgdat = folio_pgdat(folio);
 	struct lruvec *lruvec;
 	struct lru_gen_mm_state *mm_state;
+	bool promote;
 
 	lockdep_assert_held(pvmw->ptl);
 	VM_WARN_ON_ONCE_FOLIO(folio_test_lru(folio), folio);
@@ -4796,6 +4838,7 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw, unsigned int nr)
 		}
 	}
 
+	promote = mm_is_top_app(vma->vm_mm);
 	memcg = get_mem_cgroup_from_folio(folio);
 	lruvec = mem_cgroup_lruvec(memcg, pgdat);
 	mm_state = get_mm_state(lruvec);
@@ -4829,7 +4872,7 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw, unsigned int nr)
 			continue;
 
 		if (last != folio) {
-			walk_update_folio(walk, vma, lruvec, last, dirty);
+			walk_update_folio(walk, vma, lruvec, last, dirty, promote);
 
 			last = folio;
 			dirty = false;
@@ -4841,7 +4884,7 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw, unsigned int nr)
 		young += nr;
 	}
 
-	walk_update_folio(walk, vma, lruvec, last, dirty);
+	walk_update_folio(walk, vma, lruvec, last, dirty, promote);
 
 	lazy_mmu_mode_disable();
 

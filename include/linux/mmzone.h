@@ -587,6 +587,7 @@ enum lruvec_flags {
 #define LRU_REF_MAPPED		0x1U
 #define LRU_REF_EXEC		0x2U
 #define LRU_REF_FORCE		0x4U
+#define LRU_REF_PROTECTED	0x8U
 
 #define LRU_REFS_REFERENCED	0x1
 #define LRU_REFS_WORKINGSET	0x2
