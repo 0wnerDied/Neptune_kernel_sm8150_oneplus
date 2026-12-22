@@ -160,6 +160,7 @@ struct qcom_geni_serial_port {
 	bool ibs_managed; /* Userspace has taken over PM via TIOCPMGET. */
 	bool rx_running; /* TTY open; runtime PM manages RX DMA and UART IRQ. */
 	bool rpm_suspended; /* Clocks off or suspending; skip MMIO accesses. */
+	bool ibs_suspend_skipped; /* System suspend skipped while IBS-suspended. */
 	void *rx_buf;
 	u32 loopback;
 	bool brk;
@@ -2501,6 +2502,16 @@ static int qcom_geni_serial_suspend(struct device *dev)
 		guard(mutex)(&uport->state->port.mutex);
 		if (port->clock_votes)
 			return -EBUSY;
+
+		if (pm_runtime_status_suspended(dev)) {
+			if (port->rx_running && device_may_wakeup(dev)) {
+				ret = qcom_geni_serial_arm_rx_wake(port, true);
+				if (ret)
+					return ret;
+			}
+			port->ibs_suspend_skipped = true;
+			return 0;
+		}
 	}
 
 	/*
@@ -2550,6 +2561,15 @@ static int qcom_geni_serial_resume(struct device *dev)
 	int ret;
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
 	struct uart_port *uport = &port->uport;
+
+	if (port->ibs_suspend_skipped) {
+		port->ibs_suspend_skipped = false;
+		if (port->rx_wake_irq_wake) {
+			disable_irq_wake(port->rx_wake_irq);
+			port->rx_wake_irq_wake = false;
+		}
+		return 0;
+	}
 
 	qcom_geni_serial_disarm_rx_wake(port);
 
