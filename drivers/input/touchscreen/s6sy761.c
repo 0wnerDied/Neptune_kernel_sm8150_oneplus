@@ -332,10 +332,11 @@ struct s6sy761_data {
 
 	/* DMA-safe buffers strictly isolated on separate cachelines. */
 	u8 i2c_cmd ____cacheline_aligned;
+	u8 irq_cmd ____cacheline_aligned;
 	u8 first_event[S6SY761_EVENT_SIZE] ____cacheline_aligned;
 	u8 rem_events[S6SY761_EVENT_SIZE * (S6SY761_EVENT_COUNT - 1)] ____cacheline_aligned;
 	u8 gesture_buf[S6SY761_GESTURE_COORD_LEN] ____cacheline_aligned;
-	u8 tx_buf[4] ____cacheline_aligned;
+	u8 tx_buf[8] ____cacheline_aligned;
 };
 
 /*
@@ -390,6 +391,24 @@ static int s6sy761_write_cmd(struct s6sy761_data *sdata, u8 reg)
 {
 	sdata->tx_buf[0] = reg;
 	return s6sy761_write_tx(sdata, 1);
+}
+
+static int s6sy761_write_irq_cmd(struct s6sy761_data *sdata, u8 reg)
+{
+	struct i2c_msg msg = {
+		.addr	= sdata->client->addr,
+		.flags	= I2C_M_DMA_SAFE,
+		.len	= 1,
+		.buf	= &sdata->irq_cmd,
+	};
+	int ret;
+
+	sdata->irq_cmd = reg;
+	ret = i2c_transfer(sdata->client->adapter, &msg, 1);
+	if (ret < 0)
+		return ret;
+
+	return ret == 1 ? 0 : -EIO;
 }
 
 static int s6sy761_write_u8(struct s6sy761_data *sdata, u8 reg, u8 val)
@@ -1121,7 +1140,7 @@ read_error:
 	dev_err_ratelimited(&sdata->client->dev, "failed to read events: %d\n",
 			    ret);
 clear_events:
-	ret = i2c_smbus_write_byte(sdata->client, S6SY761_CLEAR_EVENT_STACK);
+	ret = s6sy761_write_irq_cmd(sdata, S6SY761_CLEAR_EVENT_STACK);
 	if (ret)
 		dev_err_ratelimited(&sdata->client->dev,
 				    "failed to clear event stack: %d\n", ret);
@@ -1263,8 +1282,9 @@ static int s6sy761_apply_edge_limit(struct s6sy761_data *sdata)
 	if (ret)
 		return ret;
 
-	return i2c_smbus_write_i2c_block_data(sdata->client, corner_cmd,
-					      sizeof(corner_cfg), corner_cfg);
+	sdata->tx_buf[0] = corner_cmd;
+	memcpy(&sdata->tx_buf[1], corner_cfg, sizeof(corner_cfg));
+	return s6sy761_write_tx(sdata, 1 + sizeof(corner_cfg));
 }
 
 static int s6sy761_wait_boot_complete(struct s6sy761_data *sdata)
