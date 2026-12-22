@@ -246,7 +246,7 @@ void schedtune_compat_on_exec(struct task_struct *p)
 	if (samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON)
 		return;
 
-	guacamole_wake_transition_boost(450);
+	guacamole_wake_transition_boost(80);
 }
 
 static void schedtune_enable_used(void)
