@@ -8249,6 +8249,9 @@ void __meminit kswapd_run(int nid)
 			BUG_ON(system_state < SYSTEM_RUNNING);
 			pgdat->kswapd = NULL;
 		} else {
+			if (!cpumask_empty(cpu_lp_mask))
+				kthread_affine_preferred(pgdat->kswapd,
+							 cpu_lp_mask);
 			wake_up_process(pgdat->kswapd);
 		}
 	}
