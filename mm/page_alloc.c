@@ -6944,6 +6944,12 @@ void setup_per_zone_wmarks(void)
 		zone_pcp_update(zone, 0);
 }
 
+void mm_set_watermark_scale_factor(int factor)
+{
+	WRITE_ONCE(watermark_scale_factor, clamp(factor, 1, 3000));
+	setup_per_zone_wmarks();
+}
+
 /*
  * Initialise min_free_kbytes.
  *
