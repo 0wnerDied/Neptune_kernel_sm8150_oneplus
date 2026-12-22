@@ -33,6 +33,7 @@
 #define ZSWAPD_MIN_BACKOFF_MS		20U
 #define ZSWAPD_MAX_BACKOFF_MS		1000U
 #define ZSWAPD_REFAULT_BACKOFF_MS	500U
+#define ZSWAPD_INTERACT_BACKOFF_MS	100U
 #define ZSWAPD_MAX_SWAPIN_RATE		4096UL	/* pages/s */
 #define ZSWAPD_SWAPIN_SAMPLE_MIN_MS	50U
 #define ZSWAPD_SWAPIN_WINDOW_MS		250U
@@ -58,7 +59,9 @@ struct zswapd_refault_state {
 
 struct zswapd_abort_ctx {
 	struct zswapd_refault_state *refault;
+	unsigned long min_mb;
 	unsigned long high_mb;
+	bool interact_paused;
 };
 
 static unsigned long zswapd_avail_mb(void)
@@ -133,6 +136,7 @@ static bool zswapd_swapin_high(struct zswapd_refault_state *rs)
 static bool zswapd_should_abort(void *priv)
 {
 	struct zswapd_abort_ctx *ctx = priv;
+	unsigned long avail_mb;
 
 	if (ctx->refault->aborted || kthread_should_stop() || freezing(current))
 		return true;
@@ -140,8 +144,14 @@ static bool zswapd_should_abort(void *priv)
 	if (!zswapd_swap_headroom_ok() || !guacamole_vbswap_reclaim_ok())
 		return true;
 
-	if (zswapd_avail_mb() >= ctx->high_mb)
+	avail_mb = zswapd_avail_mb();
+	if (avail_mb >= ctx->high_mb)
 		return true;
+
+	if (guacamole_interaction_active() && avail_mb >= ctx->min_mb / 2) {
+		ctx->interact_paused = true;
+		return true;
+	}
 
 	return zswapd_swapin_high(ctx->refault);
 }
@@ -173,8 +183,15 @@ void wake_all_zswapd(void)
 	if (!zswapd_swap_headroom_ok())
 		return;
 
-	if (zswapd_avail_mb() >= READ_ONCE(zswapd_min_avail_mb))
-		return;
+	{
+		unsigned long min_mb = READ_ONCE(zswapd_min_avail_mb);
+		unsigned long avail_mb = zswapd_avail_mb();
+
+		if (avail_mb >= min_mb)
+			return;
+		if (guacamole_interaction_active() && avail_mb >= min_mb / 2)
+			return;
+	}
 
 	if (atomic_cmpxchg(&zswapd_wake_pending, 0, 1) == 0) {
 		atomic_long_inc(&zswapd_wakeups);
@@ -196,6 +213,7 @@ static int zswapd_fn(void *unused)
 		unsigned long min_mb, target_mb, high_mb, avail_mb;
 		unsigned long round_reclaimed = 0;
 		unsigned int next_delay_ms;
+		bool interact_paused = false;
 
 		wait_event_freezable(zswapd_wait,
 				     kthread_should_stop() ||
@@ -221,6 +239,12 @@ static int zswapd_fn(void *unused)
 			goto sleep_again;
 		}
 
+		if (guacamole_interaction_active() && avail_mb >= min_mb / 2) {
+			backoff_ms = ZSWAPD_MIN_BACKOFF_MS;
+			next_delay_ms = ZSWAPD_INTERACT_BACKOFF_MS;
+			goto sleep_again;
+		}
+
 		refault.aborted = false;
 		if (time_after(jiffies,
 			       refault.last_jiffies +
@@ -242,9 +266,16 @@ static int zswapd_fn(void *unused)
 		       !kthread_should_stop() && !freezing(current)) {
 			struct zswapd_abort_ctx abort_ctx = {
 				.refault = &refault,
+				.min_mb = min_mb,
 				.high_mb = high_mb,
 			};
 			unsigned long need_pages, chunk, reclaimed;
+
+			if (guacamole_interaction_active() &&
+			    avail_mb >= min_mb / 2) {
+				interact_paused = true;
+				break;
+			}
 
 			if (zswapd_swapin_high(&refault))
 				break;
@@ -258,7 +289,9 @@ static int zswapd_fn(void *unused)
 			reclaimed = cgroup_freezer_reclaim_chunk(chunk,
 								 zswapd_should_abort,
 								 &abort_ctx);
-			if (!reclaimed)
+			if (abort_ctx.interact_paused)
+				interact_paused = true;
+			if (!reclaimed || interact_paused)
 				break;
 
 			round_reclaimed += reclaimed;
@@ -269,7 +302,11 @@ static int zswapd_fn(void *unused)
 
 		/* Phase 2: gentle MGLRU anon-only fallback when still below target. */
 		avail_mb = zswapd_avail_mb();
-		if (!refault.aborted && avail_mb < target_mb &&
+		if (!interact_paused && guacamole_interaction_active() &&
+		    avail_mb >= min_mb / 2)
+			interact_paused = true;
+		if (!refault.aborted && !interact_paused &&
+		    avail_mb < target_mb &&
 		    round_reclaimed < ZSWAPD_MAX_ROUND_PAGES &&
 		    zswapd_swap_headroom_ok() &&
 		    guacamole_vbswap_reclaim_ok() &&
@@ -294,6 +331,9 @@ static int zswapd_fn(void *unused)
 		if (refault.aborted) {
 			backoff_ms = ZSWAPD_MIN_BACKOFF_MS;
 			next_delay_ms = ZSWAPD_REFAULT_BACKOFF_MS;
+		} else if (interact_paused) {
+			backoff_ms = ZSWAPD_MIN_BACKOFF_MS;
+			next_delay_ms = ZSWAPD_INTERACT_BACKOFF_MS;
 		} else if (!round_reclaimed &&
 			   zswapd_avail_mb() < target_mb) {
 			next_delay_ms = backoff_ms;
