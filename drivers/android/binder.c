@@ -1783,13 +1783,19 @@ static int binder_inc_ref_for_node(struct binder_proc *proc,
 static void binder_pop_transaction_ilocked(struct binder_thread *target_thread,
 					   struct binder_transaction *t)
 {
+	struct binder_proc *proc;
+
 	BUG_ON(!target_thread);
-	assert_spin_locked(&target_thread->proc->inner_lock);
+	proc = target_thread->proc;
+	assert_spin_locked(&proc->inner_lock);
 	BUG_ON(target_thread->transaction_stack != t);
 	BUG_ON(target_thread->transaction_stack->from != target_thread);
 	target_thread->transaction_stack =
 		target_thread->transaction_stack->from_parent;
 	t->from = NULL;
+	if (!target_thread->transaction_stack && proc->is_frozen &&
+	    !proc->outstanding_txns)
+		wake_up_interruptible_all(&proc->freeze_wait);
 }
 
 /**
@@ -6061,6 +6067,17 @@ static bool binder_txns_pending_ilocked(struct binder_proc *proc)
 	return false;
 }
 
+static bool binder_txns_pending(struct binder_proc *proc)
+{
+	bool pending;
+
+	binder_inner_proc_lock(proc);
+	pending = binder_txns_pending_ilocked(proc);
+	binder_inner_proc_unlock(proc);
+
+	return pending;
+}
+
 static void binder_add_freeze_work(struct binder_proc *proc, bool is_frozen)
 {
 	struct binder_node *prev = NULL;
@@ -6142,7 +6159,7 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
 	if (info->timeout_ms > 0)
 		ret = wait_event_interruptible_timeout(
 			target_proc->freeze_wait,
-			(!target_proc->outstanding_txns),
+			!binder_txns_pending(target_proc),
 			msecs_to_jiffies(info->timeout_ms));
 
 	/* Check pending transactions that wait for reply */
