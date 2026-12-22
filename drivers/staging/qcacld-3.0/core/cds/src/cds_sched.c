@@ -167,8 +167,8 @@ static void cds_rx_thread_log_cpu_affinity_change(unsigned char core_affine_cnt,
  * Return: 0 success
  *         1 fail
  */
-static int cds_sched_find_attach_cpu(p_cds_sched_context pSchedContext,
-	bool high_throughput)
+static int cds_sched_find_attach_cpu(p_cds_sched_context sched_ctx,
+				     bool high_throughput)
 {
 	unsigned char core_affine_count = 0;
 	qdf_cpu_mask new_mask;
@@ -180,50 +180,41 @@ static int cds_sched_find_attach_cpu(p_cds_sched_context pSchedContext,
 	qdf_cpumask_clear(&new_mask);
 
 	if (high_throughput) {
-		/* Get Online perf/pwr CPU count */
-		for_each_online_cpu(cpus) {
-			if (topology_physical_package_id(cpus) >
-							CDS_MAX_CPU_CLUSTERS) {
-				cds_err("can handle max %d clusters, returning...",
-					CDS_MAX_CPU_CLUSTERS);
-				goto err;
-			}
-
-			if (pSchedContext->conf_rx_thread_cpu_mask) {
-				if (pSchedContext->conf_rx_thread_cpu_mask &
-								(1 << cpus))
+		if (sched_ctx->conf_rx_thread_cpu_mask) {
+			for_each_online_cpu(cpus) {
+				if (sched_ctx->conf_rx_thread_cpu_mask &
+				    BIT(cpus))
 					qdf_cpumask_set_cpu(cpus, &new_mask);
-			} else if (topology_physical_package_id(cpus) ==
-						 CDS_CPU_CLUSTER_TYPE_PERF) {
-				qdf_cpumask_set_cpu(cpus, &new_mask);
 			}
-
-			core_affine_count++;
+		} else {
+			cpumask_and(&new_mask, cpu_online_mask, cpu_perf_mask);
 		}
 	} else {
-		/* Attach to all cores, let scheduler decide */
-		qdf_cpumask_setall(&new_mask);
+		cpumask_and(&new_mask, cpu_online_mask, cpu_lp_mask);
 	}
 
-	cds_rx_thread_log_cpu_affinity_change(core_affine_count,
-				(int)pSchedContext->high_throughput_required,
-				&pSchedContext->rx_thread_cpu_mask,
-				&new_mask);
+	if (cpumask_empty(&new_mask))
+		cpumask_copy(&new_mask, cpu_online_mask);
 
-	if (!cpumask_equal(&pSchedContext->rx_thread_cpu_mask, &new_mask)) {
+	core_affine_count = cpumask_weight(&new_mask);
+
+	cds_rx_thread_log_cpu_affinity_change(core_affine_count,
+					      (int)sched_ctx->high_throughput_required,
+					      &sched_ctx->rx_thread_cpu_mask,
+					      &new_mask);
+
+	if (!cpumask_equal(&sched_ctx->rx_thread_cpu_mask, &new_mask)) {
 		cds_cfg = cds_get_ini_config();
-		cpumask_copy(&pSchedContext->rx_thread_cpu_mask, &new_mask);
+		cpumask_copy(&sched_ctx->rx_thread_cpu_mask, &new_mask);
 		if (cds_cfg && cds_cfg->enable_dp_rx_threads)
 			dp_txrx_set_cpu_mask(cds_get_context(QDF_MODULE_ID_SOC),
 					     &new_mask);
 		else
-			cds_set_cpus_allowed_ptr_with_mask(pSchedContext->ol_rx_thread,
+			cds_set_cpus_allowed_ptr_with_mask(sched_ctx->ol_rx_thread,
 							   &new_mask);
 	}
 
 	return 0;
-err:
-	return 1;
 }
 
 /**
@@ -279,26 +270,22 @@ void cds_sched_handle_rx_thread_affinity_req(bool high_throughput)
 	pschedcontext->rx_affinity_required = high_throughput;
 	qdf_cpumask_clear(&new_mask);
 	if (!high_throughput) {
-		/* Attach to all cores, let scheduler decide */
-		qdf_cpumask_setall(&new_mask);
-		goto affine_thread;
-	}
-	for_each_online_cpu(cpus) {
-		if (topology_physical_package_id(cpus) >
-		    CDS_MAX_CPU_CLUSTERS) {
-			cds_err("can handle max %d clusters ",
-				CDS_MAX_CPU_CLUSTERS);
-			return;
+		cpumask_and(&new_mask, cpu_online_mask, cpu_lp_mask);
+	} else if (pschedcontext->conf_rx_thread_ul_affinity) {
+		for_each_online_cpu(cpus) {
+			if (pschedcontext->conf_rx_thread_ul_affinity &
+			    BIT(cpus))
+				qdf_cpumask_set_cpu(cpus, &new_mask);
 		}
-		if (pschedcontext->conf_rx_thread_ul_affinity &&
-		    (pschedcontext->conf_rx_thread_ul_affinity &
-				 (1 << cpus)))
-			qdf_cpumask_set_cpu(cpus, &new_mask);
-
-		core_affine_count++;
+	} else {
+		cpumask_and(&new_mask, cpu_online_mask, cpu_perf_mask);
 	}
 
-affine_thread:
+	if (cpumask_empty(&new_mask))
+		cpumask_copy(&new_mask, cpu_online_mask);
+
+	core_affine_count = cpumask_weight(&new_mask);
+
 	cds_rx_thread_log_cpu_affinity_change(
 		core_affine_count,
 		(int)pschedcontext->rx_affinity_required,
