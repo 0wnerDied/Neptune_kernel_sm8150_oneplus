@@ -5456,7 +5456,7 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 	if (status)
 		goto error_mmu_close;
 
-	device->events_worker = kgsl_kthread_run_worker(0, "kgsl-events");
+	device->events_worker = kthread_create_worker(0, "kgsl-events");
 
 	if (IS_ERR(device->events_worker)) {
 		status = PTR_ERR(device->events_worker);
@@ -5464,16 +5464,13 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 		goto error_pwrctrl_close;
 	}
 
-	{
-		struct cpumask allowed;
-
-		cpumask_or(&allowed, cpu_lp_mask, cpu_perf_mask);
-		sched_set_fifo(device->events_worker->task);
-		vip_set_static(device->events_worker->task, true);
-		if (!cpumask_empty(&allowed))
-			kthread_worker_set_cpus_allowed(device->events_worker,
-							&allowed);
-	}
+	sched_set_fifo(device->events_worker->task);
+	device->events_worker->task->flags |= PF_PERF_CRITICAL;
+	vip_set_static(device->events_worker->task, true);
+	wake_up_process(device->events_worker->task);
+	if (!cpumask_empty(cpu_perf_mask))
+		kthread_worker_set_cpus_allowed(device->events_worker,
+						cpu_perf_mask);
 
 	status = kgsl_reclaim_init();
 	if (status)

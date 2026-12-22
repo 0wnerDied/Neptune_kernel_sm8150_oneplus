@@ -2742,20 +2742,18 @@ int adreno_dispatcher_init(struct adreno_device *adreno_dev)
 	if (ret)
 		return ret;
 
-	adreno_dev->scheduler_worker = kgsl_kthread_run_worker(0, "kgsl_dispatcher");
+	adreno_dev->scheduler_worker = kthread_create_worker(0, "kgsl_dispatcher");
 	if (IS_ERR(adreno_dev->scheduler_worker)) {
 		kobject_put(&dispatcher->kobj);
 		return PTR_ERR(adreno_dev->scheduler_worker);
 	}
-	{
-		struct cpumask allowed;
-
-		cpumask_or(&allowed, cpu_lp_mask, cpu_perf_mask);
-		vip_set_static(adreno_dev->scheduler_worker->task, true);
-		if (!cpumask_empty(&allowed))
-			kthread_worker_set_cpus_allowed(adreno_dev->scheduler_worker,
-							&allowed);
-	}
+	sched_set_fifo(adreno_dev->scheduler_worker->task);
+	adreno_dev->scheduler_worker->task->flags |= PF_PERF_CRITICAL;
+	vip_set_static(adreno_dev->scheduler_worker->task, true);
+	wake_up_process(adreno_dev->scheduler_worker->task);
+	if (!cpumask_empty(cpu_perf_mask))
+		kthread_worker_set_cpus_allowed(adreno_dev->scheduler_worker,
+						cpu_perf_mask);
 
 	WARN_ON(sysfs_create_files(&device->dev->kobj, _dispatch_attr_list));
 
@@ -2776,8 +2774,6 @@ int adreno_dispatcher_init(struct adreno_device *adreno_dev)
 	}
 
 	adreno_set_dispatch_ops(adreno_dev, &swsched_ops);
-
-	sched_set_fifo(adreno_dev->scheduler_worker->task);
 
 	set_bit(ADRENO_DISPATCHER_INIT, &dispatcher->priv);
 
