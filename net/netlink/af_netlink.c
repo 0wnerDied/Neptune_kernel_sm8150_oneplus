@@ -22,6 +22,7 @@
 
 #include <linux/bpf.h>
 #include <linux/capability.h>
+#include <linux/cgroup.h>
 #include <linux/kernel.h>
 #include <linux/filter.h>
 #include <linux/init.h>
@@ -400,6 +401,9 @@ static void netlink_sock_destruct(struct sock *sk)
 		return;
 	}
 
+	put_pid(nlk_sk(sk)->owner_pid);
+	nlk_sk(sk)->owner_pid = NULL;
+
 	WARN_ON(atomic_read(&sk->sk_rmem_alloc));
 	WARN_ON(refcount_read(&sk->sk_wmem_alloc));
 	WARN_ON(nlk_sk(sk)->groups);
@@ -636,6 +640,8 @@ static int __netlink_create(struct net *net, struct socket *sock,
 					   nlk_cb_mutex_keys + protocol,
 					   nlk_cb_mutex_key_strings[protocol]);
 	init_waitqueue_head(&nlk->wait);
+
+	nlk->owner_pid = kern ? NULL : get_pid(task_tgid(current));
 
 	sk->sk_destruct = netlink_sock_destruct;
 	sk->sk_protocol = protocol;
@@ -1459,6 +1465,9 @@ static void do_one_broadcast(struct sock *sk,
 
 	if (nlk->portid == p->portid || p->group - 1 >= nlk->ngroups ||
 	    !test_bit(p->group - 1, nlk->groups))
+		return;
+
+	if (pid_is_cgroup_frozen(nlk->owner_pid))
 		return;
 
 	if (!net_eq(sock_net(sk), p->net)) {
