@@ -110,7 +110,7 @@ struct uclamp_se schedtune_compat_max(struct task_struct *p)
 	if (!static_branch_unlikely(&schedtune_compat_used))
 		return uc_max;
 
-	if ((p->flags & PF_KTHREAD) || task_is_vip(p) ||
+	if ((p->flags & PF_KTHREAD) || rt_task(p) || task_is_vip(p) ||
 	    frame_rtg_task_active(p) || READ_ONCE(p->binder_uc_min) ||
 	    READ_ONCE(p->binder_prefer_idle))
 		return uc_max;
