@@ -17,7 +17,6 @@
 #include <linux/module.h>
 #include <linux/gfp.h>
 #include <linux/kernel_stat.h>
-#include <linux/sizes.h>
 #include <linux/swap.h>
 #include <linux/pagemap.h>
 #include <linux/init.h>
@@ -5357,10 +5356,11 @@ static int get_type_to_scan(struct lruvec *lruvec, struct scan_control *sc,
 		unsigned long total_file =
 			global_node_page_state(NR_ACTIVE_FILE) +
 			global_node_page_state(NR_INACTIVE_FILE);
+		unsigned long mapped_floor =
+			min(totalram_pages() / 8,
+			    global_node_page_state(NR_FILE_MAPPED) / 2);
 		unsigned long file_floor =
-			max(totalram_pages() / 15,
-			    global_node_page_state(NR_FILE_MAPPED) +
-			    (SZ_128M >> PAGE_SHIFT));
+			max(totalram_pages() / 15, mapped_floor);
 
 		if (total_file < file_floor)
 			return LRU_GEN_ANON;
