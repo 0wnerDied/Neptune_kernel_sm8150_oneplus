@@ -4893,7 +4893,7 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 	if (oneplus_sm8150_machine())
 		samsung_oneplus_init_dsi_clock_sysfs(ctx);
 
-	INIT_DELAYED_WORK(&ctx->esd_work, samsung_oneplus_esd_work);
+	INIT_DEFERRABLE_WORK(&ctx->esd_work, samsung_oneplus_esd_work);
 	ret = devm_add_action_or_reset(dev, samsung_oneplus_dsc_stop_connector_attrs, ctx);
 	if (ret)
 		return ret;
