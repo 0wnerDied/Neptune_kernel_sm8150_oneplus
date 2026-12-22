@@ -23,6 +23,7 @@
 #include <linux/oneplus/guacamole.h>
 #include <linux/oneplus/boot_mode.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/proc_fs.h>
 #include <linux/regulator/consumer.h>
 #include <linux/seq_file.h>
@@ -239,6 +240,8 @@ struct samsung_oneplus_dsc {
 	bool shutting_down;
 	bool prepared;
 	bool esd_ready;
+	bool idle_esd_verified;
+	atomic_t dsi_activity_pending;
 	enum samsung_oneplus_esd_state esd_state;
 	struct delayed_work esd_work;
 	bool panel_ops_registered;
@@ -349,6 +352,11 @@ static bool samsung_oneplus_esd_active(struct samsung_oneplus_dsc *ctx)
 	       READ_ONCE(ctx->power_state) == MSM_DPU_PANEL_ON;
 }
 
+static void samsung_oneplus_mark_dsi_activity(struct samsung_oneplus_dsc *ctx)
+{
+	atomic_set(&ctx->dsi_activity_pending, 1);
+}
+
 static void samsung_oneplus_queue_esd(struct samsung_oneplus_dsc *ctx)
 {
 	if (samsung_oneplus_esd_active(ctx))
@@ -375,8 +383,11 @@ static void samsung_oneplus_publish_power_state(struct samsung_oneplus_dsc *ctx,
 	enum samsung_oneplus_screen_event event = screen_event[state];
 
 	scoped_guard(mutex, &ctx->io_lock) {
-		if (READ_ONCE(ctx->power_state) != state)
+		if (READ_ONCE(ctx->power_state) != state) {
 			WRITE_ONCE(ctx->legacy_power, legacy_power[state]);
+			ctx->idle_esd_verified = false;
+			samsung_oneplus_mark_dsi_activity(ctx);
+		}
 		WRITE_ONCE(ctx->power_state, state);
 		prev = atomic_xchg(&samsung_oneplus_power_state, state);
 		if (!ctx->prepared &&
@@ -459,6 +470,8 @@ static int samsung_oneplus_dsc_send_cmd_set_mode(struct samsung_oneplus_dsc *ctx
 						 bool batch)
 {
 	bool allow_batch = batch && !(base_flags & MIPI_DSI_MSG_USE_LPM);
+
+	samsung_oneplus_mark_dsi_activity(ctx);
 
 	for (size_t i = 0; i < count; i++) {
 		u16 flags = base_flags;
@@ -890,6 +903,7 @@ static int samsung_oneplus_dsc_write_brightness(struct samsung_oneplus_dsc *ctx,
 	lockdep_assert_held(&ctx->io_lock);
 	if (ctx->dbv_valid && ctx->applied_dbv == level)
 		return 0;
+	samsung_oneplus_mark_dsi_activity(ctx);
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, level);
 	dsi->mode_flags = saved_flags;
@@ -2116,6 +2130,7 @@ static ssize_t acl_store(struct device *dev, struct device_attribute *attr,
 	if (ctx->prepared) {
 		payload[0] = MIPI_DCS_WRITE_POWER_SAVE;
 		payload[1] = mode;
+		samsung_oneplus_mark_dsi_activity(ctx);
 		ret = samsung_oneplus_dsc_write(ctx->dsi,
 						MIPI_DSI_DCS_SHORT_WRITE_PARAM,
 						0, payload, sizeof(payload));
@@ -2830,6 +2845,7 @@ static void samsung_oneplus_read_serial_locked(struct samsung_oneplus_dsc *ctx)
 	if (ctx->serial_valid || !ctx->prepared)
 		return;
 
+	samsung_oneplus_mark_dsi_activity(ctx);
 	saved_flags = ctx->dsi->mode_flags;
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
@@ -3099,6 +3115,7 @@ static int samsung_oneplus_dsc_send_pps_hs(struct samsung_oneplus_dsc *ctx)
 	unsigned long saved_flags = ctx->dsi->mode_flags;
 	int ret;
 
+	samsung_oneplus_mark_dsi_activity(ctx);
 	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
@@ -3232,9 +3249,28 @@ static void samsung_oneplus_esd_report(struct samsung_oneplus_dsc *ctx,
 		ctx->esd_state = SAMSUNG_ONEPLUS_ESD_REPORTED;
 }
 
+static bool samsung_oneplus_esd_skip_idle(struct samsung_oneplus_dsc *ctx)
+{
+	struct device *host_dev;
+
+	lockdep_assert_held(&ctx->io_lock);
+
+	host_dev = ctx->dsi->host ? ctx->dsi->host->dev : NULL;
+	if (!host_dev || pm_runtime_active(host_dev) ||
+	    atomic_read(&ctx->dsi_activity_pending)) {
+		ctx->idle_esd_verified = false;
+		return false;
+	}
+
+	return ctx->idle_esd_verified &&
+	       ctx->esd_state == SAMSUNG_ONEPLUS_ESD_CHECK;
+}
+
 static bool samsung_oneplus_esd_check(struct samsung_oneplus_dsc *ctx,
 				      struct drm_connector *connector)
 {
+	struct device *host_dev;
+	bool host_active;
 	u8 mode = 0;
 	ssize_t ret;
 
@@ -3247,11 +3283,21 @@ static bool samsung_oneplus_esd_check(struct samsung_oneplus_dsc *ctx,
 		return false;
 	}
 
+	if (samsung_oneplus_esd_skip_idle(ctx))
+		return false;
+
+	host_dev = ctx->dsi->host ? ctx->dsi->host->dev : NULL;
+	host_active = !host_dev || pm_runtime_active(host_dev);
+	atomic_set(&ctx->dsi_activity_pending, 0);
+
 	ret = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_POWER_MODE, &mode, sizeof(mode));
 	if (ret == 1 && mode == SAMSUNG_ONEPLUS_ESD_POWER_MODE) {
 		ctx->esd_state = SAMSUNG_ONEPLUS_ESD_CHECK;
+		ctx->idle_esd_verified = !host_active &&
+					 !atomic_read(&ctx->dsi_activity_pending);
 		return false;
 	}
+	ctx->idle_esd_verified = false;
 
 	switch (ctx->esd_state) {
 	case SAMSUNG_ONEPLUS_ESD_CHECK:
@@ -3353,10 +3399,16 @@ static void samsung_oneplus_esd_work(struct work_struct *work)
 	struct drm_modeset_acquire_ctx acquire;
 	struct drm_connector *connector = NULL;
 	struct drm_device *dev;
+	bool skip_idle;
 	int ret, idx;
 
 	if (!samsung_oneplus_esd_active(ctx))
 		return;
+
+	scoped_guard(mutex, &ctx->io_lock)
+		skip_idle = samsung_oneplus_esd_skip_idle(ctx);
+	if (skip_idle)
+		goto requeue;
 
 	scoped_guard(mutex, &ctx->sysfs_lock) {
 		if (ctx->panel_ops_registered && ctx->sysfs_connector) {
@@ -3825,6 +3877,7 @@ static int samsung_oneplus_dsc_on(struct samsung_oneplus_dsc *ctx)
 		0x10, 0xb4, 0x24, 0xfb,
 	};
 
+	samsung_oneplus_mark_dsi_activity(ctx);
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
 	mipi_dsi_compression_mode_multi(&dsi_ctx, true);
@@ -4893,6 +4946,7 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 	if (oneplus_sm8150_machine())
 		samsung_oneplus_init_dsi_clock_sysfs(ctx);
 
+	atomic_set(&ctx->dsi_activity_pending, 1);
 	INIT_DEFERRABLE_WORK(&ctx->esd_work, samsung_oneplus_esd_work);
 	ret = devm_add_action_or_reset(dev, samsung_oneplus_dsc_stop_connector_attrs, ctx);
 	if (ret)
