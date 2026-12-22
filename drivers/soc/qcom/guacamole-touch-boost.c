@@ -25,9 +25,9 @@
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 
-#define TOUCH_BOOST_DURATION_NS		(120ULL * NSEC_PER_MSEC)
-#define FLING_FRAME_EXTEND_NS		(28ULL * NSEC_PER_MSEC)
-#define FLING_MAX_AFTER_TOUCH_NS	(3000ULL * NSEC_PER_MSEC)
+#define TOUCH_BOOST_DURATION_MS		80U
+#define TOUCH_BOOST_DURATION_NS		(TOUCH_BOOST_DURATION_MS * NSEC_PER_MSEC)
+#define TOUCH_REARM_GAP_NS		(120ULL * NSEC_PER_MSEC)
 #define WAKE_KEY_BOOST_DURATION_MS	450U
 #define PANEL_TRANSITION_BOOST_MS	400U
 
@@ -43,8 +43,8 @@ EXPORT_SYMBOL_GPL(guacamole_boost_active);
 
 static bool boost_ready __read_mostly;
 static bool boost_screen_off __read_mostly;
+static bool touch_finger_down __read_mostly;
 static u64 last_touch_ns __read_mostly;
-static u64 last_frame_ns __read_mostly;
 static u64 boost_expires_ns __read_mostly;
 static u64 transition_expires_ns __read_mostly;
 
@@ -221,23 +221,11 @@ EXPORT_SYMBOL_GPL(guacamole_wake_transition_boost);
 
 void guacamole_touch_frame_kick(void)
 {
-	u64 now, touch, prev_frame, next_exp;
-
-	if (!READ_ONCE(guacamole_boost_active) || READ_ONCE(boost_screen_off))
-		return;
-
-	now = ktime_get_ns();
-	prev_frame = READ_ONCE(last_frame_ns);
-	WRITE_ONCE(last_frame_ns, now);
-
-	touch = READ_ONCE(last_touch_ns);
-	if ((now > touch && now - touch > FLING_MAX_AFTER_TOUCH_NS) ||
-	    (now > prev_frame && now - prev_frame > FLING_FRAME_EXTEND_NS))
-		return;
-
-	next_exp = now + FLING_FRAME_EXTEND_NS;
-	if (next_exp > READ_ONCE(boost_expires_ns))
-		WRITE_ONCE(boost_expires_ns, next_exp);
+	/*
+	 * Do not extend CPU DMA latency or DDR/L3 QoS floors across coasting
+	 * flings; hardware bwmon/memlat and Frame-RTG govern steady-state
+	 * rendering after the initial touch-down impulse.
+	 */
 }
 EXPORT_SYMBOL_GPL(guacamole_touch_frame_kick);
 
@@ -262,12 +250,31 @@ static void guacamole_touch_input_event(struct input_handle *handle,
 
 	if (READ_ONCE(boost_screen_off))
 		return;
-	if (type != EV_ABS && (type != EV_KEY || !value))
-		return;
 
-	now = ktime_get_ns();
-	WRITE_ONCE(last_touch_ns, now);
-	WRITE_ONCE(last_frame_ns, now);
+	if (type == EV_KEY && code == BTN_TOUCH) {
+		if (!value) {
+			WRITE_ONCE(touch_finger_down, false);
+			return;
+		}
+		now = ktime_get_ns();
+		WRITE_ONCE(touch_finger_down, true);
+		WRITE_ONCE(last_touch_ns, now);
+	} else if (type == EV_ABS) {
+		u64 prev_touch = READ_ONCE(last_touch_ns);
+
+		now = ktime_get_ns();
+		WRITE_ONCE(last_touch_ns, now);
+		if (READ_ONCE(touch_finger_down))
+			return;
+		if (now > prev_touch && now - prev_touch < TOUCH_REARM_GAP_NS)
+			return;
+		WRITE_ONCE(touch_finger_down, true);
+	} else if (type == EV_KEY && value) {
+		now = ktime_get_ns();
+	} else {
+		return;
+	}
+
 	WRITE_ONCE(boost_expires_ns, now + TOUCH_BOOST_DURATION_NS);
 	/* Publish expiry before reading active state (pairs with unboost). */
 	smp_mb();
@@ -276,7 +283,7 @@ static void guacamole_touch_input_event(struct input_handle *handle,
 		WRITE_ONCE(guacamole_boost_active, true);
 		queue_work(system_highpri_wq, &guacamole_boost_work);
 		mod_delayed_work(system_unbound_wq, &guacamole_unboost_work,
-				 msecs_to_jiffies(120));
+				 msecs_to_jiffies(TOUCH_BOOST_DURATION_MS));
 	}
 }
 
@@ -370,6 +377,7 @@ static int guacamole_touch_panel_cb(struct notifier_block *nb,
 {
 	if (event == MSM_DPU_PANEL_OFF) {
 		WRITE_ONCE(boost_screen_off, true);
+		WRITE_ONCE(touch_finger_down, false);
 		WRITE_ONCE(boost_expires_ns, 0);
 		WRITE_ONCE(transition_expires_ns, 0);
 		/* Publish cleared expiry before reading active state. */
