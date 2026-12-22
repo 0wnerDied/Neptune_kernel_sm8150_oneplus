@@ -490,6 +490,8 @@ int z_erofs_map_blocks_iter(struct inode *inode, struct erofs_map_blocks *map,
 			    int flags);
 void *z_erofs_get_gbuf(unsigned int requiredpages);
 void z_erofs_put_gbuf(void *ptr);
+void *z_erofs_get_pcpu_dstbuf(unsigned int requiredpages);
+void z_erofs_put_pcpu_dstbuf(void *ptr);
 int z_erofs_gbuf_growsize(unsigned int nrpages);
 int __init z_erofs_gbuf_init(void);
 void z_erofs_gbuf_exit(void);

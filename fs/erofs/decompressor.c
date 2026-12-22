@@ -79,21 +79,40 @@ static int z_erofs_oneshot_prepare_dstpages(struct z_erofs_decompress_req *rq,
 
 static void *z_erofs_lz4_handle_overlap(const struct z_erofs_decompress_req *rq,
 			void *inpage, void *out, unsigned int *inputmargin,
-			int *maptype, bool may_inplace)
+			int *maptype, bool may_inplace, bool allow_inplace)
 {
 	unsigned int oend, omargin, cnt, i;
 	struct page **in;
 	void *src;
 
 	/*
-	 * If in-place I/O isn't used, for example, the bounce compressed cache
-	 * can hold data for incomplete read requests. Just map the compressed
-	 * buffer as well and decompress directly.
+	 * If in-place I/O isn't used or destination is an isolated scratch
+	 * buffer, avoid runtime erofs_vm_map_ram() TLB shootdowns by using
+	 * kmap_local_page for single-page input or copying multi-page input
+	 * into the permanently mapped per-CPU gbuf when it fits.
 	 */
-	if (!rq->inplace_io) {
+	if (!rq->inplace_io || !allow_inplace) {
 		if (rq->inpages <= 1) {
 			*maptype = 0;
 			return inpage;
+		}
+		src = z_erofs_get_gbuf(rq->inpages);
+		if (src) {
+			for (i = 0, in = rq->in; i < rq->inputsize;
+			     i += cnt, ++in) {
+				cnt = min_t(u32, rq->inputsize - i,
+					    PAGE_SIZE - *inputmargin);
+				if (!inpage)
+					inpage = kmap_local_page(*in);
+				memcpy(src + i, inpage + *inputmargin, cnt);
+				kunmap_local(inpage);
+				inpage = NULL;
+				*inputmargin = 0;
+			}
+			if (inpage)
+				kunmap_local(inpage);
+			*maptype = 2;
+			return src;
 		}
 		kunmap_local(inpage);
 		src = erofs_vm_map_ram(rq->in, rq->inpages);
@@ -168,7 +187,7 @@ const char *z_erofs_fixup_insize(struct z_erofs_decompress_req *rq,
 }
 
 static const char *__z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq,
-					    u8 *dst)
+					    u8 *dst, bool allow_inplace)
 {
 	bool may_inplace = false;
 	unsigned int inputmargin;
@@ -184,12 +203,13 @@ static const char *__z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq,
 		kunmap_local(headpage);
 		return reason;
 	}
-	may_inplace = !((rq->pageofs_in + rq->inputsize) &
-			(rq->sb->s_blocksize - 1));
+	may_inplace = allow_inplace &&
+		!((rq->pageofs_in + rq->inputsize) &
+		  (rq->sb->s_blocksize - 1));
 
 	inputmargin = rq->pageofs_in;
 	src = z_erofs_lz4_handle_overlap(rq, headpage, dst, &inputmargin,
-					 &maptype, may_inplace);
+					 &maptype, may_inplace, allow_inplace);
 	if (IS_ERR(src))
 		return ERR_CAST(src);
 
@@ -223,6 +243,48 @@ static const char *__z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq,
 	return reason;
 }
 
+static bool z_erofs_dstpages_contiguous(const struct z_erofs_decompress_req *rq)
+{
+	void *kaddr = NULL;
+	unsigned int i;
+
+	for (i = 0; i < rq->outpages; ++i) {
+		struct page *page = rq->out[i];
+
+		if (!page || PageHighMem(page))
+			return false;
+		if (!i)
+			kaddr = page_address(page);
+		else if (kaddr + PAGE_SIZE == page_address(page))
+			kaddr += PAGE_SIZE;
+		else
+			return false;
+	}
+	return !!kaddr;
+}
+
+static void z_erofs_copy_dstbuf_to_pages(const struct z_erofs_decompress_req *rq,
+					 const u8 *dst)
+{
+	unsigned int pos = rq->pageofs_out;
+	unsigned int remaining = rq->outputsize;
+	unsigned int idx = 0;
+
+	while (remaining) {
+		unsigned int off = pos & (PAGE_SIZE - 1);
+		unsigned int cnt = min_t(unsigned int, remaining,
+					 PAGE_SIZE - off);
+
+		DBG_BUGON(idx >= rq->outpages);
+		if (rq->out[idx] &&
+		    (rq->fillgaps || !z_erofs_is_shortlived_page(rq->out[idx])))
+			memcpy_to_page(rq->out[idx], off, dst + pos, cnt);
+		pos += cnt;
+		remaining -= cnt;
+		idx++;
+	}
+}
+
 static const char *z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq,
 					  struct page **pagepool)
 {
@@ -236,26 +298,41 @@ static const char *z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq,
 		DBG_BUGON(!*rq->out);
 		dst = kmap_local_page(*rq->out);
 		dst_maptype = 0;
+	} else if (z_erofs_dstpages_contiguous(rq)) {
+		dst = page_address(*rq->out);
+		dst_maptype = 1;
 	} else {
 		/* general decoding path which can be used for all cases */
-		ret = z_erofs_oneshot_prepare_dstpages(rq, pagepool);
-		if (ret < 0)
-			return ERR_PTR(ret);
-		if (ret > 0) {
-			dst = page_address(*rq->out);
-			dst_maptype = 1;
+		if (rq->fillgaps) {
+			ret = z_erofs_oneshot_prepare_dstpages(rq, pagepool);
+			if (ret < 0)
+				return ERR_PTR(ret);
+		}
+		dst = z_erofs_get_pcpu_dstbuf(rq->outpages);
+		if (dst) {
+			dst_maptype = 3;
 		} else {
+			if (!rq->fillgaps) {
+				ret = z_erofs_oneshot_prepare_dstpages(rq, pagepool);
+				if (ret < 0)
+					return ERR_PTR(ret);
+			}
 			dst = erofs_vm_map_ram(rq->out, rq->outpages);
 			if (!dst)
 				return ERR_PTR(-ENOMEM);
 			dst_maptype = 2;
 		}
 	}
-	reason = __z_erofs_lz4_decompress(rq, dst);
-	if (!dst_maptype)
+	reason = __z_erofs_lz4_decompress(rq, dst, dst_maptype != 3);
+	if (!dst_maptype) {
 		kunmap_local(dst);
-	else if (dst_maptype == 2)
+	} else if (dst_maptype == 2) {
 		vm_unmap_ram(dst, rq->outpages);
+	} else if (dst_maptype == 3) {
+		if (!reason)
+			z_erofs_copy_dstbuf_to_pages(rq, dst);
+		z_erofs_put_pcpu_dstbuf(dst);
+	}
 	return reason;
 }
 

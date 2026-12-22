@@ -17,6 +17,16 @@ static struct z_erofs_gbuf *z_erofs_gbufpool, *z_erofs_rsvbuf;
 static unsigned int z_erofs_gbuf_count, z_erofs_gbuf_nrpages;
 static unsigned int z_erofs_rsv_nrpages = 64;
 
+#define Z_EROFS_PCPU_DSTBUF_NRPAGES	16
+
+struct z_erofs_pcpu_dstbuf {
+	atomic_t in_use;
+	void *ptr;
+	struct page **pages;
+};
+
+static DEFINE_PER_CPU(struct z_erofs_pcpu_dstbuf, z_erofs_pcpu_dstbufs);
+
 module_param_named(global_buffers, z_erofs_gbuf_count, uint, 0444);
 module_param_named(reserved_pages, z_erofs_rsv_nrpages, uint, 0444);
 
@@ -60,6 +70,95 @@ void z_erofs_put_gbuf(void *ptr) __releases(gbuf->lock)
 	DBG_BUGON(gbuf->ptr != ptr);
 	spin_unlock(&gbuf->lock);
 	migrate_enable();
+}
+
+void *z_erofs_get_pcpu_dstbuf(unsigned int requiredpages)
+{
+	struct z_erofs_pcpu_dstbuf *pcpu;
+
+	if (requiredpages > Z_EROFS_PCPU_DSTBUF_NRPAGES)
+		return NULL;
+
+	migrate_disable();
+	pcpu = this_cpu_ptr(&z_erofs_pcpu_dstbufs);
+	if (likely(pcpu->ptr) &&
+	    atomic_cmpxchg_acquire(&pcpu->in_use, 0, 1) == 0)
+		return pcpu->ptr;
+
+	migrate_enable();
+	return NULL;
+}
+
+void z_erofs_put_pcpu_dstbuf(void *ptr)
+{
+	struct z_erofs_pcpu_dstbuf *pcpu = this_cpu_ptr(&z_erofs_pcpu_dstbufs);
+
+	DBG_BUGON(pcpu->ptr != ptr);
+	atomic_set_release(&pcpu->in_use, 0);
+	migrate_enable();
+}
+
+static void __init z_erofs_pcpu_dstbuf_init(void)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct z_erofs_pcpu_dstbuf *pcpu =
+			per_cpu_ptr(&z_erofs_pcpu_dstbufs, cpu);
+		struct page **pages;
+		int j = 0, last;
+		void *ptr;
+
+		atomic_set(&pcpu->in_use, 0);
+		pages = kzalloc_objs(*pages, Z_EROFS_PCPU_DSTBUF_NRPAGES);
+		if (!pages)
+			continue;
+
+		do {
+			last = j;
+			j = alloc_pages_bulk(GFP_KERNEL,
+					     Z_EROFS_PCPU_DSTBUF_NRPAGES,
+					     pages);
+			if (last == j)
+				break;
+		} while (j < Z_EROFS_PCPU_DSTBUF_NRPAGES);
+
+		if (j == Z_EROFS_PCPU_DSTBUF_NRPAGES) {
+			ptr = vmap(pages, Z_EROFS_PCPU_DSTBUF_NRPAGES,
+				   VM_MAP, PAGE_KERNEL);
+			if (ptr) {
+				pcpu->pages = pages;
+				pcpu->ptr = ptr;
+				continue;
+			}
+		}
+
+		while (j--)
+			__free_page(pages[j]);
+		kfree(pages);
+	}
+}
+
+static void z_erofs_pcpu_dstbuf_exit(void)
+{
+	int cpu, j;
+
+	for_each_possible_cpu(cpu) {
+		struct z_erofs_pcpu_dstbuf *pcpu =
+			per_cpu_ptr(&z_erofs_pcpu_dstbufs, cpu);
+
+		if (pcpu->ptr) {
+			vunmap(pcpu->ptr);
+			pcpu->ptr = NULL;
+		}
+		if (!pcpu->pages)
+			continue;
+		for (j = 0; j < Z_EROFS_PCPU_DSTBUF_NRPAGES; ++j)
+			if (pcpu->pages[j])
+				put_page(pcpu->pages[j]);
+		kfree(pcpu->pages);
+		pcpu->pages = NULL;
+	}
 }
 
 int z_erofs_gbuf_growsize(unsigned int nrpages)
@@ -144,6 +243,7 @@ int __init z_erofs_gbuf_init(void)
 	}
 	for (i = 0; i < total; ++i)
 		spin_lock_init(&z_erofs_gbufpool[i].lock);
+	z_erofs_pcpu_dstbuf_init();
 	return 0;
 }
 
@@ -169,6 +269,7 @@ void z_erofs_gbuf_exit(void)
 		gbuf->pages = NULL;
 	}
 	kfree(z_erofs_gbufpool);
+	z_erofs_pcpu_dstbuf_exit();
 }
 
 struct page *__erofs_allocpage(struct page **pagepool, gfp_t gfp, bool tryrsv)
