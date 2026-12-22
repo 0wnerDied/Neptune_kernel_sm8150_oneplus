@@ -314,6 +314,22 @@ int pmo_core_psoc_is_target_wake_up_received(struct wlan_objmgr_psoc *psoc);
 int pmo_core_psoc_clear_target_wake_up(struct wlan_objmgr_psoc *psoc);
 
 /**
+ * pmo_core_psoc_consume_wow_woke_host() - consume latched WoW host wake flag
+ * @psoc: objmgr psoc handle
+ *
+ * Return: true if target initial wake up fired since last suspend/consume
+ */
+bool pmo_core_psoc_consume_wow_woke_host(struct wlan_objmgr_psoc *psoc);
+
+/**
+ * pmo_core_psoc_clear_wow_woke_host() - clear latched WoW host wake flag
+ * @psoc: objmgr psoc handle
+ *
+ * Return: None
+ */
+void pmo_core_psoc_clear_wow_woke_host(struct wlan_objmgr_psoc *psoc);
+
+/**
  * pmo_core_psoc_target_suspend_acknowledge() - update target susspend status
  * @context: HTC_INIT_INFO->context
  * @wow_nack: true when wow is rejected

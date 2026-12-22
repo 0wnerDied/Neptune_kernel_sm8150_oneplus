@@ -570,4 +570,6 @@ wlan_hdd_dump_queue_history_state(struct hdd_netif_queue_history *q_hist,
 bool wlan_hdd_rx_rpm_mark_last_busy(struct hdd_context *hdd_ctx,
 				    void *hif_ctx);
 
+void hdd_hold_wow_data_wakeup(struct hdd_context *hdd_ctx);
+
 #endif /* end #if !defined(WLAN_HDD_TX_RX_H) */

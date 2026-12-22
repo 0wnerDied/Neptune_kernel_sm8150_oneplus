@@ -1186,6 +1186,8 @@ static void hdd_update_conn_state_mask(struct hdd_adapter *adapter,
 		*conn_state_mask |= (1 << adapter->vdev_id);
 }
 
+#define HDD_WOW_DATA_COALESCE_MS 450
+
 /**
  * hdd_suspend_wlan() - Driver suspend function
  * @callback: Callback function to invoke when driver is ready to suspend
@@ -1246,12 +1248,16 @@ hdd_suspend_wlan(void)
 		hdd_adapter_dev_put_debug(adapter, NET_DEV_HOLD_SUSPEND_WLAN);
 	}
 
+	WRITE_ONCE(hdd_ctx->wow_resume_valid, false);
+	atomic_set(&hdd_ctx->wow_tx_grace_armed, 0);
+	ucfg_pmo_psoc_clear_wow_woke_host(hdd_ctx->psoc);
+
 	status = ucfg_pmo_psoc_user_space_suspend_req(hdd_ctx->psoc,
 						      QDF_SYSTEM_SUSPEND);
 	if (status != QDF_STATUS_SUCCESS)
 		return -EAGAIN;
 
-	hdd_ctx->hdd_wlan_suspended = true;
+	WRITE_ONCE(hdd_ctx->hdd_wlan_suspended, true);
 
 	hdd_configure_sar_sleep_index(hdd_ctx);
 
@@ -1271,9 +1277,8 @@ static int hdd_resume_wlan(void)
 	struct hdd_adapter *adapter, *next_adapter = NULL;
 	QDF_STATUS status;
 	bool keep_offloads = false;
-#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
-	bool screen_low_power;
-#endif
+	bool screen_low_power = false;
+	bool wow_woke;
 
 	hdd_info("WLAN being resumed by OS");
 
@@ -1296,7 +1301,7 @@ static int hdd_resume_wlan(void)
 			READ_ONCE(hdd_ctx->panel_offload_active);
 #endif
 
-	hdd_ctx->hdd_wlan_suspended = false;
+	WRITE_ONCE(hdd_ctx->hdd_wlan_suspended, false);
 	hdd_wlan_suspend_resume_event(HDD_WLAN_EARLY_RESUME);
 
 	/*loop through all adapters. Concurrency */
@@ -1332,6 +1337,23 @@ static int hdd_resume_wlan(void)
 		return qdf_status_to_os_return(status);
 
 	hdd_configure_sar_resume_index(hdd_ctx);
+
+	wow_woke = ucfg_pmo_psoc_consume_wow_woke_host(hdd_ctx->psoc);
+	if (screen_low_power && wow_woke) {
+		unsigned long now = jiffies;
+
+		WRITE_ONCE(hdd_ctx->last_wow_resume_jiffies, now);
+		WRITE_ONCE(hdd_ctx->last_wow_data_jiffies, now);
+		/* Pair with smp_load_acquire() in hdd_hold_wow_data_wakeup(). */
+		smp_store_release(&hdd_ctx->wow_resume_valid, true);
+		atomic_set(&hdd_ctx->wow_tx_grace_armed, 1);
+		if (hdd_ctx->parent_dev)
+			pm_wakeup_dev_event(hdd_ctx->parent_dev,
+					    HDD_WOW_DATA_COALESCE_MS, false);
+	} else {
+		WRITE_ONCE(hdd_ctx->wow_resume_valid, false);
+		atomic_set(&hdd_ctx->wow_tx_grace_armed, 0);
+	}
 
 #if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
 	if (READ_ONCE(hdd_ctx->panel_offload_active) != screen_low_power)

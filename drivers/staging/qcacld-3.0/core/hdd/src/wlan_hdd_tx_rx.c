@@ -29,8 +29,13 @@
 #include <wlan_hdd_tx_rx.h>
 #include <wlan_hdd_softap_tx_rx.h>
 #include <wlan_hdd_napi.h>
+#include <linux/jiffies.h>
 #include <linux/netdevice.h>
+#include <linux/pm_wakeup.h>
 #include <linux/skbuff.h>
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+#include <drm/panel-samsung-oneplus.h>
+#endif
 #include <linux/etherdevice.h>
 #include <linux/if_ether.h>
 #include <linux/inetdevice.h>
@@ -931,6 +936,40 @@ static void wlan_hdd_fix_broadcast_eapol(struct hdd_adapter *adapter,
 }
 #endif /* HANDLE_BROADCAST_EAPOL_TX_FRAME */
 
+#define HDD_WOW_RX_WINDOW_MS		2000
+#define HDD_WOW_DATA_RATELIMIT_MS	100
+#define HDD_WOW_DATA_HOLD_MS		250
+
+void hdd_hold_wow_data_wakeup(struct hdd_context *hdd_ctx)
+{
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+	unsigned long now, resume_ts, last_data_ts;
+
+	if (!hdd_ctx || !hdd_ctx->parent_dev ||
+	    READ_ONCE(hdd_ctx->hdd_wlan_suspended) ||
+	    atomic_read(&hdd_ctx->panel_state) == MSM_DPU_PANEL_ON ||
+	    /* Pair with smp_store_release() in hdd_resume_wlan(). */
+	    !smp_load_acquire(&hdd_ctx->wow_resume_valid))
+		return;
+
+	now = jiffies;
+	resume_ts = READ_ONCE(hdd_ctx->last_wow_resume_jiffies);
+	if (!time_before_eq(now, resume_ts +
+				 msecs_to_jiffies(HDD_WOW_RX_WINDOW_MS))) {
+		WRITE_ONCE(hdd_ctx->wow_resume_valid, false);
+		return;
+	}
+
+	last_data_ts = READ_ONCE(hdd_ctx->last_wow_data_jiffies);
+	if (time_after_eq(now, last_data_ts +
+			       msecs_to_jiffies(HDD_WOW_DATA_RATELIMIT_MS))) {
+		WRITE_ONCE(hdd_ctx->last_wow_data_jiffies, now);
+		pm_wakeup_dev_event(hdd_ctx->parent_dev,
+				    HDD_WOW_DATA_HOLD_MS, false);
+	}
+#endif
+}
+
 /**
  * __hdd_hard_start_xmit() - Transmit a frame
  * @skb: pointer to OS packet (sk_buff)
@@ -985,10 +1024,27 @@ static void __hdd_hard_start_xmit(struct sk_buff *skb,
 		goto drop_pkt;
 	}
 
-	if (hdd_ctx->hdd_wlan_suspended) {
+	if (READ_ONCE(hdd_ctx->hdd_wlan_suspended)) {
 		hdd_err_rl("Device is system suspended, drop pkt");
 		goto drop_pkt;
 	}
+
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+	if (unlikely(atomic_read(&hdd_ctx->wow_tx_grace_armed) &&
+		     atomic_read(&hdd_ctx->panel_state) != MSM_DPU_PANEL_ON)) {
+		unsigned long resume_ts =
+			READ_ONCE(hdd_ctx->last_wow_resume_jiffies);
+
+		if (time_before_eq(jiffies, resume_ts + HZ)) {
+			if (atomic_xchg(&hdd_ctx->wow_tx_grace_armed, 0) &&
+			    hdd_ctx->parent_dev)
+				pm_wakeup_dev_event(hdd_ctx->parent_dev,
+						    400, false);
+		} else {
+			atomic_set(&hdd_ctx->wow_tx_grace_armed, 0);
+		}
+	}
+#endif
 
 	wlan_hdd_classify_pkt(skb);
 	if (QDF_NBUF_CB_GET_PACKET_TYPE(skb) == QDF_NBUF_CB_PACKET_TYPE_ARP) {
@@ -2345,6 +2401,9 @@ QDF_STATUS hdd_rx_packet_cbk(void *adapter_context,
 		qdf_net_buf_debug_release_skb(skb);
 
 		hdd_tsf_timestamp_rx(hdd_ctx, skb, ktime_to_us(skb->tstamp));
+
+		if (skb->pkt_type == PACKET_HOST)
+			hdd_hold_wow_data_wakeup(hdd_ctx);
 
 		qdf_status = hdd_rx_deliver_to_stack(adapter, skb);
 

@@ -1508,10 +1508,34 @@ void pmo_core_psoc_handle_initial_wake_up(void *cb_ctx)
 
 	psoc_ctx = pmo_psoc_get_priv(psoc);
 	pmo_core_update_wow_initial_wake_up(psoc_ctx, 1);
+	atomic_set(&psoc_ctx->wow.wow_woke_host, 1);
 	qdf_pm_system_wakeup();
 
 out:
 	pmo_exit();
+}
+
+bool pmo_core_psoc_consume_wow_woke_host(struct wlan_objmgr_psoc *psoc)
+{
+	struct pmo_psoc_priv_obj *psoc_ctx;
+	bool woke;
+
+	if (!psoc)
+		return false;
+
+	if (pmo_psoc_get_ref(psoc) != QDF_STATUS_SUCCESS)
+		return false;
+
+	psoc_ctx = pmo_psoc_get_priv(psoc);
+	woke = atomic_xchg(&psoc_ctx->wow.wow_woke_host, 0) != 0;
+	pmo_psoc_put_ref(psoc);
+
+	return woke;
+}
+
+void pmo_core_psoc_clear_wow_woke_host(struct wlan_objmgr_psoc *psoc)
+{
+	pmo_core_psoc_consume_wow_woke_host(psoc);
 }
 
 QDF_STATUS pmo_core_config_listen_interval(struct wlan_objmgr_vdev *vdev,

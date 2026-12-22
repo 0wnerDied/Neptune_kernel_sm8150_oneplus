@@ -957,6 +957,22 @@ int ucfg_pmo_psoc_is_target_wake_up_received(struct wlan_objmgr_psoc *psoc);
 int ucfg_pmo_psoc_clear_target_wake_up(struct wlan_objmgr_psoc *psoc);
 
 /**
+ * ucfg_pmo_psoc_consume_wow_woke_host() - consume latched WoW host wake flag
+ * @psoc: objmgr psoc handle
+ *
+ * Return: true if target initial wake up fired since last suspend/consume
+ */
+bool ucfg_pmo_psoc_consume_wow_woke_host(struct wlan_objmgr_psoc *psoc);
+
+/**
+ * ucfg_pmo_psoc_clear_wow_woke_host() - clear latched WoW host wake flag
+ * @psoc: objmgr psoc handle
+ *
+ * Return: None
+ */
+void ucfg_pmo_psoc_clear_wow_woke_host(struct wlan_objmgr_psoc *psoc);
+
+/**
  * ucfg_pmo_psoc_target_suspend_acknowledge() - Clear initial wake up status
  * @psoc: objmgr psoc handle
  *
@@ -1592,6 +1608,17 @@ static inline int
 ucfg_pmo_psoc_clear_target_wake_up(struct wlan_objmgr_psoc *psoc)
 {
 	return 0;
+}
+
+static inline bool
+ucfg_pmo_psoc_consume_wow_woke_host(struct wlan_objmgr_psoc *psoc)
+{
+	return false;
+}
+
+static inline void
+ucfg_pmo_psoc_clear_wow_woke_host(struct wlan_objmgr_psoc *psoc)
+{
 }
 
 static inline void

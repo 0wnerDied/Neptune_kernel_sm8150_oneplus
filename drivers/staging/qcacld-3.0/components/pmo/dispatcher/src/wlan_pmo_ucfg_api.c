@@ -478,6 +478,16 @@ int ucfg_pmo_psoc_clear_target_wake_up(struct wlan_objmgr_psoc *psoc)
 	return pmo_core_psoc_clear_target_wake_up(psoc);
 }
 
+bool ucfg_pmo_psoc_consume_wow_woke_host(struct wlan_objmgr_psoc *psoc)
+{
+	return pmo_core_psoc_consume_wow_woke_host(psoc);
+}
+
+void ucfg_pmo_psoc_clear_wow_woke_host(struct wlan_objmgr_psoc *psoc)
+{
+	pmo_core_psoc_clear_wow_woke_host(psoc);
+}
+
 void ucfg_pmo_psoc_target_suspend_acknowledge(void *context, bool wow_nack)
 {
 	pmo_core_psoc_target_suspend_acknowledge(context, wow_nack);

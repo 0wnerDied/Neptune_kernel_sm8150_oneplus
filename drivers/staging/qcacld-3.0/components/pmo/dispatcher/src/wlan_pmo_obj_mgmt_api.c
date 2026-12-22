@@ -189,6 +189,7 @@ QDF_STATUS pmo_psoc_object_created_notification(
 	}
 
 	qdf_atomic_init(&psoc_ctx->wow.wow_initial_wake_up);
+	qdf_atomic_init(&psoc_ctx->wow.wow_woke_host);
 	/* Register PMO tx ops*/
 	target_if_pmo_register_tx_ops(&psoc_ctx->pmo_tx_ops);
 out:

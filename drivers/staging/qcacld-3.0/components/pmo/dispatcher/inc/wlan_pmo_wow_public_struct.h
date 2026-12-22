@@ -216,6 +216,7 @@ enum pmo_wow_state {
  * @target_resume: target resume event
  * @wow_nack: wow negative ack flag
  * @wow_initial_wake_up: target initial wake up is received
+ * @wow_woke_host: target initiated WoW wakeup of host
  * @wow_wake_lock: wow wake lock
  * @lphb_cache: lphb cache
  * @lphb_cb_ctx: callback context for lphb, kept as void* as
@@ -236,6 +237,7 @@ struct pmo_wow {
 	qdf_event_t target_resume;
 	int wow_nack;
 	atomic_t wow_initial_wake_up;
+	atomic_t wow_woke_host;
 	qdf_wake_lock_t wow_wake_lock;
 	/*
 	 * currently supports only vdev 0.
