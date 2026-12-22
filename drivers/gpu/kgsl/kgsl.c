@@ -24,6 +24,7 @@
 #include <linux/once.h>
 #include <linux/pm_runtime.h>
 #include <linux/pstore_ram.h>
+#include <linux/sched/vip.h>
 #include <linux/security.h>
 #include <linux/sort.h>
 #include <linux/string_helpers.h>
@@ -5455,7 +5456,7 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 	if (status)
 		goto error_mmu_close;
 
-	device->events_worker = kgsl_kthread_run_worker(0, "kgsl-events");
+	device->events_worker = kthread_create_worker(0, "kgsl-events");
 
 	if (IS_ERR(device->events_worker)) {
 		status = PTR_ERR(device->events_worker);
@@ -5465,7 +5466,11 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 
 	sched_set_fifo(device->events_worker->task);
 	device->events_worker->task->flags |= PF_PERF_CRITICAL;
-	set_cpus_allowed_ptr(device->events_worker->task, cpu_perf_mask);
+	vip_set_static(device->events_worker->task, true);
+	wake_up_process(device->events_worker->task);
+	if (!cpumask_empty(cpu_perf_mask))
+		kthread_worker_set_cpus_allowed(device->events_worker,
+						cpu_perf_mask);
 
 	status = kgsl_reclaim_init();
 	if (status)
