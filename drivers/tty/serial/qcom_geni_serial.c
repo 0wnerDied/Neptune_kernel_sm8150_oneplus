@@ -355,8 +355,9 @@ static bool qcom_geni_serial_secondary_active(struct uart_port *uport)
 	return readl(uport->membase + SE_GENI_STATUS) & S_GENI_CMD_ACTIVE;
 }
 
-static bool qcom_geni_serial_poll_bitfield(struct uart_port *uport,
-					   unsigned int offset, u32 field, u32 val)
+static bool __qcom_geni_serial_poll_bitfield(struct uart_port *uport,
+					     unsigned int offset, u32 field,
+					     u32 val, bool any)
 {
 	u32 reg;
 	struct qcom_geni_serial_port *port;
@@ -376,7 +377,7 @@ static bool qcom_geni_serial_poll_bitfield(struct uart_port *uport,
 	timeout_us = DIV_ROUND_UP(timeout_us, 10) * 10;
 	while (timeout_us) {
 		reg = readl(uport->membase + offset);
-		if ((reg & field) == val)
+		if (any ? (reg & field) : ((reg & field) == val))
 			return true;
 		udelay(10);
 		timeout_us -= 10;
@@ -384,10 +385,22 @@ static bool qcom_geni_serial_poll_bitfield(struct uart_port *uport,
 	return false;
 }
 
+static bool qcom_geni_serial_poll_bitfield(struct uart_port *uport,
+					   unsigned int offset, u32 field, u32 val)
+{
+	return __qcom_geni_serial_poll_bitfield(uport, offset, field, val, false);
+}
+
 static bool qcom_geni_serial_poll_bit(struct uart_port *uport,
 				      unsigned int offset, u32 field, bool set)
 {
 	return qcom_geni_serial_poll_bitfield(uport, offset, field, set ? field : 0);
+}
+
+static bool qcom_geni_serial_poll_any_bit(struct uart_port *uport,
+					  unsigned int offset, u32 mask)
+{
+	return __qcom_geni_serial_poll_bitfield(uport, offset, mask, 0, true);
 }
 
 static void qcom_geni_serial_setup_tx(struct uart_port *uport, u32 xmit_size)
@@ -416,7 +429,7 @@ static void qcom_geni_serial_poll_tx_done(struct uart_port *uport)
 
 static void qcom_geni_serial_abort_rx(struct uart_port *uport)
 {
-	u32 irq_clear = S_CMD_DONE_EN | S_CMD_ABORT_EN;
+	u32 irq_clear = S_CMD_DONE_EN | S_CMD_CANCEL_EN | S_CMD_ABORT_EN;
 
 	writel(S_GENI_CMD_ABORT, uport->membase + SE_GENI_S_CMD_CTRL_REG);
 	qcom_geni_serial_poll_bit(uport, SE_GENI_S_CMD_CTRL_REG,
@@ -1041,21 +1054,26 @@ static void qcom_geni_serial_stop_rx_dma(struct uart_port *uport)
 		return;
 
 	geni_se_cancel_s_cmd(&port->se);
-	done = qcom_geni_serial_poll_bit(uport, SE_DMA_RX_IRQ_STAT,
-			RX_EOT, true);
+	done = qcom_geni_serial_poll_any_bit(uport, SE_DMA_RX_IRQ_STAT,
+					     RX_EOT | RX_GENI_CANCEL_IRQ);
+	if (done && qcom_geni_serial_secondary_active(uport))
+		done = qcom_geni_serial_poll_bit(uport, SE_GENI_S_IRQ_STATUS,
+						 S_CMD_CANCEL_EN, true);
 	if (done) {
-		writel(RX_EOT | RX_DMA_DONE,
-				uport->membase + SE_DMA_RX_IRQ_CLR);
+		writel(RX_EOT | RX_DMA_DONE | RX_GENI_CANCEL_IRQ,
+		       uport->membase + SE_DMA_RX_IRQ_CLR);
+		writel(S_CMD_CANCEL_EN | S_CMD_DONE_EN,
+		       uport->membase + SE_GENI_S_IRQ_CLEAR);
 	} else {
 		qcom_geni_serial_abort_rx(uport);
 
 		writel(1, uport->membase + SE_DMA_RX_FSM_RST);
 		qcom_geni_serial_poll_bit(uport, SE_DMA_RX_IRQ_STAT,
-				RX_RESET_DONE, true);
-		writel(RX_RESET_DONE | RX_DMA_DONE,
-				uport->membase + SE_DMA_RX_IRQ_CLR);
+					  RX_RESET_DONE, true);
+		writel(RX_RESET_DONE | RX_DMA_DONE | RX_EOT |
+		       RX_GENI_CANCEL_IRQ,
+		       uport->membase + SE_DMA_RX_IRQ_CLR);
 	}
-
 }
 
 static void qcom_geni_serial_start_rx_dma(struct uart_port *uport)
