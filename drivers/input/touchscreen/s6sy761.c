@@ -3031,7 +3031,8 @@ static int s6sy761_probe(struct i2c_client *client)
 	INIT_WORK(&sdata->recovery_work, s6sy761_recovery_work);
 	err = devm_request_threaded_irq(&client->dev, client->irq, NULL,
 					s6sy761_irq_handler,
-					IRQF_TRIGGER_LOW | IRQF_ONESHOT,
+					IRQF_TRIGGER_LOW | IRQF_ONESHOT |
+					IRQF_PERF_AFFINE,
 					"s6sy761_irq", sdata);
 	if (err)
 		return err;
