@@ -683,6 +683,7 @@ static void sugov_update_single_freq(struct update_util_data *hook, u64 time,
 		if (rtg_util) {
 			rtg_util = min(rtg_util, max_cap);
 			util = max(util, rtg_util);
+			bw_min = max(bw_min, rtg_util);
 		}
 		next_f = get_next_freq(sg_policy, time, util, max_cap,
 				       bw_min, false);
@@ -790,6 +791,7 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 		if (rtg_util) {
 			rtg_util = min(rtg_util, max_cap);
 			util = max(util, rtg_util);
+			bw_min = max(bw_min, rtg_util);
 		}
 	}
 
