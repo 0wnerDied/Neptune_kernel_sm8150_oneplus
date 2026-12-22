@@ -243,6 +243,7 @@ struct f2fs_cache_kthread {
 	unsigned int cache_wb_dirty_threshold;
 	unsigned int cache_wb_total_threshold;
 	bool cache_wb_throttled;	/* last round made no progress */
+	bool cache_wb_idle;		/* parked timelessly with zero dirty caches */
 };
 
 int f2fs_start_cache_wb_thread(struct f2fs_sb_info *sbi);

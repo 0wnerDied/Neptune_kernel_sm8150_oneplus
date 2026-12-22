@@ -3,7 +3,9 @@
  * Copyright (c) 2026 Google LLC
  * Author: Chao Yu <chaseyu@google.com>
  */
+#include <drm/panel-samsung-oneplus.h>
 #include <linux/fs.h>
+#include <linux/power_supply.h>
 #include <linux/f2fs_fs.h>
 #include <linux/radix-tree.h>
 #include <linux/slab.h>
@@ -791,10 +793,29 @@ static int f2fs_cache_writeback_kthread(void *data)
 		long nr_meta = 0, nr_node = 0;
 		s64 nr_dirty;
 
-		wait_event_freezable_timeout(*wq,
-				kthread_should_stop() ||
-				f2fs_should_wake_up_cache_wb(sbi),
-				msecs_to_jiffies(interval));
+		if (!f2fs_nr_dirty_caches(sbi) &&
+		    !f2fs_should_wake_up_cache_wb(sbi)) {
+			WRITE_ONCE(cache_thread->cache_wb_idle, true);
+			wait_event_freezable(*wq,
+					     kthread_should_stop() ||
+					     f2fs_nr_dirty_caches(sbi) > 0 ||
+					     f2fs_should_wake_up_cache_wb(sbi));
+			WRITE_ONCE(cache_thread->cache_wb_idle, false);
+			if (kthread_should_stop())
+				break;
+			if (!f2fs_should_wake_up_cache_wb(sbi))
+				continue;
+		} else {
+			if (samsung_oneplus_panel_get_power_state() !=
+			    MSM_DPU_PANEL_ON &&
+			    power_supply_is_system_supplied() <= 0)
+				interval = max(interval, 30000U);
+
+			wait_event_freezable_timeout(*wq,
+						     kthread_should_stop() ||
+						     f2fs_should_wake_up_cache_wb(sbi),
+						     msecs_to_jiffies(interval));
+		}
 
 		if (kthread_should_stop())
 			break;
@@ -848,11 +869,15 @@ void f2fs_wake_up_cache_wb(struct f2fs_sb_info *sbi)
 	if (!smp_load_acquire(&cache_thread->cache_wb_task))
 		return;
 
-	if (!f2fs_should_wake_up_cache_wb(sbi))
+	if (!wq_has_sleeper(&cache_thread->cache_wb_wq))
 		return;
 
-	if (wq_has_sleeper(&cache_thread->cache_wb_wq))
-		wake_up(&cache_thread->cache_wb_wq);
+	if (!f2fs_should_wake_up_cache_wb(sbi) &&
+	    !(READ_ONCE(cache_thread->cache_wb_idle) &&
+	      f2fs_nr_dirty_caches(sbi) > 0))
+		return;
+
+	wake_up(&cache_thread->cache_wb_wq);
 }
 
 int f2fs_start_cache_wb_thread(struct f2fs_sb_info *sbi)
