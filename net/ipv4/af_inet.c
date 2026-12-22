@@ -166,6 +166,8 @@ void inet_sock_destruct(struct sock *sk)
 	dst_release(rcu_dereference_protected(sk->sk_dst_cache, 1));
 	dst_release(rcu_dereference_protected(sk->sk_rx_dst, 1));
 	psp_sk_assoc_free(sk);
+	put_pid(inet->owner_pid);
+	inet->owner_pid = NULL;
 }
 EXPORT_SYMBOL(inet_sock_destruct);
 
@@ -361,6 +363,9 @@ lookup_protocol:
 	atomic_set(&inet->inet_id, 0);
 
 	sock_init_data(sock, sk);
+
+	inet->owner_pid	   = (!kern && sock->type == SOCK_DGRAM) ?
+			     get_pid(task_tgid(current)) : NULL;
 
 	sk->sk_destruct	   = inet_sock_destruct;
 	sk->sk_protocol	   = protocol;
