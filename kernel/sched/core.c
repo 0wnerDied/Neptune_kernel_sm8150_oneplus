@@ -10517,7 +10517,7 @@ cpu_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 #define CPU_UCLAMP_MAX_BG_DEFAULT		250U
 #define CPU_UCLAMP_MAX_SYS_BG_DEFAULT		320U
 #define CPU_UCLAMP_MAX_DEX2OAT_DEFAULT		320U
-#define CPU_UCLAMP_MAX_FG_DEFAULT		680U
+#define CPU_UCLAMP_MAX_FG_DEFAULT		887U
 #define CPU_UCLAMP_PERCENT_SCALE		10000U
 
 static unsigned int cpu_cgroup_init_role(struct cgroup_subsys_state *css,

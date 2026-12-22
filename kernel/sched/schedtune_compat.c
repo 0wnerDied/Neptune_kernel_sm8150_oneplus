@@ -419,7 +419,7 @@ static int schedtune_css_online(struct cgroup_subsys_state *css)
 		}
 	} else if (!strcmp(name, "foreground")) {
 		st->is_foreground = true;
-		uclamp_se_set(&st->uc_max, 680, false);
+		uclamp_se_set(&st->uc_max, 887, false);
 		schedtune_enable_boost();
 	} else if (!strcmp(name, "background")) {
 		st->is_background = true;
