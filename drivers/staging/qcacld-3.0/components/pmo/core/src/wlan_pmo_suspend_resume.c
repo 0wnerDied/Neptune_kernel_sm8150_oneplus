@@ -757,6 +757,7 @@ pmo_core_enable_wow_in_fw(struct wlan_objmgr_psoc *psoc,
 
 	pmo_enter();
 	qdf_event_reset(&psoc_ctx->wow.target_suspend);
+	pmo_core_update_wow_initial_wake_up(psoc_ctx, 0);
 	pmo_core_set_wow_nack(psoc_ctx, false);
 	host_credits = pmo_tgt_psoc_get_host_credits(psoc);
 	wmi_pending_cmds = pmo_tgt_psoc_get_pending_cmnds(psoc);
@@ -1368,6 +1369,8 @@ QDF_STATUS pmo_core_psoc_bus_resume_req(struct wlan_objmgr_psoc *psoc,
 	pmo_debug("fw took total time %lu microseconds to disable wow",
 		  end - begin);
 
+	pmo_core_update_wow_initial_wake_up(psoc_ctx, 0);
+
 	pmo_psoc_put_ref(psoc);
 
 out:
@@ -1505,6 +1508,7 @@ void pmo_core_psoc_handle_initial_wake_up(void *cb_ctx)
 
 	psoc_ctx = pmo_psoc_get_priv(psoc);
 	pmo_core_update_wow_initial_wake_up(psoc_ctx, 1);
+	qdf_pm_system_wakeup();
 
 out:
 	pmo_exit();
