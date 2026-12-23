@@ -990,12 +990,12 @@ static int icnss_driver_event_pd_service_down(struct icnss_priv *priv,
 	if (priv->early_crash_ind) {
 		pr_debug("PD down ignored after early crash, crashed=%d state=0x%lx\n",
 			 data->crashed, priv->state);
-		goto out_shutdown;
+		return 0;
 	}
 
 	if (test_bit(ICNSS_PD_RESTART, &priv->state) && data->crashed) {
 		pr_err("PD down during recovery, state 0x%lx\n", priv->state);
-		goto out_shutdown;
+		return 0;
 	}
 
 	if (!test_bit(ICNSS_PD_RESTART, &priv->state)) {
@@ -1007,10 +1007,6 @@ static int icnss_driver_event_pd_service_down(struct icnss_priv *priv,
 			clear_bit(ICNSS_FW_READY, &priv->state);
 		}
 	}
-
-out_shutdown:
-	if (data->crashed && test_bit(ICNSS_MODEM_SHUTDOWN, &priv->state))
-		icnss_call_driver_shutdown(priv);
 
 	return 0;
 }
