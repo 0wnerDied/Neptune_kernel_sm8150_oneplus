@@ -186,13 +186,17 @@ static void qcom_smmu_500_write_sctlr(struct arm_smmu_device *smmu, int idx,
 				      u32 reg)
 {
 	/*
-	 * Process subsequent transactions after a context fault on SM8150
-	 * apps_smmu so ANOC2 TBU2 cannot stall behind an uncleared fault while
-	 * EL3 TrustZone masks HLOS IRQs during PAS shutdown.
+	 * On SM8150 apps_smmu, continue subsequent transactions after a
+	 * context fault (HUPCF) and clear CFRE (matching Qualcomm
+	 * DOMAIN_ATTR_NO_CFRE) so stray DMA from crashed masters terminates
+	 * RAZ/WI OKAY instead of returning AXI SLVERR onto ANOC2/SYSTEM_NOC
+	 * and firing an EL3 NOCError FIQ while HLOS IRQs are masked.
 	 */
 	if (of_device_is_compatible(smmu->dev->of_node,
-				    "qcom,sm8150-smmu-500"))
+				    "qcom,sm8150-smmu-500")) {
 		reg |= ARM_SMMU_SCTLR_HUPCF;
+		reg &= ~ARM_SMMU_SCTLR_CFRE;
+	}
 
 	arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_SCTLR, reg);
 }
