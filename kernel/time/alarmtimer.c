@@ -221,6 +221,9 @@ EXPORT_SYMBOL_GPL(alarm_expires_remaining);
 static void alarm_handle_timer(struct alarm *alarm, ktime_t now);
 #endif
 
+#define ALARMTIMER_SUSPEND_MIN_MS	500
+#define ALARMTIMER_SUSPEND_MIN_NS	(ALARMTIMER_SUSPEND_MIN_MS * NSEC_PER_MSEC)
+
 static bool alarmtimer_is_frozen(const struct alarm *alarm)
 {
 #ifdef CONFIG_POSIX_TIMERS
@@ -286,9 +289,9 @@ static int alarmtimer_suspend(struct device *dev)
 	if (min == 0)
 		return 0;
 
-	if (ktime_to_ns(min) < 2 * NSEC_PER_SEC) {
+	if (ktime_to_ns(min) < ALARMTIMER_SUSPEND_MIN_NS) {
 		pm_wakeup_event(dev, clamp_t(s64, ktime_to_ms(min) + 100, 100,
-					     2 * MSEC_PER_SEC));
+					     ALARMTIMER_SUSPEND_MIN_MS + 100));
 		return -EBUSY;
 	}
 
@@ -316,7 +319,7 @@ static int alarmtimer_suspend(struct device *dev)
 	 * so tick (now + K) fires after (K - f_now) seconds.  Add 1 second on
 	 * top of DIV_ROUND_UP_ULL(min, NSEC_PER_SEC) so (K - f_now) >= min for
 	 * every f_now in [0, 1s) and the RTC never wakes before the hrtimer
-	 * deadline only to trip the < 2s -EBUSY check on autosleep retry.
+	 * deadline only to trip the near-expiry -EBUSY check on retry.
 	 */
 	if (ktime_to_ns(min) <= KTIME_MAX - (2 * NSEC_PER_SEC - 1))
 		min = ktime_set(DIV_ROUND_UP_ULL(ktime_to_ns(min),
