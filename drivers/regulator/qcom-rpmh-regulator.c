@@ -155,12 +155,6 @@ struct rpmh_vreg_hw_data {
  * @pwm_load_threshold_uA:	Minimum active BOB load that requires forced PWM
  * @sleep_pfm_uA:		Minimum sleep load for PFM, zero for a single vote
  * @bob_load_uA:		Last accepted aggregate load on a split-vote BOB
- * @sleep_lpm:			Boolean indicating if this VRM LDO votes LPM in
- *				RPMH_SLEEP_STATE while enabled in HPM
- * @sleep_lpm_active:		Boolean indicating if a mismatched LPM sleep
- *				vote is currently cached for this LDO
- * @mode_written:		Boolean indicating if an active VRM_MODE vote
- *				has populated the RPMh wake cache
  * @enabled:			Flag indicating if the regulator is enabled or
  *				not
  * @bypassed:			Boolean indicating if the regulator is in
@@ -179,9 +173,6 @@ struct rpmh_vreg {
 	int				pwm_load_threshold_uA;
 	int				sleep_pfm_uA;
 	int				bob_load_uA;
-	bool				sleep_lpm;
-	bool				sleep_lpm_active;
-	bool				mode_written;
 
 	int				enabled;
 	bool				bypassed;
@@ -315,47 +306,6 @@ static int rpmh_regulator_is_enabled(struct regulator_dev *rdev)
 	return vreg->enabled;
 }
 
-static int rpmh_regulator_vrm_sync_sleep_lpm(struct rpmh_vreg *vreg,
-					     unsigned int mode, bool bypassed,
-					     int enabled)
-{
-	struct tcs_cmd cmd = {
-		.addr = vreg->addr + RPMH_REGULATOR_REG_VRM_MODE,
-	};
-	int pmic_mode, ret;
-	bool want_lpm;
-	u32 active_data;
-
-	if (!vreg->sleep_lpm || mode > REGULATOR_MODE_STANDBY)
-		return 0;
-
-	pmic_mode = vreg->hw_data->pmic_mode_map[mode];
-	if (pmic_mode < 0)
-		return 0;
-
-	active_data = bypassed ? vreg->hw_data->pmic_bypass_mode : pmic_mode;
-	want_lpm = enabled == 1 && !bypassed && mode == REGULATOR_MODE_NORMAL;
-	if (!want_lpm && !vreg->sleep_lpm_active)
-		return 0;
-
-	if (want_lpm && !vreg->mode_written) {
-		cmd.data = active_data;
-		ret = rpmh_write(vreg->dev, RPMH_WAKE_ONLY_STATE, &cmd, 1);
-		if (ret)
-			return ret;
-		vreg->mode_written = true;
-	}
-
-	cmd.data = want_lpm ?
-		   vreg->hw_data->pmic_mode_map[REGULATOR_MODE_IDLE] :
-		   active_data;
-	ret = rpmh_write(vreg->dev, RPMH_SLEEP_STATE, &cmd, 1);
-	if (!ret)
-		vreg->sleep_lpm_active = want_lpm;
-
-	return ret;
-}
-
 static int rpmh_regulator_set_enable_state(struct regulator_dev *rdev,
 					bool enable)
 {
@@ -364,7 +314,7 @@ static int rpmh_regulator_set_enable_state(struct regulator_dev *rdev,
 		.addr = vreg->addr + RPMH_REGULATOR_REG_ENABLE,
 		.data = enable,
 	};
-	int ret, sleep_ret;
+	int ret;
 
 	if (vreg->enabled == -EINVAL &&
 	    vreg->voltage_selector != -ENOTRECOVERABLE) {
@@ -375,21 +325,10 @@ static int rpmh_regulator_set_enable_state(struct regulator_dev *rdev,
 	}
 
 	ret = rpmh_regulator_send_request(vreg, &cmd, enable);
-	if (ret)
-		return ret;
+	if (!ret)
+		vreg->enabled = enable;
 
-	vreg->enabled = enable;
-	if (vreg->sleep_lpm) {
-		sleep_ret = rpmh_regulator_vrm_sync_sleep_lpm(vreg, vreg->mode,
-							      vreg->bypassed,
-							      vreg->enabled);
-		if (sleep_ret)
-			dev_warn_ratelimited(vreg->dev,
-					     "%s: failed to sync sleep LPM: %d\n",
-					     vreg->rdesc.name, sleep_ret);
-	}
-
-	return 0;
+	return ret;
 }
 
 static int rpmh_regulator_enable(struct regulator_dev *rdev)
@@ -426,29 +365,19 @@ static int rpmh_regulator_vrm_set_mode_bypass(struct rpmh_vreg *vreg,
 		cmd.data = pmic_mode;
 
 	ret = rpmh_regulator_send_request(vreg, &cmd, true);
-	if (ret)
+	if (ret || !vreg->sleep_pfm_uA)
 		return ret;
 
-	vreg->mode_written = true;
+	/*
+	 * The active command already cached the wake value. Drop the
+	 * active-only AUTO floor for sleep. Equal votes (PWM or bypass)
+	 * retire any earlier pair on the next RPMh flush.
+	 */
+	if (!bypassed && mode == REGULATOR_MODE_NORMAL)
+		cmd.data = vreg->bob_load_uA >= vreg->sleep_pfm_uA ?
+			   PMIC5_BOB_MODE_PFM : PMIC5_BOB_MODE_PASS;
 
-	if (vreg->sleep_pfm_uA) {
-		/*
-		 * The active command already cached the wake value. Drop the
-		 * active-only AUTO floor for sleep. Equal votes (PWM or bypass)
-		 * retire any earlier pair on the next RPMh flush.
-		 */
-		if (!bypassed && mode == REGULATOR_MODE_NORMAL)
-			cmd.data = vreg->bob_load_uA >= vreg->sleep_pfm_uA ?
-				   PMIC5_BOB_MODE_PFM : PMIC5_BOB_MODE_PASS;
-
-		return rpmh_write(vreg->dev, RPMH_SLEEP_STATE, &cmd, 1);
-	}
-
-	if (vreg->sleep_lpm)
-		return rpmh_regulator_vrm_sync_sleep_lpm(vreg, mode, bypassed,
-							 vreg->enabled);
-
-	return 0;
+	return rpmh_write(vreg->dev, RPMH_SLEEP_STATE, &cmd, 1);
 }
 
 static int rpmh_regulator_vrm_set_mode(struct regulator_dev *rdev,
@@ -457,9 +386,7 @@ static int rpmh_regulator_vrm_set_mode(struct regulator_dev *rdev,
 	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
 	int ret;
 
-	if (mode == vreg->mode && !vreg->sleep_pfm_uA &&
-	    !(vreg->sleep_lpm && vreg->enabled == 1 && !vreg->bypassed &&
-	      mode == REGULATOR_MODE_NORMAL && !vreg->sleep_lpm_active))
+	if (mode == vreg->mode && !vreg->sleep_pfm_uA)
 		return 0;
 
 	ret = rpmh_regulator_vrm_set_mode_bypass(vreg, mode, vreg->bypassed);
@@ -699,11 +626,6 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 		vreg->hw_data = &rpmh_xob;
 	}
 
-	vreg->sleep_lpm = rpmh_data->vreg_hw_type == LDO &&
-			  vreg->hw_data->regulator_type == VRM &&
-			  vreg->hw_data->pmic_mode_map &&
-			  vreg->hw_data->pmic_mode_map[REGULATOR_MODE_IDLE] >= 0;
-
 	vreg->enabled = -EINVAL;
 	vreg->voltage_selector = -ENOTRECOVERABLE;
 	vreg->mode = REGULATOR_MODE_INVALID;
@@ -860,12 +782,6 @@ static int rpmh_regulator_determine_initial_mode(struct rpmh_vreg *vreg)
 			break;
 		}
 	}
-
-	if (vreg->sleep_lpm && vreg->enabled == 1 && !vreg->bypassed &&
-	    vreg->mode == REGULATOR_MODE_NORMAL && !vreg->sleep_lpm_active)
-		rpmh_regulator_vrm_sync_sleep_lpm(vreg, vreg->mode,
-						  vreg->bypassed,
-						  vreg->enabled);
 
 	return 0;
 }
