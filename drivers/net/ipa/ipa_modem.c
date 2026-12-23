@@ -518,6 +518,18 @@ int ipa_modem_stop(struct ipa *ipa)
 	return 0;
 }
 
+static void ipa_modem_ssr_power_put(struct ipa *ipa)
+{
+	struct device *dev = ipa->dev;
+
+	if (!ipa->modem_ssr_power)
+		return;
+
+	ipa->modem_ssr_power = false;
+	pm_runtime_mark_last_busy(dev);
+	(void)pm_runtime_put_autosuspend(dev);
+}
+
 /* Treat a "clean" modem stop the same as a crash */
 static void ipa_modem_crashed(struct ipa *ipa)
 {
@@ -534,10 +546,15 @@ static void ipa_modem_crashed(struct ipa *ipa)
 			netif_tx_disable(ipa->modem_netdev);
 	}
 
-	ret = pm_runtime_get_sync(dev);
-	if (ret < 0) {
-		dev_err(dev, "error %d getting power to handle crash\n", ret);
-		goto out_power_put;
+	if (!ipa->modem_ssr_power) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			dev_err(dev, "error %d getting power to handle crash\n",
+				ret);
+			pm_runtime_put_noidle(dev);
+			return;
+		}
+		ipa->modem_ssr_power = true;
 	}
 
 	ipa_endpoint_modem_pause_all(ipa, true);
@@ -565,10 +582,6 @@ static void ipa_modem_crashed(struct ipa *ipa)
 	ret = ipa_modem_stop(ipa);
 	if (ret)
 		dev_err(dev, "error %d stopping modem\n", ret);
-
-out_power_put:
-	pm_runtime_mark_last_busy(dev);
-	(void)pm_runtime_put_autosuspend(dev);
 }
 
 static void ipa_modem_offline(struct ipa *ipa)
@@ -576,11 +589,15 @@ static void ipa_modem_offline(struct ipa *ipa)
 	struct device *dev = ipa->dev;
 	int ret;
 
-	ret = pm_runtime_get_sync(dev);
-	if (ret < 0) {
-		dev_err(dev, "error %d getting power to zero modem memory\n",
-			ret);
-		goto out_power_put;
+	if (!ipa->modem_ssr_power) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			dev_err(dev,
+				"error %d getting power to zero modem memory\n",
+				ret);
+			pm_runtime_put_noidle(dev);
+			return;
+		}
 	}
 
 	/* Now prepare for the next modem boot */
@@ -588,7 +605,7 @@ static void ipa_modem_offline(struct ipa *ipa)
 	if (ret)
 		dev_err(dev, "error %d zeroing modem memory regions\n", ret);
 
-out_power_put:
+	ipa->modem_ssr_power = false;
 	pm_runtime_mark_last_busy(dev);
 	(void)pm_runtime_put_autosuspend(dev);
 }
@@ -603,6 +620,7 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
 	switch (action) {
 	case QCOM_SSR_BEFORE_POWERUP:
 		dev_info(dev, "received modem starting event\n");
+		ipa_modem_ssr_power_put(ipa);
 		ipa_uc_power(ipa);
 		ipa_smp2p_notify_reset(ipa);
 		break;
@@ -622,6 +640,8 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
 		dev_info(dev, "received modem offline event\n");
 		if (ipa->setup_complete)
 			ipa_modem_offline(ipa);
+		else
+			ipa_modem_ssr_power_put(ipa);
 		break;
 
 	default:
@@ -657,6 +677,7 @@ void ipa_modem_deconfig(struct ipa *ipa)
 	if (ret)
 		dev_err(dev, "error %d unregistering notifier", ret);
 
+	ipa_modem_ssr_power_put(ipa);
 	ipa->notifier = NULL;
 	memset(&ipa->nb, 0, sizeof(ipa->nb));
 }

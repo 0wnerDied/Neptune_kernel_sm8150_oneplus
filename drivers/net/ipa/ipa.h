@@ -156,6 +156,7 @@ struct ipa {
 	bool ipacm_misc_registered;
 
 	atomic_t modem_state;		/* enum ipa_modem_state */
+	bool modem_ssr_power;
 	struct net_device *modem_netdev;
 	struct ipa_qmi qmi;
 	struct delayed_work fw_load_work;
