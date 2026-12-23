@@ -273,6 +273,15 @@ static int spss_register_utils(struct rproc *rproc)
 	return ret;
 }
 
+static void spss_clear_pd_syscore(void *data)
+{
+	struct dev_pm_domain_list *pds = data;
+	unsigned int i;
+
+	for (i = 0; i < pds->num_pds; i++)
+		dev_pm_syscore_device(pds->pd_devs[i], false);
+}
+
 static int spss_probe(struct platform_device *pdev)
 {
 	static const char * const modes[] = { "prod", "test", "test", "dev" };
@@ -285,6 +294,7 @@ static int spss_probe(struct platform_device *pdev)
 	struct rproc *rproc;
 	struct regmap *tcsr;
 	char fw[sizeof("spss2p.mdt")];
+	unsigned int i;
 	int rev, ret;
 	u32 emul, mode;
 
@@ -349,6 +359,11 @@ static int spss_probe(struct platform_device *pdev)
 	ret = devm_pm_domain_attach_list(dev, &pd_data, &sp->pds);
 	if (ret != 2)
 		return ret < 0 ? ret : -EINVAL;
+	for (i = 0; i < sp->pds->num_pds; i++)
+		dev_pm_syscore_device(sp->pds->pd_devs[i], true);
+	ret = devm_add_action_or_reset(dev, spss_clear_pd_syscore, sp->pds);
+	if (ret)
+		return ret;
 	sp->qmp = qmp_get(dev);
 	if (IS_ERR(sp->qmp))
 		return PTR_ERR(sp->qmp);
