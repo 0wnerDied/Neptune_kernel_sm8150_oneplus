@@ -936,6 +936,24 @@ static void wlan_hdd_fix_broadcast_eapol(struct hdd_adapter *adapter,
 }
 #endif /* HANDLE_BROADCAST_EAPOL_TX_FRAME */
 
+void hdd_hold_wow_data_wakeup(struct hdd_context *hdd_ctx)
+{
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+	unsigned long now;
+
+	if (!hdd_ctx || !hdd_ctx->parent_dev ||
+	    atomic_read(&hdd_ctx->panel_state) == MSM_DPU_PANEL_ON)
+		return;
+
+	now = jiffies;
+	if (time_after(now, READ_ONCE(hdd_ctx->last_wow_data_jiffies) +
+			    msecs_to_jiffies(100))) {
+		WRITE_ONCE(hdd_ctx->last_wow_data_jiffies, now);
+		pm_wakeup_dev_event(hdd_ctx->parent_dev, 250, false);
+	}
+#endif
+}
+
 /**
  * __hdd_hard_start_xmit() - Transmit a frame
  * @skb: pointer to OS packet (sk_buff)
@@ -1011,6 +1029,7 @@ static void __hdd_hard_start_xmit(struct sk_buff *skb,
 		}
 	}
 #endif
+	hdd_hold_wow_data_wakeup(hdd_ctx);
 
 	wlan_hdd_classify_pkt(skb);
 	if (QDF_NBUF_CB_GET_PACKET_TYPE(skb) == QDF_NBUF_CB_PACKET_TYPE_ARP) {
@@ -2367,6 +2386,9 @@ QDF_STATUS hdd_rx_packet_cbk(void *adapter_context,
 		qdf_net_buf_debug_release_skb(skb);
 
 		hdd_tsf_timestamp_rx(hdd_ctx, skb, ktime_to_us(skb->tstamp));
+
+		if (skb->pkt_type == PACKET_HOST)
+			hdd_hold_wow_data_wakeup(hdd_ctx);
 
 		qdf_status = hdd_rx_deliver_to_stack(adapter, skb);
 

@@ -427,6 +427,9 @@ void hdd_ipa_send_nbuf_to_network(qdf_nbuf_t nbuf, qdf_netdev_t dev)
 	++adapter->stats.rx_packets;
 	adapter->stats.rx_bytes += nbuf->len;
 
+	if (nbuf->pkt_type == PACKET_HOST)
+		hdd_hold_wow_data_wakeup(adapter->hdd_ctx);
+
 	result = hdd_ipa_aggregated_rx_ind(nbuf);
 	if (result == NET_RX_SUCCESS)
 		++adapter->hdd_stats.tx_rx_stats.rx_delivered[cpu_index];
