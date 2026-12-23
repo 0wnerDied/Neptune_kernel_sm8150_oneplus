@@ -179,6 +179,7 @@ int ipa_ipacm_proc_publish(struct ipa *ipa)
 		return ret;
 	trans = ipa_cmd_trans_alloc(ipa, 3);
 	if (!trans) {
+		pm_runtime_mark_last_busy(ipa->dev);
 		pm_runtime_put_autosuspend(ipa->dev);
 		return -EBUSY;
 	}
@@ -211,6 +212,7 @@ int ipa_ipacm_proc_publish(struct ipa *ipa)
 				   contexts->dma, true);
 	ipa_cmd_register_write_add(trans, 0, 0, 0, true);
 	ret = gsi_trans_commit_wait(trans);
+	pm_runtime_mark_last_busy(ipa->dev);
 	pm_runtime_put_autosuspend(ipa->dev);
 	if (ret) {
 		contexts->faulted = true;

@@ -61,6 +61,7 @@ int ipa_usb_connect(struct ipa_usb_port *port)
 	return 0;
 
 power_put:
+	pm_runtime_mark_last_busy(ipa->dev);
 	pm_runtime_put_autosuspend(ipa->dev);
 	return ret;
 }
@@ -81,6 +82,7 @@ static void ipa_usb_stop(struct ipa_endpoint *rx)
 		ipa_endpoint_disable_one(ipa->name_map[IPA_ENDPOINT_USB_TX]);
 	ipa_endpoint_disable_one(rx);
 	synchronize_rcu();
+	pm_runtime_mark_last_busy(ipa->dev);
 	pm_runtime_put_autosuspend(ipa->dev);
 }
 

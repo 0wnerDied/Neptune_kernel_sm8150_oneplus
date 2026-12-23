@@ -595,6 +595,7 @@ static int ipa_ipacm_publish(struct ipa *ipa, bool filter, unsigned long familie
 		goto discard;
 	trans = ipa_cmd_trans_alloc(ipa, commands + 2);
 	if (!trans) {
+		pm_runtime_mark_last_busy(ipa->dev);
 		pm_runtime_put_autosuspend(ipa->dev);
 		ret = -EBUSY;
 		goto discard;
@@ -618,6 +619,7 @@ static int ipa_ipacm_publish(struct ipa *ipa, bool filter, unsigned long familie
 	ipa_cmd_register_write_add(trans, 0, 0, 0, true);
 	ret = gsi_trans_commit_wait(trans);
 	tables->hardware_owned = true;
+	pm_runtime_mark_last_busy(ipa->dev);
 	pm_runtime_put_autosuspend(ipa->dev);
 	if (ret) {
 		/* Either generation can still be in use until hardware shutdown. */

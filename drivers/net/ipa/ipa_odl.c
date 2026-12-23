@@ -99,6 +99,7 @@ static int ipa_odl_enable(struct ipa_odl *odl)
 
 	ret = ipa_endpoint_enable_one(odl->endpoint);
 	if (ret) {
+		pm_runtime_mark_last_busy(dev);
 		pm_runtime_put_autosuspend(dev);
 		return ret;
 	}
@@ -119,6 +120,7 @@ static void ipa_odl_disable(struct ipa_odl *odl)
 		WRITE_ONCE(odl->disconnect, true);
 	WRITE_ONCE(odl->state, IPA_ODL_DOWN);
 	ipa_endpoint_disable_one(odl->endpoint);
+	pm_runtime_mark_last_busy(odl->endpoint->ipa->dev);
 	pm_runtime_put_autosuspend(odl->endpoint->ipa->dev);
 	skb_queue_purge(&odl->packets);
 	wake_up_interruptible(&odl->wait);

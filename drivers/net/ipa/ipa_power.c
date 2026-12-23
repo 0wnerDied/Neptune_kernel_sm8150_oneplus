@@ -179,6 +179,8 @@ static int ipa_runtime_resume(struct device *dev)
 		ipa_endpoint_resume(ipa);
 	}
 
+	pm_runtime_mark_last_busy(dev);
+
 	return 0;
 }
 

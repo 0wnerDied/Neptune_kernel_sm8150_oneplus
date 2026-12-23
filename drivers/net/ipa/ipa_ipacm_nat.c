@@ -284,6 +284,7 @@ static struct gsi_trans *ipa_nat_trans_alloc(struct ipa_ipacm_nat *nat, u32 coun
 		return ERR_PTR(ret);
 	trans = ipa_cmd_trans_alloc(ipa, count);
 	if (!trans) {
+		pm_runtime_mark_last_busy(ipa->dev);
 		pm_runtime_put_autosuspend(ipa->dev);
 		return ERR_PTR(-EBUSY);
 	}
@@ -295,6 +296,7 @@ static int ipa_nat_commit(struct ipa_ipacm_nat *nat, struct gsi_trans *trans,
 {
 	int ret = gsi_trans_commit_wait(trans);
 
+	pm_runtime_mark_last_busy(nat->ipa->dev);
 	pm_runtime_put_autosuspend(nat->ipa->dev);
 	if (ret && tbl)
 		WRITE_ONCE(tbl->state, IPA_NAT_RESET_REQUIRED);

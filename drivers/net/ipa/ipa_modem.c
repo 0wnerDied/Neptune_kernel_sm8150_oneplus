@@ -102,6 +102,7 @@ static int ipa_open(struct net_device *netdev)
 
 	netif_start_queue(netdev);
 
+	pm_runtime_mark_last_busy(dev);
 	(void)pm_runtime_put_autosuspend(dev);
 
 	return 0;
@@ -132,6 +133,7 @@ static int ipa_stop(struct net_device *netdev)
 	ipa_endpoint_disable_one(priv->rx);
 	ipa_endpoint_disable_one(priv->tx);
 out_power_put:
+	pm_runtime_mark_last_busy(dev);
 	(void)pm_runtime_put_autosuspend(dev);
 
 	return 0;
@@ -205,6 +207,7 @@ ipa_start_xmit(struct sk_buff *skb, struct net_device *netdev)
 	}
 
 	if (!READ_ONCE(ipa->qmi.modem_ready)) {
+		pm_runtime_mark_last_busy(dev);
 		(void)pm_runtime_put_autosuspend(dev);
 		goto err_drop_skb;
 	}
@@ -213,6 +216,7 @@ ipa_start_xmit(struct sk_buff *skb, struct net_device *netdev)
 
 	ret = ipa_endpoint_skb_tx(endpoint, skb);
 
+	pm_runtime_mark_last_busy(dev);
 	(void)pm_runtime_put_autosuspend(dev);
 
 	if (ret) {
@@ -379,10 +383,12 @@ static void ipa_modem_wake_queue_work(struct work_struct *work)
 	if (READ_ONCE(ipa->qmi.modem_ready))
 		netif_wake_queue(priv->tx->netdev);
 
-	if (ret < 0)
+	if (ret < 0) {
 		pm_runtime_put_noidle(dev);
-	else
+	} else {
+		pm_runtime_mark_last_busy(dev);
 		(void)pm_runtime_put_autosuspend(dev);
+	}
 }
 
 /** ipa_modem_resume() - resume callback for runtime_pm
@@ -561,6 +567,7 @@ static void ipa_modem_crashed(struct ipa *ipa)
 		dev_err(dev, "error %d stopping modem\n", ret);
 
 out_power_put:
+	pm_runtime_mark_last_busy(dev);
 	(void)pm_runtime_put_autosuspend(dev);
 }
 
@@ -582,6 +589,7 @@ static void ipa_modem_offline(struct ipa *ipa)
 		dev_err(dev, "error %d zeroing modem memory regions\n", ret);
 
 out_power_put:
+	pm_runtime_mark_last_busy(dev);
 	(void)pm_runtime_put_autosuspend(dev);
 }
 

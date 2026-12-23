@@ -244,6 +244,7 @@ int ipa_wdi2_write_qmap_id(struct ipa *ipa, u32 endpoint, u8 qmap_id)
 
 	param = (endpoint & 0xff) | ((u32)qmap_id << 8);
 	ret = ipa_uc_command(ipa, IPA_WDI2_RX_EXT_CFG, param, IPA_WDI2_SUCCESS);
+	pm_runtime_mark_last_busy(ipa->dev);
 	pm_runtime_put_autosuspend(ipa->dev);
 	if (ret)
 		dev_warn_ratelimited(ipa->dev,
@@ -824,6 +825,7 @@ int ipa_wdi2_connect(struct ipa_wdi2 *wdi, enum ipa_wdi2_direction direction,
 	ret = ipa_uc_command(wdi->ipa, tx ? IPA_WDI2_TX_SETUP : IPA_WDI2_RX_SETUP,
 			     lower_32_bits(channel->setup_dma), IPA_WDI2_SUCCESS);
 	if (ret) {
+		pm_runtime_mark_last_busy(dev);
 		pm_runtime_put_autosuspend(dev);
 		if (ret == -ETIMEDOUT) {
 			/* The uC can still own the setup buffer after loss of its ACK. */
@@ -839,6 +841,7 @@ int ipa_wdi2_connect(struct ipa_wdi2 *wdi, enum ipa_wdi2_direction direction,
 	ipa_endpoint_wdi2_gate(endpoint, true);
 	*doorbell = wdi->reg_base + (tx ? IPA_WDI2_TX_DOORBELL : IPA_WDI2_RX_DOORBELL);
 	channel->state = IPA_WDI2_CONNECTED;
+	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
 
 	return 0;
@@ -942,14 +945,17 @@ static int ipa_wdi2_transition(struct ipa_wdi2 *wdi, enum ipa_wdi2_direction dir
 	if (from == IPA_WDI2_RUNNING) {
 		if (direction == IPA_WDI2_RX)
 			ipa_endpoint_wdi2_gate(endpoint, true);
-		if (channel->active_vote)
+		if (channel->active_vote) {
+			pm_runtime_mark_last_busy(dev);
 			pm_runtime_put_autosuspend(dev);
+		}
 		channel->active_vote = false;
 	}
 	if (to == IPA_WDI2_DISCONNECTED)
 		ipa_wdi2_release(dev, channel);
 
 out_put:
+	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
 	return ret;
 }

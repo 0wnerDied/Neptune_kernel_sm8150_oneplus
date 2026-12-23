@@ -165,6 +165,7 @@ static void ipa_uc_response_hdlr(struct ipa *ipa)
 			ipa_power_retention(ipa, true);
 			WRITE_ONCE(ipa->uc_loaded, true);
 			complete_all(&ipa->uc_online);
+			pm_runtime_mark_last_busy(dev);
 			(void)pm_runtime_put_autosuspend(dev);
 			ipa->uc_powered = false;
 			ipa_wdi2_notify_ready(ipa);
@@ -222,6 +223,7 @@ void ipa_uc_deconfig(struct ipa *ipa)
 	if (!ipa->uc_powered)
 		return;
 
+	pm_runtime_mark_last_busy(dev);
 	(void)pm_runtime_put_autosuspend(dev);
 }
 
@@ -326,6 +328,7 @@ void ipa_uc_notify_counter(struct ipa *ipa)
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret >= 0) {
 		ret = ipa_uc_command(ipa, IPA_UC_COMMAND_DEBUG_GET_INFO, 0, 0);
+		pm_runtime_mark_last_busy(dev);
 		pm_runtime_put_autosuspend(dev);
 	}
 	if (ret)
