@@ -26,6 +26,7 @@
 #include <linux/posix-timers.h>
 #include <linux/workqueue.h>
 #include <linux/freezer.h>
+#include <linux/suspend.h>
 #include <linux/compat.h>
 #include <linux/module.h>
 #include <linux/time_namespace.h>
@@ -63,6 +64,7 @@ static DEFINE_SPINLOCK(freezer_delta_lock);
 /* rtc timer and device for setting alarm wakeups at suspend */
 static struct rtc_timer		rtctimer;
 static struct rtc_device	*rtcdev;
+static struct device		*alarmtimer_dev;
 static DEFINE_SPINLOCK(rtcdev_lock);
 
 /**
@@ -103,6 +105,7 @@ static int alarmtimer_rtc_add_device(struct device *dev)
 	scoped_guard(spinlock_irqsave, &rtcdev_lock) {
 		if (!IS_ERR(pdev) && !rtcdev && try_module_get(rtc->owner)) {
 			rtcdev = rtc;
+			alarmtimer_dev = &pdev->dev;
 			/* hold a reference so it doesn't go away */
 			get_device(dev);
 			pdev = NULL;
@@ -238,26 +241,14 @@ static bool alarmtimer_is_frozen(const struct alarm *alarm)
 	return timerfd_alarm_owner_frozen(alarm);
 }
 
-static int alarmtimer_suspend(struct device *dev)
+static bool alarmtimer_find_soonest(ktime_t *min_out, ktime_t *expires_out,
+				    int *type_out)
 {
-	ktime_t min, now, expires;
-	struct rtc_device *rtc;
-	struct rtc_time tm;
-	int i, ret, type;
+	bool found = false;
+	ktime_t min = 0;
+	ktime_t expires = 0;
+	int i, type = 0;
 
-	scoped_guard(spinlock_irqsave, &freezer_delta_lock) {
-		min = freezer_delta;
-		expires = freezer_expires;
-		type = freezer_alarmtype;
-		freezer_delta = 0;
-	}
-
-	rtc = alarmtimer_get_rtcdev();
-	/* If we have no rtcdev, just return */
-	if (!rtc)
-		return 0;
-
-	/* Find the soonest timer to expire */
 	for (i = 0; i < ALARM_NUMTYPE; i++) {
 		struct alarm_base *base = &alarm_bases[i];
 		struct timerqueue_node *next;
@@ -280,13 +271,56 @@ static int alarmtimer_suspend(struct device *dev)
 		if (!next)
 			continue;
 		delta = ktime_sub(next_expires, base->get_ktime());
-		if (!min || (delta < min)) {
+		if (!found || delta < min) {
 			expires = next_expires;
 			min = delta;
 			type = i;
+			found = true;
 		}
 	}
-	if (min == 0)
+
+	if (!found)
+		return false;
+
+	*min_out = min;
+	if (expires_out)
+		*expires_out = expires;
+	if (type_out)
+		*type_out = type;
+	return true;
+}
+
+static int alarmtimer_suspend(struct device *dev)
+{
+	ktime_t min, now, expires;
+	ktime_t base_min, base_expires;
+	struct rtc_device *rtc;
+	struct rtc_time tm;
+	int ret, type, base_type;
+	bool found;
+
+	scoped_guard(spinlock_irqsave, &freezer_delta_lock) {
+		min = freezer_delta;
+		expires = freezer_expires;
+		type = freezer_alarmtype;
+		freezer_delta = 0;
+	}
+
+	rtc = alarmtimer_get_rtcdev();
+	/* If we have no rtcdev, just return */
+	if (!rtc)
+		return 0;
+
+	/* Find the soonest timer to expire */
+	found = (min != 0);
+	if (alarmtimer_find_soonest(&base_min, &base_expires, &base_type) &&
+	    (!found || base_min < min)) {
+		min = base_min;
+		expires = base_expires;
+		type = base_type;
+		found = true;
+	}
+	if (!found)
 		return 0;
 
 	if (ktime_to_ns(min) < ALARMTIMER_SUSPEND_MIN_NS) {
@@ -346,7 +380,47 @@ static int alarmtimer_resume(struct device *dev)
 	return 0;
 }
 
+#ifdef CONFIG_PM_SLEEP
+static int alarmtimer_pm_notifier(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct device *dev;
+	ktime_t min;
+
+	if (action != PM_SUSPEND_PREPARE)
+		return NOTIFY_DONE;
+
+	scoped_guard(spinlock_irqsave, &rtcdev_lock)
+		dev = rtcdev ? alarmtimer_dev : NULL;
+	if (!dev)
+		return NOTIFY_DONE;
+
+	if (!alarmtimer_find_soonest(&min, NULL, NULL))
+		return NOTIFY_DONE;
+
+	if (ktime_to_ns(min) < ALARMTIMER_SUSPEND_MIN_NS) {
+		pm_wakeup_event(dev, clamp_t(s64, ktime_to_ms(min) + 100, 100,
+					     ALARMTIMER_SUSPEND_MIN_MS + 100));
+		return notifier_from_errno(-EBUSY);
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block alarmtimer_pm_nb = {
+	.notifier_call = alarmtimer_pm_notifier,
+};
+
+static int alarmtimer_pm_notifier_setup(void)
+{
+	return register_pm_notifier(&alarmtimer_pm_nb);
+}
 #else
+static inline int alarmtimer_pm_notifier_setup(void) { return 0; }
+#endif
+
+#else
+static inline int alarmtimer_pm_notifier_setup(void) { return 0; }
 static int alarmtimer_suspend(struct device *dev)
 {
 	return 0;
@@ -925,7 +999,13 @@ static int __init alarmtimer_init(void)
 	if (error)
 		goto out_if;
 
+	error = alarmtimer_pm_notifier_setup();
+	if (error)
+		goto out_drv;
+
 	return 0;
+out_drv:
+	platform_driver_unregister(&alarmtimer_driver);
 out_if:
 	alarmtimer_rtc_interface_remove();
 	return error;
