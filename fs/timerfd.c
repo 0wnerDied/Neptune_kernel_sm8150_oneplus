@@ -13,6 +13,7 @@
 #include <linux/cgroup.h>
 #include <linux/dcache.h>
 #include <linux/file.h>
+#include <linux/freezer.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/oneplus/guacamole.h>
@@ -506,6 +507,24 @@ static const struct file_operations timerfd_fops = {
 	.show_fdinfo	= timerfd_show,
 	.unlocked_ioctl	= timerfd_ioctl,
 };
+
+bool timerfd_is_nonwakeup_freezing(struct file *file)
+{
+#ifdef CONFIG_FREEZER
+	struct timerfd_ctx *ctx;
+
+	if (!READ_ONCE(pm_freezing) || file->f_op != &timerfd_fops)
+		return false;
+
+	ctx = file->private_data;
+	if (is_alarm_clock(ctx) && !READ_ONCE(ctx->alarm_downgraded))
+		return false;
+
+	return !READ_ONCE(ctx->might_cancel);
+#else
+	return false;
+#endif
+}
 
 SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
 {

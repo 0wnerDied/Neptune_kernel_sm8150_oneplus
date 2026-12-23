@@ -25,6 +25,7 @@
 #include <linux/rbtree.h>
 #include <linux/wait.h>
 #include <linux/eventpoll.h>
+#include <linux/timerfd.h>
 #include <linux/mount.h>
 #include <linux/bitops.h>
 #include <linux/mutex.h>
@@ -940,7 +941,8 @@ static inline void ep_pm_stay_awake(struct epitem *epi)
 {
 	struct wakeup_source *ws = ep_wakeup_source(epi);
 
-	if (ws && !pid_is_cgroup_frozen(epi->ep->owner_pid))
+	if (ws && !pid_is_cgroup_frozen(epi->ep->owner_pid) &&
+	    !timerfd_is_nonwakeup_freezing(epi->ffd.file))
 		__pm_stay_awake(ws);
 }
 
@@ -956,7 +958,8 @@ static inline void ep_pm_stay_awake_rcu(struct epitem *epi)
 
 	rcu_read_lock();
 	ws = rcu_dereference(epi->ws);
-	if (ws && !pid_is_cgroup_frozen(epi->ep->owner_pid))
+	if (ws && !pid_is_cgroup_frozen(epi->ep->owner_pid) &&
+	    !timerfd_is_nonwakeup_freezing(epi->ffd.file))
 		__pm_stay_awake(ws);
 	rcu_read_unlock();
 }
