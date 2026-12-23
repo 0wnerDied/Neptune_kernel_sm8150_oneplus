@@ -819,6 +819,7 @@ static int qcom_pas_pds_attach(struct device *dev, struct device **devs, char **
 	/* Handle single power domain */
 	if (num_pds == 1 && dev->pm_domain) {
 		devs[0] = dev;
+		dev_pm_syscore_device(dev, true);
 		pm_runtime_enable(dev);
 		return 1;
 	}
@@ -829,13 +830,16 @@ static int qcom_pas_pds_attach(struct device *dev, struct device **devs, char **
 			ret = PTR_ERR(devs[i]) ? : -ENODATA;
 			goto unroll_attach;
 		}
+		dev_pm_syscore_device(devs[i], true);
 	}
 
 	return num_pds;
 
 unroll_attach:
-	for (i--; i >= 0; i--)
+	for (i--; i >= 0; i--) {
+		dev_pm_syscore_device(devs[i], false);
 		dev_pm_domain_detach(devs[i], false);
+	}
 
 	return ret;
 };
@@ -848,11 +852,14 @@ static void qcom_pas_pds_detach(struct qcom_pas *pas, struct device **pds, size_
 	/* Handle single power domain */
 	if (pd_count == 1 && dev->pm_domain) {
 		pm_runtime_disable(dev);
+		dev_pm_syscore_device(dev, false);
 		return;
 	}
 
-	for (i = 0; i < pd_count; i++)
+	for (i = 0; i < pd_count; i++) {
+		dev_pm_syscore_device(pds[i], false);
 		dev_pm_domain_detach(pds[i], false);
+	}
 }
 
 static int qcom_pas_alloc_memory_region(struct qcom_pas *pas)
