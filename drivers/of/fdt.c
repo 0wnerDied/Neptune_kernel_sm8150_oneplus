@@ -10,6 +10,7 @@
 
 #include <linux/crash_dump.h>
 #include <linux/crc32.h>
+#include <linux/ctype.h>
 #include <linux/kernel.h>
 #include <linux/initrd.h>
 #include <linux/memblock.h>
@@ -1111,6 +1112,133 @@ static const char *config_cmdline = CONFIG_CMDLINE;
 static const char *config_cmdline = "";
 #endif
 
+static size_t __init early_dt_next_cmdline_token(const char *str, size_t *tok_off)
+{
+	bool in_quote = false;
+	size_t i = 0;
+
+	while (str[i] && isspace((unsigned char)str[i]))
+		i++;
+	*tok_off = i;
+
+	while (str[i] && (in_quote || !isspace((unsigned char)str[i]))) {
+		if (str[i] == '"')
+			in_quote = !in_quote;
+		i++;
+	}
+
+	return i - *tok_off;
+}
+
+static bool __init early_dt_drop_oneplus_token(const char *tok, size_t len)
+{
+	static const char * const exact[] = {
+		"androidboot.console=ttyMSM0",
+		"androidboot.memcg=1",
+	};
+	static const char * const prefixes[] = {
+		"buildvariant=",
+		"ddr_manufacture_info=",
+		"ddr_row0_info=",
+		"msm_drm.dsi_display0=",
+		"msm_rtb.",
+		"panel_type=",
+		"service_locator.",
+		"video=vfb:",
+	};
+	size_t i;
+
+	if (!IS_ENABLED(CONFIG_DEBUG_FS) && len == 5 && !memcmp(tok, "debug", 5))
+		return true;
+
+#ifdef CONFIG_SWIOTLB
+	if (CONFIG_SWIOTLB_DEFAULT_SIZE_MB <= 4 &&
+	    len == 12 && !memcmp(tok, "swiotlb=2048", 12))
+		return true;
+#endif
+
+	for (i = 0; i < ARRAY_SIZE(exact); i++) {
+		if (len == strlen(exact[i]) && !memcmp(tok, exact[i], len))
+			return true;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(prefixes); i++) {
+		size_t plen = strlen(prefixes[i]);
+
+		if (len >= plen && !memcmp(tok, prefixes[i], plen))
+			return true;
+	}
+
+	return false;
+}
+
+static bool __init early_dt_cmdline_has_token(const char *buf, size_t buf_len,
+					      const char *tok, size_t tok_len)
+{
+	size_t pos = 0;
+
+	while (pos < buf_len) {
+		size_t start = pos;
+
+		while (pos < buf_len && buf[pos] != ' ') {
+			if (buf[pos] == '"') {
+				pos++;
+				while (pos < buf_len && buf[pos] != '"')
+					pos++;
+			}
+			if (pos < buf_len)
+				pos++;
+		}
+		if (pos - start == tok_len && !memcmp(buf + start, tok, tok_len))
+			return true;
+		pos++;
+	}
+
+	return false;
+}
+
+static void __init early_init_dt_clean_oneplus_cmdline(char *cmdline)
+{
+	unsigned long root = of_get_flat_dt_root();
+	size_t src = 0, dst = 0;
+
+	if (!of_flat_dt_is_compatible(root, "oneplus,sm8150") &&
+	    !of_flat_dt_is_compatible(root, "oneplus,guacamole") &&
+	    !of_flat_dt_is_compatible(root, "oneplus,guacamoleb"))
+		return;
+
+	while (cmdline[src]) {
+		size_t off, len;
+
+		len = early_dt_next_cmdline_token(cmdline + src, &off);
+		if (!len)
+			break;
+		src += off;
+
+		if (len == 2 && !memcmp(cmdline + src, "--", 2)) {
+			size_t rem = strlen(cmdline + src);
+
+			if (dst)
+				cmdline[dst++] = ' ';
+			memmove(cmdline + dst, cmdline + src, rem);
+			dst += rem;
+			break;
+		}
+
+		if (!early_dt_drop_oneplus_token(cmdline + src, len) &&
+		    !early_dt_cmdline_has_token(cmdline, dst, cmdline + src, len)) {
+			if (dst)
+				cmdline[dst++] = ' ';
+			if (dst != src)
+				memmove(cmdline + dst, cmdline + src, len);
+			dst += len;
+		}
+		src += len;
+	}
+
+	cmdline[dst] = '\0';
+}
+
 int __init early_init_dt_scan_chosen(char *cmdline)
 {
 	int l = 0, node;
@@ -1161,6 +1289,8 @@ int __init early_init_dt_scan_chosen(char *cmdline)
 			strscpy(cmdline, p, min(l, COMMAND_LINE_SIZE));
 		}
 	}
+
+	early_init_dt_clean_oneplus_cmdline(cmdline);
 
 handle_cmdline:
 	pr_debug("Command line is: %s\n", (char *)cmdline);
