@@ -2389,6 +2389,7 @@ int dwc3_core_probe(const struct dwc3_probe_data *data)
 	}
 
 	mutex_init(&dwc->mutex);
+	dwc->vbus_session = true;
 
 	pm_runtime_get_noresume(dev);
 	pm_runtime_set_active(dev);
@@ -2482,6 +2483,11 @@ static int dwc3_probe(struct platform_device *pdev)
 
 	dwc->dev = &pdev->dev;
 	dwc->glue_ops = NULL;
+#if IS_BUILTIN(CONFIG_USB_DWC3_QCOM)
+	if (pdev->dev.parent && pdev->dev.parent->of_node &&
+	    of_device_is_compatible(pdev->dev.parent->of_node, "qcom,dwc3"))
+		dwc->glue_ops = &dwc3_qcom_legacy_glue_ops;
+#endif
 
 	probe_data.dwc = dwc;
 	probe_data.res = res;
@@ -2807,13 +2813,22 @@ static int dwc3_plat_runtime_idle(struct device *dev)
 int dwc3_pm_suspend(struct dwc3 *dwc)
 {
 	struct device *dev = dwc->dev;
+	unsigned long flags;
 	int		ret;
 
+	mutex_lock(&dwc->mutex);
 	ret = dwc3_suspend_common(dwc, PMSG_SUSPEND);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&dwc->mutex);
 		return ret;
+	}
+
+	spin_lock_irqsave(&dwc->lock, flags);
+	dwc->pm_suspended = true;
+	spin_unlock_irqrestore(&dwc->lock, flags);
 
 	pinctrl_pm_select_sleep_state(dev);
+	mutex_unlock(&dwc->mutex);
 
 	return 0;
 }
@@ -2822,8 +2837,10 @@ EXPORT_SYMBOL_GPL(dwc3_pm_suspend);
 int dwc3_pm_resume(struct dwc3 *dwc)
 {
 	struct device *dev = dwc->dev;
+	unsigned long flags;
 	int		ret = 0;
 
+	mutex_lock(&dwc->mutex);
 	pinctrl_pm_select_default_state(dev);
 
 	pm_runtime_disable(dev);
@@ -2832,11 +2849,17 @@ int dwc3_pm_resume(struct dwc3 *dwc)
 		goto out;
 
 	ret = dwc3_resume_common(dwc, PMSG_RESUME);
-	if (ret)
+	if (ret) {
 		pm_runtime_set_suspended(dev);
+	} else {
+		spin_lock_irqsave(&dwc->lock, flags);
+		dwc->pm_suspended = false;
+		spin_unlock_irqrestore(&dwc->lock, flags);
+	}
 
 out:
 	pm_runtime_enable(dev);
+	mutex_unlock(&dwc->mutex);
 
 	return ret;
 }
@@ -2917,7 +2940,7 @@ static const struct of_device_id of_dwc3_match[] = {
 	{
 		.compatible = "synopsys,dwc3"
 	},
-	{ },
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, of_dwc3_match);
 #endif

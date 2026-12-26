@@ -451,6 +451,7 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 				    enum usb_role role)
 {
 	struct dwc3 *dwc = usb_role_switch_get_drvdata(sw);
+	unsigned long flags;
 	u32 mode;
 
 	switch (role) {
@@ -468,7 +469,32 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 		break;
 	}
 
-	dwc3_pre_set_role(dwc, role);
+	if (role == USB_ROLE_DEVICE) {
+		dwc3_pre_set_role(dwc, role);
+
+		mutex_lock(&dwc->mutex);
+		spin_lock_irqsave(&dwc->lock, flags);
+		dwc->vbus_session = true;
+		spin_unlock_irqrestore(&dwc->lock, flags);
+
+		if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_DEVICE &&
+		    dwc->gadget)
+			usb_gadget_vbus_connect(dwc->gadget);
+		mutex_unlock(&dwc->mutex);
+	} else {
+		mutex_lock(&dwc->mutex);
+		spin_lock_irqsave(&dwc->lock, flags);
+		dwc->vbus_session = false;
+		spin_unlock_irqrestore(&dwc->lock, flags);
+
+		if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_DEVICE &&
+		    dwc->gadget)
+			usb_gadget_vbus_disconnect(dwc->gadget);
+		mutex_unlock(&dwc->mutex);
+
+		dwc3_pre_set_role(dwc, role);
+	}
+
 	dwc3_set_mode(dwc, mode);
 	return 0;
 }
@@ -506,6 +532,7 @@ static int dwc3_setup_role_switch(struct dwc3 *dwc)
 	struct usb_role_switch_desc dwc3_role_switch = {NULL};
 	u32 mode;
 
+	dwc->vbus_session = false;
 	dwc->role_switch_default_mode = usb_get_role_switch_default_mode(dwc->dev);
 	if (dwc->role_switch_default_mode == USB_DR_MODE_HOST) {
 		mode = DWC3_GCTL_PRTCAP_HOST;

@@ -2723,6 +2723,12 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
 static void dwc3_gadget_disable_irq(struct dwc3 *dwc);
 static void __dwc3_gadget_stop(struct dwc3 *dwc);
 static int __dwc3_gadget_start(struct dwc3 *dwc);
+static void dwc3_disconnect_gadget_sleepable(struct dwc3 *dwc);
+
+static inline void dwc3_gadget_update_active(struct dwc3 *dwc)
+{
+	dwc3_gadget_active(dwc, dwc->connected && !dwc->suspended);
+}
 
 static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 {
@@ -2736,6 +2742,7 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 	}
 
 	dwc->connected = false;
+	dwc3_gadget_update_active(dwc);
 
 	/*
 	 * Attempt to end pending SETUP status phase, and not wait for the
@@ -2820,11 +2827,19 @@ static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
 static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 {
 	struct dwc3		*dwc = gadget_to_dwc(g);
+	unsigned long		flags;
+	bool			should_connect;
 	int			ret;
 
 	is_on = !!is_on;
 
+	spin_lock_irqsave(&dwc->lock, flags);
 	dwc->softconnect = is_on;
+	if (dwc->pm_suspended || (is_on && !dwc->vbus_session)) {
+		spin_unlock_irqrestore(&dwc->lock, flags);
+		return 0;
+	}
+	spin_unlock_irqrestore(&dwc->lock, flags);
 
 	/*
 	 * Avoid issuing a runtime resume if the device is already in the
@@ -2849,21 +2864,81 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 			pm_runtime_set_suspended(dwc->dev);
 		return ret;
 	}
-
-	if (dwc->pullups_connected == is_on) {
-		pm_runtime_put(dwc->dev);
-		return 0;
-	}
+	ret = 0;
 
 	synchronize_irq(dwc->irq_gadget);
 
 	/* Serialize against dwc3_err_recovery_work() */
 	mutex_lock(&dwc->connect_mutex);
-	if (!is_on)
-		ret = dwc3_gadget_soft_disconnect(dwc);
-	else
-		ret = dwc3_gadget_soft_connect(dwc);
+	spin_lock_irqsave(&dwc->lock, flags);
+	should_connect = dwc->softconnect && dwc->vbus_session &&
+			 !dwc->pm_suspended;
+	spin_unlock_irqrestore(&dwc->lock, flags);
+
+	if (dwc->pullups_connected != should_connect) {
+		if (!should_connect)
+			ret = dwc3_gadget_soft_disconnect(dwc);
+		else
+			ret = dwc3_gadget_soft_connect(dwc);
+	}
 	mutex_unlock(&dwc->connect_mutex);
+
+	pm_runtime_put(dwc->dev);
+
+	return ret;
+}
+
+static int dwc3_gadget_vbus_session(struct usb_gadget *g, int is_active)
+{
+	struct dwc3		*dwc = gadget_to_dwc(g);
+	unsigned long		flags;
+	bool			should_connect;
+	bool			notify_disconnect = false;
+	int			ret;
+
+	is_active = !!is_active;
+
+	spin_lock_irqsave(&dwc->lock, flags);
+	dwc->vbus_session = is_active;
+	if (dwc->pm_suspended || !dwc->gadget_driver || !dwc->softconnect) {
+		spin_unlock_irqrestore(&dwc->lock, flags);
+		return 0;
+	}
+	spin_unlock_irqrestore(&dwc->lock, flags);
+
+	if (!is_active) {
+		pm_runtime_barrier(dwc->dev);
+		if (pm_runtime_suspended(dwc->dev))
+			return 0;
+	}
+
+	ret = pm_runtime_get_sync(dwc->dev);
+	if (!ret || ret < 0) {
+		pm_runtime_put(dwc->dev);
+		if (ret < 0)
+			pm_runtime_set_suspended(dwc->dev);
+		return ret;
+	}
+	ret = 0;
+
+	synchronize_irq(dwc->irq_gadget);
+
+	mutex_lock(&dwc->connect_mutex);
+	spin_lock_irqsave(&dwc->lock, flags);
+	should_connect = dwc->gadget_driver && dwc->softconnect &&
+			 dwc->vbus_session && !dwc->pm_suspended;
+	spin_unlock_irqrestore(&dwc->lock, flags);
+
+	if (should_connect && !dwc->pullups_connected) {
+		ret = dwc3_gadget_soft_connect(dwc);
+	} else if (!should_connect && dwc->pullups_connected) {
+		ret = dwc3_gadget_soft_disconnect(dwc);
+		notify_disconnect = true;
+	}
+	mutex_unlock(&dwc->connect_mutex);
+
+	if (notify_disconnect)
+		dwc3_disconnect_gadget_sleepable(dwc);
 
 	pm_runtime_put(dwc->dev);
 
@@ -3241,6 +3316,7 @@ static const struct usb_gadget_ops dwc3_gadget_ops = {
 	.func_wakeup		= dwc3_gadget_func_wakeup,
 	.set_remote_wakeup	= dwc3_gadget_set_remote_wakeup,
 	.set_selfpowered	= dwc3_gadget_set_selfpowered,
+	.vbus_session		= dwc3_gadget_vbus_session,
 	.pullup			= dwc3_gadget_pullup,
 	.udc_start		= dwc3_gadget_start,
 	.udc_stop		= dwc3_gadget_stop,
@@ -4155,6 +4231,7 @@ static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 	dwc3_gadget_dctl_write_safe(dwc, reg);
 
 	dwc->connected = false;
+	dwc3_gadget_update_active(dwc);
 
 	dwc3_disconnect_gadget(dwc);
 
@@ -4241,6 +4318,7 @@ static void dwc3_gadget_reset_interrupt(struct dwc3 *dwc)
 	 */
 	dwc3_stop_active_transfers(dwc);
 	dwc->connected = true;
+	dwc3_gadget_update_active(dwc);
 
 	reg = dwc3_readl(dwc, DWC3_DCTL);
 	reg &= ~DWC3_DCTL_TSTCTRL_MASK;
@@ -4405,6 +4483,7 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 static void dwc3_gadget_wakeup_interrupt(struct dwc3 *dwc, unsigned int evtinfo)
 {
 	dwc->suspended = false;
+	dwc3_gadget_update_active(dwc);
 
 	/*
 	 * TODO take core out of low power mode when that's
@@ -4506,6 +4585,7 @@ static void dwc3_gadget_linksts_change_interrupt(struct dwc3 *dwc,
 			dwc3_gadget_enable_linksts_evts(dwc, false);
 			dwc3_resume_gadget(dwc);
 			dwc->suspended = false;
+			dwc3_gadget_update_active(dwc);
 		}
 		break;
 	case DWC3_LINK_STATE_U1:
@@ -4546,6 +4626,7 @@ static void dwc3_gadget_suspend_interrupt(struct dwc3 *dwc,
 
 	if (!dwc->suspended && next == DWC3_LINK_STATE_U3) {
 		dwc->suspended = true;
+		dwc3_gadget_update_active(dwc);
 		dwc3_suspend_gadget(dwc);
 	}
 
@@ -4800,7 +4881,7 @@ static void dwc3_err_recovery_work(struct work_struct *work)
 	if (ret)
 		goto err_unrecoverable;
 
-	if (dwc->softconnect) {
+	if (dwc->softconnect && dwc->vbus_session) {
 		u32 count;
 		/*
 		 * Wait irq to finish before soft_connect resets evt->lpos and
@@ -4982,6 +5063,7 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 	usb_del_gadget(dwc->gadget);
 	dwc3_gadget_free_endpoints(dwc);
 	usb_put_gadget(dwc->gadget);
+	dwc->gadget = NULL;
 	dma_free_coherent(dwc->sysdev, DWC3_BOUNCE_SIZE, dwc->bounce,
 			  dwc->bounce_addr);
 	kfree(dwc->setup_buf);
@@ -5000,7 +5082,7 @@ int dwc3_gadget_suspend(struct dwc3 *dwc)
 	 * communication can be established until the host
 	 * performs a port reset.
 	 */
-	if (ret && dwc->softconnect) {
+	if (ret && dwc->softconnect && dwc->vbus_session) {
 		dwc3_gadget_soft_connect(dwc);
 		return -EAGAIN;
 	}
@@ -5012,7 +5094,7 @@ int dwc3_gadget_suspend(struct dwc3 *dwc)
 
 int dwc3_gadget_resume(struct dwc3 *dwc)
 {
-	if (!dwc->gadget_driver || !dwc->softconnect)
+	if (!dwc->gadget_driver || !dwc->softconnect || !dwc->vbus_session)
 		return 0;
 
 	return dwc3_gadget_soft_connect(dwc);

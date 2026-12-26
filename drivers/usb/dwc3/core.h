@@ -1002,10 +1002,12 @@ struct dwc3_scratchpad_array {
  *				need to be passed on to glue layer
  * @pre_set_role: Notify glue of role switch notifications
  * @pre_run_stop: Notify run stop enable/disable information to glue
+ * @gadget_active: Notify glue when a peripheral host session is active
  */
 struct dwc3_glue_ops {
 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
+	void	(*gadget_active)(struct dwc3 *dwc, bool active);
 };
 
 /**
@@ -1066,6 +1068,8 @@ struct dwc3_glue_ops {
  * @role_sw: usb_role_switch handle
  * @role_switch_default_mode: default operation mode of controller while
  *			usb role is USB_ROLE_NONE.
+ * @vbus_session: true when a peripheral VBUS session is active
+ * @pm_suspended: true while system sleep holds the controller suspended
  * @usb_psy: pointer to power supply interface.
  * @usb_psy_name: name of the USB power supply
  * @psy_nb: power supply notifier block
@@ -1266,6 +1270,8 @@ struct dwc3 {
 	enum usb_phy_interface	hsphy_mode;
 	struct usb_role_switch	*role_sw;
 	enum usb_dr_mode	role_switch_default_mode;
+	bool			vbus_session;
+	bool			pm_suspended;
 
 	struct power_supply	*usb_psy;
 	const char		*usb_psy_name;
@@ -1674,6 +1680,12 @@ static inline void dwc3_pre_run_stop(struct dwc3 *dwc, bool is_on)
 		dwc->glue_ops->pre_run_stop(dwc, is_on);
 }
 
+static inline void dwc3_gadget_active(struct dwc3 *dwc, bool active)
+{
+	if (dwc->glue_ops && dwc->glue_ops->gadget_active)
+		dwc->glue_ops->gadget_active(dwc, active);
+}
+
 #if IS_ENABLED(CONFIG_USB_DWC3_HOST) || IS_ENABLED(CONFIG_USB_DWC3_DUAL_ROLE)
 int dwc3_host_init(struct dwc3 *dwc);
 void dwc3_host_exit(struct dwc3 *dwc);
@@ -1766,6 +1778,10 @@ static inline int dwc3_ulpi_init(struct dwc3 *dwc)
 { return 0; }
 static inline void dwc3_ulpi_exit(struct dwc3 *dwc)
 { }
+#endif
+
+#if IS_BUILTIN(CONFIG_USB_DWC3_QCOM)
+extern const struct dwc3_glue_ops dwc3_qcom_legacy_glue_ops;
 #endif
 
 #endif /* __DRIVERS_USB_DWC3_CORE_H */
