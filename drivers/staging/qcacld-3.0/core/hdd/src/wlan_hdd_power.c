@@ -1237,7 +1237,7 @@ hdd_suspend_wlan(void)
 					     WLAN_STOP_ALL_NETIF_QUEUE,
 					     WLAN_CONTROL_PATH);
 
-		if (!skip_offloads) {
+		if (!skip_offloads || adapter->device_mode != QDF_STA_MODE) {
 			if (adapter->device_mode == QDF_STA_MODE)
 				status = hdd_enable_default_pkt_filters(adapter);
 
@@ -1314,7 +1314,7 @@ static int hdd_resume_wlan(void)
 		}
 
 		/* Disable supported OffLoads */
-		if (!keep_offloads)
+		if (!keep_offloads || adapter->device_mode != QDF_STA_MODE)
 			hdd_disable_host_offloads(adapter, pmo_apps_resume);
 
 		/* wake the tx queues */
@@ -1356,7 +1356,8 @@ static int hdd_resume_wlan(void)
 	}
 
 #if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
-	if (READ_ONCE(hdd_ctx->panel_offload_active) != screen_low_power)
+	if (READ_ONCE(hdd_ctx->panel_offload_active) != screen_low_power &&
+	    (!screen_low_power || hdd_is_any_adapter_connected(hdd_ctx)))
 		queue_work(system_freezable_wq, &hdd_ctx->panel_work);
 #endif
 
@@ -2915,6 +2916,7 @@ static void wlan_hdd_panel_work(struct work_struct *work)
 	struct hdd_adapter *adapter = NULL, *next_adapter = NULL;
 	struct osif_psoc_sync *psoc_sync;
 	bool screen_low_power;
+	bool configured_any = false;
 	u32 mod_dtim;
 
 	if (!hdd_ctx->wiphy ||
@@ -2924,7 +2926,7 @@ static void wlan_hdd_panel_work(struct work_struct *work)
 	mutex_lock(&hdd_ctx->panel_offload_lock);
 	screen_low_power =
 		atomic_read(&hdd_ctx->panel_state) != MSM_DPU_PANEL_ON;
-	if (hdd_ctx->panel_offload_active == screen_low_power)
+	if (READ_ONCE(hdd_ctx->panel_offload_active) == screen_low_power)
 		goto out;
 
 	if (!hdd_ctx->psoc ||
@@ -2960,13 +2962,15 @@ static void wlan_hdd_panel_work(struct work_struct *work)
 		}
 
 		if (screen_low_power) {
-			if (adapter->device_mode == QDF_STA_MODE)
-				hdd_enable_default_pkt_filters(adapter);
-			hdd_enable_host_offloads(adapter, pmo_apps_suspend);
 			if (adapter->device_mode == QDF_STA_MODE &&
 			    ucfg_pmo_is_vdev_connected(vdev)) {
+				hdd_enable_default_pkt_filters(adapter);
+				hdd_enable_host_offloads(adapter,
+							 pmo_apps_suspend);
 				ucfg_pmo_config_modulated_dtim(vdev, mod_dtim);
-				ucfg_pmo_config_sta_ps_inactivity_time(vdev, true);
+				ucfg_pmo_config_sta_ps_inactivity_time(vdev,
+								       true);
+				configured_any = true;
 			}
 		} else {
 			hdd_disable_host_offloads(adapter, pmo_apps_resume);
@@ -2984,7 +2988,8 @@ static void wlan_hdd_panel_work(struct work_struct *work)
 		hdd_adapter_dev_put_debug(adapter, NET_DEV_HOLD_SUSPEND_WLAN);
 	}
 
-	WRITE_ONCE(hdd_ctx->panel_offload_active, screen_low_power);
+	WRITE_ONCE(hdd_ctx->panel_offload_active,
+		   screen_low_power && configured_any);
 out:
 	mutex_unlock(&hdd_ctx->panel_offload_lock);
 	osif_psoc_sync_op_stop(psoc_sync);

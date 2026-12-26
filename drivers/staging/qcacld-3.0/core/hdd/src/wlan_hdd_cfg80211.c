@@ -6384,6 +6384,22 @@ wlan_hdd_cfg80211_get_logger_supp_feature(struct wiphy *wiphy,
 }
 
 #ifdef WLAN_FEATURE_GTK_OFFLOAD
+static void hdd_sync_panel_gtk_offload(struct hdd_context *hdd_ctx,
+				       struct wlan_objmgr_vdev *vdev)
+{
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+	QDF_STATUS status;
+
+	if (!hdd_ctx || !READ_ONCE(hdd_ctx->panel_offload_active) ||
+	    READ_ONCE(hdd_ctx->hdd_wlan_suspended))
+		return;
+
+	status = ucfg_pmo_enable_gtk_offload_in_fwr(vdev);
+	if (status != QDF_STATUS_SUCCESS)
+		hdd_info("Failed to enable gtk offload");
+#endif
+}
+
 void wlan_hdd_save_gtk_offload_params(struct hdd_adapter *adapter,
 				      uint8_t *kck_ptr, uint8_t kck_len,
 				      uint8_t *kek_ptr, uint32_t kek_len,
@@ -6433,9 +6449,11 @@ void wlan_hdd_save_gtk_offload_params(struct hdd_adapter *adapter,
 	if (!vdev)
 		goto end;
 	status = ucfg_pmo_cache_gtk_offload_req(vdev, gtk_req);
-	hdd_objmgr_put_vdev(vdev);
 	if (status != QDF_STATUS_SUCCESS)
 		hdd_err("Failed to cache GTK Offload");
+	else
+		hdd_sync_panel_gtk_offload(WLAN_HDD_GET_CTX(adapter), vdev);
+	hdd_objmgr_put_vdev(vdev);
 
 end:
 	qdf_mem_free(gtk_req);
@@ -23235,11 +23253,13 @@ int __wlan_hdd_cfg80211_set_rekey_data(struct wiphy *wiphy,
 		goto out;
 	}
 	status = ucfg_pmo_cache_gtk_offload_req(vdev, gtk_req);
-	hdd_objmgr_put_vdev(vdev);
 	if (status != QDF_STATUS_SUCCESS) {
 		hdd_err("Failed to cache GTK Offload");
 		result = qdf_status_to_os_return(status);
+	} else {
+		hdd_sync_panel_gtk_offload(hdd_ctx, vdev);
 	}
+	hdd_objmgr_put_vdev(vdev);
 out:
 	if (gtk_req)
 		qdf_mem_free(gtk_req);

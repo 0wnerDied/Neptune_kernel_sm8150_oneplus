@@ -29,6 +29,9 @@
 #include "wlan_hdd_power.h"
 #include "wlan_hdd_trace.h"
 #include <qdf_str.h>
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+#include <drm/panel-samsung-oneplus.h>
+#endif
 #include <linux/ieee80211.h>
 #include <linux/wireless.h>
 #include <linux/etherdevice.h>
@@ -2086,6 +2089,10 @@ static QDF_STATUS hdd_dis_connect_handler(struct hdd_adapter *adapter,
 	hdd_set_roaming_in_progress(false);
 
 	ucfg_pmo_flush_gtk_offload_req(adapter->vdev);
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+	if (adapter->device_mode == QDF_STA_MODE)
+		WRITE_ONCE(hdd_ctx->panel_offload_active, false);
+#endif
 
 	if ((QDF_STA_MODE == adapter->device_mode) ||
 	    (QDF_P2P_CLIENT_MODE == adapter->device_mode)) {
@@ -3697,6 +3704,15 @@ hdd_association_completion_handler(struct hdd_adapter *adapter,
 			ucfg_blm_update_bssid_connect_params(hdd_ctx->pdev,
 							     roam_info->bssid,
 							     BLM_AP_CONNECTED);
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+		if (hdd_conn_is_connected(sta_ctx) &&
+		    QDF_IS_STATUS_SUCCESS(qdf_status) &&
+		    adapter->device_mode == QDF_STA_MODE &&
+		    atomic_read(&hdd_ctx->panel_state) != MSM_DPU_PANEL_ON) {
+			WRITE_ONCE(hdd_ctx->panel_offload_active, false);
+			queue_work(system_freezable_wq, &hdd_ctx->panel_work);
+		}
+#endif
 
 		policy_mgr_check_n_start_opportunistic_timer(hdd_ctx->psoc);
 		hdd_debug("check for SAP restart");
