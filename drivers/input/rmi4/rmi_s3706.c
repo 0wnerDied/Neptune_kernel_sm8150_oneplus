@@ -20,13 +20,13 @@
 #include <linux/seq_file.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/proc_fs.h>
 #include <linux/property.h>
 #include <linux/rmi.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
-#include <linux/oneplus/sm8150.h>
 #include "rmi_driver.h"
 #include "rmi_f34.h"
 
@@ -308,7 +308,7 @@ static const unsigned short s3706_keycodes[] = {
 	[S3706_S] = 264,
 };
 
-static const u8 s3706_corner_masks[] = { 0x03, 0x05, 0x03, 0x0a };
+static const u8 s3706_corner_masks[] = { 0x03, 0x05, 0x0a };
 
 struct s3706_settings {
 	u32 gestures;
@@ -319,6 +319,7 @@ struct s3706_settings {
 	enum s3706_proximity_mode proximity;
 	u8 game_noise;
 	u8 direction;
+	u8 edge;
 };
 
 static struct s3706_settings s3706_settings = {
@@ -717,12 +718,6 @@ static int s3706_sync(struct rmi_s3706 *ts, bool suspend)
 		}
 	}
 
-	if (!idle && ts->update_pending) {
-		ret = s3706_force_update(ts);
-		if (ret)
-			return ret;
-	}
-
 	if (!idle) {
 		ret = s3706_set_game_noise(ts, cfg->game_noise);
 		if (ret)
@@ -879,6 +874,7 @@ enum s3706_control {
 	S3706_CONTROL_SWITCH,
 	S3706_CONTROL_HOLD,
 	S3706_CONTROL_DIRECTION,
+	S3706_CONTROL_EDGE,
 	S3706_CONTROL_GAME,
 	S3706_CONTROL_CHARGING,
 	S3706_CONTROL_PROXIMITY,
@@ -900,8 +896,11 @@ static const struct s3706_node s3706_nodes[] = {
 	{ "charge_detect", S3706_CONTROL_CHARGING },
 	{ "fd_enable", S3706_CONTROL_PROXIMITY },
 	{ "game_switch_enable", S3706_CONTROL_GAME },
-	{ "tpedge_limit_enable", S3706_CONTROL_DIRECTION },
-	{ "oppo_tp_limit_enable", S3706_CONTROL_DIRECTION },
+	{ "tpedge_limit_enable", S3706_CONTROL_EDGE },
+	{ "oppo_tp_limit_enable", S3706_CONTROL_EDGE },
+	{ "oplus_tp_limit_enable", S3706_CONTROL_EDGE },
+	{ "oppo_tp_direction", S3706_CONTROL_DIRECTION },
+	{ "oplus_tp_direction", S3706_CONTROL_DIRECTION },
 	{ "double_tap_enable", S3706_CONTROL_GESTURE, S3706_DOUBLE_TAP },
 	{ "single_tap_enable", S3706_CONTROL_GESTURE, S3706_SINGLE_TAP },
 	{ "double_swipe_enable", S3706_CONTROL_GESTURE, S3706_DOUBLE_SWIPE },
@@ -947,6 +946,9 @@ static ssize_t s3706_control_read(struct file *file, char __user *buf,
 			break;
 		case S3706_CONTROL_DIRECTION:
 			v = cfg->direction;
+			break;
+		case S3706_CONTROL_EDGE:
+			v = cfg->edge;
 			break;
 		case S3706_CONTROL_GAME:
 			v = cfg->game_noise;
@@ -995,6 +997,7 @@ static ssize_t s3706_control_write(struct file *file, const char __user *buf,
 	struct s3706_settings previous;
 	char text[16] = {};
 	bool legacy;
+	bool hex = node->control == S3706_CONTROL_GAME || node->control == S3706_CONTROL_EDGE;
 	u32 v;
 	int ret;
 
@@ -1007,7 +1010,7 @@ static ssize_t s3706_control_write(struct file *file, const char __user *buf,
 		 !(text[1] & 0x70) && (text[1] != '\n' || !isdigit(text[0]));
 	if (legacy)
 		v = s3706_legacy_mask(text);
-	else if (kstrtou32(text, node->control == S3706_CONTROL_GAME ? 16 : 0, &v))
+	else if (kstrtou32(text, hex ? 16 : 0, &v))
 		return -EINVAL;
 
 	guard(mutex)(&s3706_lock);
@@ -1034,6 +1037,14 @@ static ssize_t s3706_control_write(struct file *file, const char __user *buf,
 		if (v >= ARRAY_SIZE(s3706_corner_masks))
 			return -EINVAL;
 		cfg->direction = v;
+		break;
+	case S3706_CONTROL_EDGE:
+		if (v > 0x1f)
+			return -EINVAL;
+		/* The 18857 firmware selects its grip profile by direction. */
+		cfg->edge = v;
+		if (s3706_active)
+			s3706_active->corner_mask = 0;
 		break;
 	case S3706_CONTROL_GAME:
 		if (v > U8_MAX)
