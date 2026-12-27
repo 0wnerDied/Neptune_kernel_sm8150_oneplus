@@ -48,5 +48,5 @@
 };
 
 &touchscreen {
-	firmware-name = "tp/FW_18821_SY761.bin";
+	firmware-name = "tp/18821/FW_S6SY761_SAMSUNG_FAE.bin";
 };
