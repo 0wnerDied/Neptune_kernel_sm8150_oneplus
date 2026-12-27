@@ -1259,6 +1259,45 @@ static s32 venus_msm_vp8_max_level(const struct hfi_plat_caps *caps)
 	return min_t(u32, ilog2(max_hfi) + 1, 4);
 }
 
+static u32 venus_msm_vp9_profile_mask(const struct hfi_plat_caps *caps)
+{
+	u32 mask = 0;
+	unsigned int i;
+
+	if (caps) {
+		for (i = 0; i < caps->num_pl; i++) {
+			switch (caps->pl[i].profile) {
+			case HFI_VP9_PROFILE_P0:
+				mask |= BIT(1);
+				break;
+			case HFI_VP9_PROFILE_P2_10B:
+				mask |= BIT(2);
+				break;
+			}
+		}
+	}
+
+	if (!mask)
+		mask = BIT(1) | BIT(2);
+
+	return mask;
+}
+
+static s32 venus_msm_vp9_max_level(const struct hfi_plat_caps *caps)
+{
+	u32 max_hfi = 0;
+	unsigned int i;
+
+	if (caps)
+		for (i = 0; i < caps->num_pl; i++)
+			max_hfi = max(max_hfi, caps->pl[i].level);
+
+	if (!max_hfi)
+		return 12;
+
+	return min_t(u32, ilog2(max_hfi) + 1, 12);
+}
+
 long venus_msm_queryctrl(struct venus_inst *inst, void __user *arg)
 {
 	struct v4l2_queryctrl qctrl;
@@ -1291,6 +1330,10 @@ long venus_msm_queryctrl(struct venus_inst *inst, void __user *arg)
 	case VIDC_MSM_CID_VP8_PROFILE_LEVEL:
 		codec = HFI_VIDEO_CODEC_VP8;
 		break;
+	case VIDC_MSM_CID_VP9_PROFILE:
+	case VIDC_MSM_CID_VP9_LEVEL:
+		codec = HFI_VIDEO_CODEC_VP9;
+		break;
 	}
 
 	caps = venus_caps_by_codec(inst->core, codec, inst->session_type);
@@ -1310,6 +1353,12 @@ long venus_msm_queryctrl(struct venus_inst *inst, void __user *arg)
 		break;
 	case VIDC_MSM_CID_VP8_PROFILE_LEVEL:
 		qctrl.maximum = venus_msm_vp8_max_level(caps);
+		break;
+	case VIDC_MSM_CID_VP9_PROFILE:
+		qctrl.flags = venus_msm_vp9_profile_mask(caps);
+		break;
+	case VIDC_MSM_CID_VP9_LEVEL:
+		qctrl.maximum = venus_msm_vp9_max_level(caps);
 		break;
 	case VIDC_MSM_CID_HIER_P_NUM_LAYERS:
 		cap = venus_msm_find_cap(caps, HFI_CAPABILITY_HIER_P_NUM_ENH_LAYERS);

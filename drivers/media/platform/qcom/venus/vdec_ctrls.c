@@ -27,6 +27,7 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_VP8_PROFILE:
 	case V4L2_CID_MPEG_VIDEO_VP9_PROFILE:
 	case VIDC_MSM_CID_HEVC_PROFILE:
+	case VIDC_MSM_CID_VP9_PROFILE:
 		ctr->profile = ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
@@ -34,6 +35,7 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_VP9_LEVEL:
 	case VIDC_MSM_CID_HEVC_TIER_LEVEL:
 	case VIDC_MSM_CID_VP8_PROFILE_LEVEL:
+	case VIDC_MSM_CID_VP9_LEVEL:
 		ctr->level = ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY:
@@ -143,12 +145,20 @@ static int vdec_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_VP8_PROFILE:
 	case V4L2_CID_MPEG_VIDEO_VP9_PROFILE:
 	case VIDC_MSM_CID_HEVC_PROFILE:
+	case VIDC_MSM_CID_VP9_PROFILE:
 		ret = venus_helper_get_profile_level(inst, &profile, &level);
 		if (!ret) {
 			if (ctrl->id == VIDC_MSM_CID_HEVC_PROFILE) {
 				if (profile == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10)
 					profile = 1;
 				else if (profile == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE)
+					profile = 2;
+				else
+					profile = 0;
+			} else if (ctrl->id == VIDC_MSM_CID_VP9_PROFILE) {
+				if (profile == V4L2_MPEG_VIDEO_VP9_PROFILE_0)
+					profile = 1;
+				else if (profile == V4L2_MPEG_VIDEO_VP9_PROFILE_2)
 					profile = 2;
 				else
 					profile = 0;
@@ -161,10 +171,22 @@ static int vdec_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_MPEG4_LEVEL:
 	case V4L2_CID_MPEG_VIDEO_VP9_LEVEL:
 	case VIDC_MSM_CID_HEVC_TIER_LEVEL:
+	case VIDC_MSM_CID_VP9_LEVEL:
 		ret = venus_helper_get_profile_level(inst, &profile, &level);
 		if (!ret) {
-			if (ctrl->id == VIDC_MSM_CID_HEVC_TIER_LEVEL)
-				level = min_t(u32, 2 * level, VIDC_MSM_HEVC_LEVEL_UNKNOWN);
+			if (ctrl->id == VIDC_MSM_CID_HEVC_TIER_LEVEL) {
+				level = min_t(u32, 2 * level,
+					      VIDC_MSM_HEVC_LEVEL_UNKNOWN);
+			} else if (ctrl->id == VIDC_MSM_CID_VP9_LEVEL) {
+				if (level <= V4L2_MPEG_VIDEO_VP9_LEVEL_5_1)
+					level += 1;
+				else if (level == V4L2_MPEG_VIDEO_VP9_LEVEL_6_0)
+					level = 11;
+				else if (level == V4L2_MPEG_VIDEO_VP9_LEVEL_6_1)
+					level = 12;
+				else
+					level = 0;
+			}
 			ctr->level = level;
 		}
 		ctrl->val = ctr->level;
@@ -201,6 +223,11 @@ static const struct v4l2_ctrl_ops vdec_ctrl_ops = {
 static void vdec_msm_ctrl_init(struct venus_inst *inst)
 {
 	static const char * const output_order[] = { "Display Order", "Decode Order", NULL };
+	static const char * const vp9_profile[] = { "Unused", "0", "2_10", NULL };
+	static const char * const vp9_level[] = {
+		"Unused", "1.0", "1.1", "2.0", "2.1", "3.0", "3.1",
+		"4.0", "4.1", "5.0", "5.1", "6.0", "6.1", NULL
+	};
 	static const struct v4l2_ctrl_config controls[] = {
 		{ .id = VIDC_MSM_CID_OUTPUT_ORDER, .name = "Output Order",
 		  .type = V4L2_CTRL_TYPE_MENU, .max = 1, .qmenu = output_order },
@@ -227,6 +254,12 @@ static void vdec_msm_ctrl_init(struct venus_inst *inst)
 		  .flags = V4L2_CTRL_FLAG_VOLATILE },
 		VIDC_MSM_CTRL(VIDC_MSM_CID_VP8_PROFILE_LEVEL, "VP8 Profile Level",
 			      V4L2_CTRL_TYPE_INTEGER, 0, 4, 0),
+		{ .id = VIDC_MSM_CID_VP9_PROFILE, .name = "VP9 Profile",
+		  .type = V4L2_CTRL_TYPE_MENU, .max = 2, .def = 1,
+		  .qmenu = vp9_profile, .flags = V4L2_CTRL_FLAG_VOLATILE },
+		{ .id = VIDC_MSM_CID_VP9_LEVEL, .name = "VP9 Level",
+		  .type = V4L2_CTRL_TYPE_MENU, .max = 12, .def = 12,
+		  .qmenu = vp9_level, .flags = V4L2_CTRL_FLAG_VOLATILE },
 		{ .id = VIDC_MSM_CID_SECURE, .name = "Secure Mode",
 		  .type = V4L2_CTRL_TYPE_BUTTON },
 	};
@@ -251,7 +284,7 @@ int vdec_ctrl_init(struct venus_inst *inst)
 	struct v4l2_ctrl *ctrl;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 24);
+	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 32);
 	if (ret)
 		return ret;
 
