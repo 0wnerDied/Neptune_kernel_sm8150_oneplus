@@ -28,6 +28,7 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_VP9_PROFILE:
 	case VIDC_MSM_CID_HEVC_PROFILE:
 	case VIDC_MSM_CID_VP9_PROFILE:
+	case VIDC_MSM_CID_MPEG2_PROFILE:
 		ctr->profile = ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
@@ -36,6 +37,7 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	case VIDC_MSM_CID_HEVC_TIER_LEVEL:
 	case VIDC_MSM_CID_VP8_PROFILE_LEVEL:
 	case VIDC_MSM_CID_VP9_LEVEL:
+	case VIDC_MSM_CID_MPEG2_LEVEL:
 		ctr->level = ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY:
@@ -146,6 +148,7 @@ static int vdec_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_VP9_PROFILE:
 	case VIDC_MSM_CID_HEVC_PROFILE:
 	case VIDC_MSM_CID_VP9_PROFILE:
+	case VIDC_MSM_CID_MPEG2_PROFILE:
 		ret = venus_helper_get_profile_level(inst, &profile, &level);
 		if (!ret) {
 			if (ctrl->id == VIDC_MSM_CID_HEVC_PROFILE) {
@@ -162,6 +165,13 @@ static int vdec_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 					profile = 2;
 				else
 					profile = 0;
+			} else if (ctrl->id == VIDC_MSM_CID_MPEG2_PROFILE) {
+				if (profile == V4L2_MPEG_VIDEO_MPEG2_PROFILE_MAIN)
+					profile = 1;
+				else if (profile == V4L2_MPEG_VIDEO_MPEG2_PROFILE_HIGH)
+					profile = 2;
+				else
+					profile = 0;
 			}
 			ctr->profile = profile;
 		}
@@ -172,6 +182,7 @@ static int vdec_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_VP9_LEVEL:
 	case VIDC_MSM_CID_HEVC_TIER_LEVEL:
 	case VIDC_MSM_CID_VP9_LEVEL:
+	case VIDC_MSM_CID_MPEG2_LEVEL:
 		ret = venus_helper_get_profile_level(inst, &profile, &level);
 		if (!ret) {
 			if (ctrl->id == VIDC_MSM_CID_HEVC_TIER_LEVEL) {
@@ -184,6 +195,14 @@ static int vdec_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 					level = 11;
 				else if (level == V4L2_MPEG_VIDEO_VP9_LEVEL_6_1)
 					level = 12;
+				else
+					level = 0;
+			} else if (ctrl->id == VIDC_MSM_CID_MPEG2_LEVEL) {
+				if (level == V4L2_MPEG_VIDEO_MPEG2_LEVEL_MAIN)
+					level = 1;
+				else if (level == V4L2_MPEG_VIDEO_MPEG2_LEVEL_HIGH ||
+					 level == V4L2_MPEG_VIDEO_MPEG2_LEVEL_HIGH_1440)
+					level = 2;
 				else
 					level = 0;
 			}
@@ -228,6 +247,8 @@ static void vdec_msm_ctrl_init(struct venus_inst *inst)
 		"Unused", "1.0", "1.1", "2.0", "2.1", "3.0", "3.1",
 		"4.0", "4.1", "5.0", "5.1", "6.0", "6.1", NULL
 	};
+	static const char * const mpeg2_profile[] = { "Simple", "Main", "High", NULL };
+	static const char * const mpeg2_level[] = { "0", "1", "2", "3", NULL };
 	static const struct v4l2_ctrl_config controls[] = {
 		{ .id = VIDC_MSM_CID_OUTPUT_ORDER, .name = "Output Order",
 		  .type = V4L2_CTRL_TYPE_MENU, .max = 1, .qmenu = output_order },
@@ -260,6 +281,12 @@ static void vdec_msm_ctrl_init(struct venus_inst *inst)
 		{ .id = VIDC_MSM_CID_VP9_LEVEL, .name = "VP9 Level",
 		  .type = V4L2_CTRL_TYPE_MENU, .max = 12, .def = 12,
 		  .qmenu = vp9_level, .flags = V4L2_CTRL_FLAG_VOLATILE },
+		{ .id = VIDC_MSM_CID_MPEG2_PROFILE, .name = "MPEG2 Profile",
+		  .type = V4L2_CTRL_TYPE_MENU, .max = 2,
+		  .qmenu = mpeg2_profile, .flags = V4L2_CTRL_FLAG_VOLATILE },
+		{ .id = VIDC_MSM_CID_MPEG2_LEVEL, .name = "MPEG2 Level",
+		  .type = V4L2_CTRL_TYPE_MENU, .max = 3,
+		  .qmenu = mpeg2_level, .flags = V4L2_CTRL_FLAG_VOLATILE },
 		{ .id = VIDC_MSM_CID_SECURE, .name = "Secure Mode",
 		  .type = V4L2_CTRL_TYPE_BUTTON },
 	};

@@ -1932,6 +1932,17 @@ static void vdec_msm_event_change(struct venus_inst *inst, const struct hfi_even
 			profile = 2;
 		level = pl.level ? min_t(u32, ilog2(pl.level) + 1, 12) : 0;
 		break;
+	case HFI_VIDEO_CODEC_MPEG2:
+		if (pl.profile == HFI_MPEG2_PROFILE_MAIN)
+			profile = 1;
+		else if (pl.profile == HFI_MPEG2_PROFILE_HIGH)
+			profile = 2;
+		if (pl.level == HFI_MPEG2_LEVEL_ML)
+			level = 1;
+		else if (pl.level == HFI_MPEG2_LEVEL_H14 ||
+			 pl.level == HFI_MPEG2_LEVEL_HL)
+			level = 2;
+		break;
 	}
 
 	settings[9] = profile;
