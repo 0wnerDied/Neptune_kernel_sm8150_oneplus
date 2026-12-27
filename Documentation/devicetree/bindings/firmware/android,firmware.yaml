@@ -71,6 +71,9 @@ properties:
 
 required:
   - compatible
-  - fstab
+
+anyOf:
+  - required: [fstab]
+  - required: [vbmeta]
 
 additionalProperties: false
