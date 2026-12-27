@@ -67,7 +67,7 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&touch_irq_state>, <&touch_reset_state>;
 
-		firmware-name = "tp/FW_18857_S3706.img";
+		firmware-name = "tp/18857/FW_S3706_SAMSUNG_FAE.img";
 		panel = <&guacamole_panel>;
 		oneplus,fingerprint = <&goodix_fp>;
 		wakeup-source;
