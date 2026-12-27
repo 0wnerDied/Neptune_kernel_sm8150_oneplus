@@ -1263,6 +1263,18 @@ properties:
 
   # Board compatibles go above
 
+  oplus,dtsi_no:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Hardware project selected by the OxygenOS bootloader.
+    enum: [18821, 18857]
+
+  oplus,pcb_range:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Inclusive PCB revision bounds used for board selection.
+    items:
+      - enum: [0, 12]
+      - const: 55
+
   qcom,msm-id:
     $ref: /schemas/types.yaml#/definitions/uint32-matrix
     minItems: 1
@@ -1328,6 +1340,22 @@ properties:
       The property is deprecated.
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: oneplus,sm8150
+    then:
+      dependencies:
+        oplus,dtsi_no:
+          - oplus,pcb_range
+        oplus,pcb_range:
+          - oplus,dtsi_no
+    else:
+      properties:
+        oplus,dtsi_no: false
+        oplus,pcb_range: false
+
   # Explicit allow-list for older SoCs. The legacy properties are not allowed
   # on newer SoCs.
   - if:
