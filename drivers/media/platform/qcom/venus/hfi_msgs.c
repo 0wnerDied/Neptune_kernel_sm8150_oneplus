@@ -862,12 +862,16 @@ u32 hfi_process_msg_packet(struct venus_core *core, struct hfi_pkt_hdr *hdr)
 		struct hfi_session_pkt *pkt;
 
 		pkt = (struct hfi_session_pkt *)hdr;
-		inst = to_instance(core, pkt->shdr.session_id);
-
-		if (!inst)
-			dev_warn(dev, "no valid instance(pkt session_id:%x, pkt:%x)\n",
-				 pkt->shdr.session_id,
-				 handler ? handler->pkt : 0);
+		if (hdr->pkt_type == HFI_MSG_EVENT_NOTIFY &&
+		    !pkt->shdr.session_id) {
+			inst = NULL;
+		} else {
+			inst = to_instance(core, pkt->shdr.session_id);
+			if (!inst)
+				dev_warn(dev, "no valid instance(pkt session_id:%x, pkt:%x)\n",
+					 pkt->shdr.session_id,
+					 handler ? handler->pkt : 0);
+		}
 
 		/*
 		 * Event of type HFI_EVENT_SYS_ERROR will not have any session
