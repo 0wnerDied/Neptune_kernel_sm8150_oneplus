@@ -842,7 +842,7 @@ __poll_t venus_msm_poll(struct file *file, struct poll_table_struct *wait)
 	struct venus_inst *inst = container_of(fh, struct venus_inst, fh);
 	struct v4l2_m2m_ctx *m2m_ctx = fh->m2m_ctx;
 	struct vb2_queue *src_q, *dst_q;
-	__poll_t req_events, rc = 0;
+	__poll_t rc = 0;
 	unsigned long flags;
 
 	if (!inst->core->msm_vidc)
@@ -853,30 +853,25 @@ __poll_t venus_msm_poll(struct file *file, struct poll_table_struct *wait)
 
 	src_q = v4l2_m2m_get_src_vq(m2m_ctx);
 	dst_q = v4l2_m2m_get_dst_vq(m2m_ctx);
-	req_events = poll_requested_events(wait);
 
 	poll_wait(file, &src_q->done_wq, wait);
 	poll_wait(file, &dst_q->done_wq, wait);
 	poll_wait(file, &fh->wait, wait);
 
-	if (req_events & (EPOLLOUT | EPOLLWRNORM | EPOLLIN | EPOLLRDNORM)) {
-		if (src_q->error && dst_q->error) {
-			rc |= EPOLLERR;
-		} else {
-			spin_lock_irqsave(&src_q->done_lock, flags);
-			if (!list_empty(&src_q->done_list))
-				rc |= EPOLLOUT | EPOLLWRNORM;
-			spin_unlock_irqrestore(&src_q->done_lock, flags);
-
-			spin_lock_irqsave(&dst_q->done_lock, flags);
-			if (!list_empty(&dst_q->done_list) || dst_q->last_buffer_dequeued)
-				rc |= EPOLLIN | EPOLLRDNORM;
-			spin_unlock_irqrestore(&dst_q->done_lock, flags);
-		}
-	}
-
 	if (v4l2_event_pending(fh))
 		rc |= EPOLLPRI;
+
+	spin_lock_irqsave(&dst_q->done_lock, flags);
+	if (dst_q->streaming && !dst_q->error && !dst_q->last_buffer_dequeued &&
+	    !list_empty(&dst_q->done_list))
+		rc |= EPOLLIN | EPOLLRDNORM;
+	spin_unlock_irqrestore(&dst_q->done_lock, flags);
+
+	spin_lock_irqsave(&src_q->done_lock, flags);
+	if (src_q->streaming && !src_q->error && !src_q->last_buffer_dequeued &&
+	    !list_empty(&src_q->done_list))
+		rc |= EPOLLOUT | EPOLLWRNORM;
+	spin_unlock_irqrestore(&src_q->done_lock, flags);
 
 	if (m2m_ctx->q_lock)
 		mutex_unlock(m2m_ctx->q_lock);
