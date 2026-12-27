@@ -39,7 +39,11 @@
 };
 
 &spmi_bus {
-	pmic@2 {
+#ifdef SM8150_ANDROID_SOC_PATH
+	pm8150b_2: qcom,pm8150b@2 {
+#else
+	pm8150b_2: pmic@2 {
+#endif
 		compatible = "qcom,pm8150b", "qcom,spmi-pmic";
 		reg = <0x2 SPMI_USID>;
 		#address-cells = <1>;
