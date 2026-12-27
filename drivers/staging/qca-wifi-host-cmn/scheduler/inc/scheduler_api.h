@@ -55,42 +55,7 @@ typedef enum {
 	SYS_MSG_ID_UMAC_STOP,
 } SYS_MSG_ID;
 
-/**
- * struct scheduler_msg: scheduler message structure
- * @type: message type
- * @reserved: reserved field
- * @bodyval: message body val
- * @bodyptr: message body pointer based on the type either a bodyptr pointer
- *     into memory or bodyval as a 32 bit data is used. bodyptr is always a
- *     freeable pointer, one should always make sure that bodyptr is always
- *     freeable.
- * Messages should use either bodyptr or bodyval; not both !!!
- * @callback: callback to be called by scheduler thread once message is posted
- *   and scheduler thread has started processing the message.
- * @flush_callback: flush callback which will be invoked during driver unload
- *   such that component can release the ref count of common global objects
- *   like PSOC, PDEV, VDEV and PEER. A component needs to populate flush
- *   callback in message body pointer for those messages which have taken ref
- *   count for above mentioned common objects.
- * @node: list node for queue membership
- * @queue_id: Id of the queue the message was added to
- * @queue_depth: depth of the queue when the message was queued
- * @queued_at_us: timestamp when the message was queued in microseconds
- */
-struct scheduler_msg {
-	uint16_t type;
-	uint16_t reserved;
-	uint32_t bodyval;
-	void *bodyptr;
-	void *callback;
-	void *flush_callback;
-	qdf_list_node_t node;
-#ifdef WLAN_SCHED_HISTORY_SIZE
-	QDF_MODULE_ID queue_id;
-	uint32_t queue_depth;
-	uint64_t queued_at_us;
-#endif /* WLAN_SCHED_HISTORY_SIZE */
-};
+struct scheduler_msg;
 
 typedef QDF_STATUS (*scheduler_msg_process_fn_t) (struct scheduler_msg  *msg);
 typedef void (*hdd_suspend_callback)(void);
@@ -151,6 +116,43 @@ QDF_STATUS scheduler_register_module(QDF_MODULE_ID qid,
  * Return: QDF status
  */
 QDF_STATUS scheduler_deregister_module(QDF_MODULE_ID qid);
+
+/**
+ * struct scheduler_msg - scheduler message structure
+ * @type: message type
+ * @reserved: reserved field
+ * @bodyval: message body val
+ * @bodyptr: message body pointer based on the type either a bodyptr pointer
+ *     into memory or bodyval as a 32 bit data is used. bodyptr is always a
+ *     freeable pointer, one should always make sure that bodyptr is always
+ *     freeable.
+ * Messages should use either bodyptr or bodyval; not both.
+ * @callback: callback to be called by scheduler thread once message is posted
+ *   and scheduler thread has started processing the message.
+ * @flush_callback: flush callback which will be invoked during driver unload
+ *   such that component can release the ref count of common global objects
+ *   like PSOC, PDEV, VDEV and PEER. A component needs to populate flush
+ *   callback in message body pointer for those messages which have taken ref
+ *   count for above mentioned common objects.
+ * @node: list node for queue membership
+ * @queue_id: Id of the queue the message was added to
+ * @queue_depth: depth of the queue when the message was queued
+ * @queued_at_us: timestamp when the message was queued in microseconds
+ */
+struct scheduler_msg {
+	u16 type;
+	u16 reserved;
+	u32 bodyval;
+	void *bodyptr;
+	void *callback;
+	scheduler_msg_process_fn_t flush_callback;
+	qdf_list_node_t node;
+#ifdef WLAN_SCHED_HISTORY_SIZE
+	QDF_MODULE_ID queue_id;
+	u32 queue_depth;
+	u64 queued_at_us;
+#endif /* WLAN_SCHED_HISTORY_SIZE */
+};
 
 /**
  * scheduler_post_msg_by_priority() - post messages by priority
