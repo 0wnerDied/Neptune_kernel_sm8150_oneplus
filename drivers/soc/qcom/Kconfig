@@ -282,6 +282,17 @@ config QCOM_SPM
 	  to manage cores, L2 low power modes and to configure the internal
 	  Adaptive Voltage Scaler parameters, where supported.
 
+config QCOM_SM8150_HW_AUDIT
+	bool "Qualcomm SM8150 hardware state snapshot audit driver"
+	depends on ARM64 && ARCH_QCOM && DEBUG_FS
+	depends on QCOM_COMMAND_DB && QCOM_RPMH && QCOM_SMEM && SPMI
+	help
+	  Read-only four-plane hardware state snapshot driver for Qualcomm
+	  SM8150 platforms. Exposes on-demand live, s2idle, unplugged standby,
+	  and modem SSR hardware register snapshots under debugfs using a
+	  mechanically verified XPU, Stage-2, and clock-gate whitelist with
+	  zero runtime overhead when disarmed.
+
 config QCOM_STATS
 	tristate "Qualcomm Sleep stats driver"
 	depends on SYSFS || DEBUG_FS || COMPILE_TEST

@@ -20475,6 +20475,7 @@ S:	Maintained
 F:	Documentation/ABI/testing/sysfs-pwr-on-off-reason
 F:	drivers/soc/qcom/oneplus-rq-stats.c
 F:	drivers/soc/qcom/oneplus-sm8150.c
+F:	drivers/soc/qcom/sm8150_hw_audit.c
 F:	drivers/soc/qcom/sm8150_hw_audit_tables.h
 F:	drivers/usb/gadget/function/f_cdev.c
 F:	include/linux/oneplus/sm8150.h
