@@ -410,12 +410,116 @@ int venus_helper_intbufs_free(struct venus_inst *inst)
 }
 EXPORT_SYMBOL_GPL(venus_helper_intbufs_free);
 
+static int intbufs_realloc_reuse(struct venus_inst *inst, u32 type)
+{
+	struct hfi_buffer_requirements bufreq;
+	struct hfi_buffer_desc bd;
+	struct intbuf *buf, *n;
+	unsigned int req_cnt = 0;
+	unsigned int count = 0;
+	u32 req_size = 0;
+	bool sufficient = true;
+	int ret;
+
+	ret = venus_helper_get_bufreq(inst, type, &bufreq);
+	if (!ret && bufreq.size) {
+		req_size = bufreq.size;
+		req_cnt = bufreq.count_actual;
+	}
+
+	list_for_each_entry(buf, &inst->internalbufs, list) {
+		if (buf->type != type)
+			continue;
+		count++;
+		if (buf->size < req_size)
+			sufficient = false;
+	}
+
+	if (sufficient && count == req_cnt) {
+		if (!count)
+			return 0;
+
+		list_for_each_entry(buf, &inst->internalbufs, list) {
+			if (buf->type != type)
+				continue;
+
+			memset(&bd, 0, sizeof(bd));
+			bd.buffer_size = buf->size;
+			bd.buffer_type = buf->type;
+			bd.num_buffers = 1;
+			bd.device_addr = buf->da;
+			bd.response_required = true;
+
+			ret = hfi_session_unset_buffers(inst, &bd);
+			if (ret && buf->secure)
+				return ret;
+		}
+
+		list_for_each_entry(buf, &inst->internalbufs, list) {
+			if (buf->type != type)
+				continue;
+
+			memset(&bd, 0, sizeof(bd));
+			bd.buffer_size = buf->size;
+			bd.buffer_type = buf->type;
+			bd.num_buffers = 1;
+			bd.device_addr = buf->da;
+
+			ret = hfi_session_set_buffers(inst, &bd);
+			if (ret)
+				return ret;
+		}
+
+		return 0;
+	}
+
+	list_for_each_entry_safe(buf, n, &inst->internalbufs, list) {
+		if (buf->type != type)
+			continue;
+
+		memset(&bd, 0, sizeof(bd));
+		bd.buffer_size = buf->size;
+		bd.buffer_type = buf->type;
+		bd.num_buffers = 1;
+		bd.device_addr = buf->da;
+		bd.response_required = true;
+
+		ret = hfi_session_unset_buffers(inst, &bd);
+		if (ret && buf->secure)
+			return ret;
+
+		free_internal_buf(inst, buf);
+		list_del_init(&buf->list);
+		kfree(buf);
+	}
+
+	if (!req_size)
+		return 0;
+
+	return intbufs_set_buffer(inst, type);
+}
+
 int venus_helper_intbufs_realloc(struct venus_inst *inst)
 {
 	enum hfi_version ver = inst->core->res->hfi_version;
 	struct hfi_buffer_desc bd;
 	struct intbuf *buf, *n;
 	int ret;
+
+	if (inst->core->msm_vidc) {
+		ret = intbufs_realloc_reuse(inst,
+					    HFI_BUFFER_INTERNAL_SCRATCH(ver));
+		if (ret)
+			return ret;
+
+		ret = intbufs_realloc_reuse(inst,
+					    HFI_BUFFER_INTERNAL_SCRATCH_1(ver));
+		if (ret)
+			return ret;
+
+		return intbufs_realloc_reuse(inst,
+					     HFI_BUFFER_INTERNAL_SCRATCH_2(ver));
+	}
 
 	list_for_each_entry_safe(buf, n, &inst->internalbufs, list) {
 		if (buf->type == HFI_BUFFER_INTERNAL_PERSIST ||

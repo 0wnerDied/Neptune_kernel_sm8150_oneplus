@@ -473,6 +473,8 @@ enum venus_inst_modes {
  * @streamon_out: stream on flag for output queue
  * @width:	current capture width
  * @height:	current capture height
+ * @reconfig_width:	staged msm_vidc reconfiguration width
+ * @reconfig_height:	staged msm_vidc reconfiguration height
  * @crop:	current crop rectangle
  * @fw_min_cnt:	 firmware minimum buffer count
  * @out_width:	current output width
@@ -558,6 +560,8 @@ struct venus_inst {
 	unsigned int streamon_cap, streamon_out;
 	u32 width;
 	u32 height;
+	u32 reconfig_width;
+	u32 reconfig_height;
 	struct v4l2_rect crop;
 	u32 fw_min_cnt;
 	u32 out_width;

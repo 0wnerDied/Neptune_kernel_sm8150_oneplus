@@ -315,15 +315,27 @@ static int vdec_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	pixmp->pixelformat = fmt->pixfmt;
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-		pixmp->width = inst->width;
-		pixmp->height = inst->height;
+		if (inst->core->msm_vidc && inst->reconfig &&
+		    inst->reconfig_width && inst->reconfig_height) {
+			pixmp->width = inst->reconfig_width;
+			pixmp->height = inst->reconfig_height;
+		} else {
+			pixmp->width = inst->width;
+			pixmp->height = inst->height;
+		}
 		pixmp->colorspace = inst->colorspace;
 		pixmp->ycbcr_enc = inst->ycbcr_enc;
 		pixmp->quantization = inst->quantization;
 		pixmp->xfer_func = inst->xfer_func;
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-		pixmp->width = inst->out_width;
-		pixmp->height = inst->out_height;
+		if (inst->core->msm_vidc && inst->reconfig &&
+		    inst->reconfig_width && inst->reconfig_height) {
+			pixmp->width = inst->reconfig_width;
+			pixmp->height = inst->reconfig_height;
+		} else {
+			pixmp->width = inst->out_width;
+			pixmp->height = inst->out_height;
+		}
 	}
 
 	vdec_try_fmt_common(inst, f);
@@ -394,17 +406,33 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 
 	inst->width = format.fmt.pix_mp.width;
 	inst->height = format.fmt.pix_mp.height;
-	inst->crop.top = 0;
-	inst->crop.left = 0;
-	inst->crop.width = inst->width;
-	inst->crop.height = inst->height;
+	if (!(inst->core->msm_vidc && inst->reconfig &&
+	      inst->crop.width && inst->crop.height &&
+	      inst->crop.left + inst->crop.width <= inst->width &&
+	      inst->crop.top + inst->crop.height <= inst->height)) {
+		inst->crop.top = 0;
+		inst->crop.left = 0;
+		inst->crop.width = inst->width;
+		inst->crop.height = inst->height;
+	}
 
-	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		inst->fmt_out = fmt;
-	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		u32 cap_sz = venus_helper_get_framesz(inst, fmt->pixfmt,
+						      orig_pixmp.width,
+						      orig_pixmp.height);
+
 		inst->fmt_cap = fmt;
-		inst->output2_buf_size =
-			venus_helper_get_framesz(inst, fmt->pixfmt, orig_pixmp.width, orig_pixmp.height);
+		if (inst->core->msm_vidc && inst->reconfig) {
+			inst->reconfig_width = inst->width;
+			inst->reconfig_height = inst->height;
+		}
+		if (inst->core->msm_vidc &&
+		    inst->opb_buftype == HFI_BUFFER_OUTPUT)
+			inst->output_buf_size = cap_sz;
+		else
+			inst->output2_buf_size = cap_sz;
 	}
 
 	return venus_msm_restore_format(file, fh, q, restore_count);
@@ -812,9 +840,11 @@ static int vdec_output_conf(struct venus_inst *inst)
 	u32 ptype;
 	int ret;
 
-	ret = venus_helper_set_work_mode(inst);
-	if (ret)
-		return ret;
+	if (!(core->msm_vidc && inst->state == INST_START)) {
+		ret = venus_helper_set_work_mode(inst);
+		if (ret)
+			return ret;
+	}
 
 	if (core->res->hfi_version == HFI_VERSION_1XX) {
 		ptype = HFI_PROPERTY_PARAM_VDEC_CONTINUE_DATA_TRANSFER;
@@ -866,9 +896,12 @@ static int vdec_output_conf(struct venus_inst *inst)
 		if (ret)
 			return ret;
 
-		ret = venus_helper_set_output_resolution(inst, width, height, HFI_BUFFER_OUTPUT);
-		if (ret)
-			return ret;
+		if (inst->state != INST_START) {
+			ret = venus_helper_set_output_resolution(inst, width, height,
+								 HFI_BUFFER_OUTPUT);
+			if (ret)
+				return ret;
+		}
 	}
 
 	ret = venus_helper_set_raw_format(inst, inst->opb_fmt,
@@ -945,9 +978,11 @@ static int vdec_output_conf(struct venus_inst *inst)
 		}
 	}
 
-	ret = venus_helper_set_dyn_bufmode(inst);
-	if (ret)
-		return ret;
+	if (!(core->msm_vidc && inst->state == INST_START)) {
+		ret = venus_helper_set_dyn_bufmode(inst);
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }
@@ -1231,6 +1266,14 @@ static int vdec_start_capture(struct venus_inst *inst)
 		return 0;
 
 reconfigure:
+	if (inst->core->msm_vidc && inst->reconfig &&
+	    inst->reconfig_width && inst->reconfig_height) {
+		inst->width = inst->reconfig_width;
+		inst->height = inst->reconfig_height;
+		inst->out_width = inst->reconfig_width;
+		inst->out_height = inst->reconfig_height;
+	}
+
 	ret = vdec_output_conf(inst);
 	if (ret)
 		goto err;
@@ -1251,9 +1294,11 @@ reconfigure:
 	if (ret)
 		goto err;
 
-	ret = hfi_session_continue(inst);
-	if (ret)
-		goto free_dpb_bufs;
+	if (!inst->core->msm_vidc || inst->reconfig) {
+		ret = hfi_session_continue(inst);
+		if (ret)
+			goto free_dpb_bufs;
+	}
 
 	ret = venus_helper_queue_dpb_bufs(inst);
 	if (ret)
@@ -1271,6 +1316,8 @@ reconfigure:
 	inst->streamon_cap = 1;
 	inst->sequence_cap = 0;
 	inst->reconfig = false;
+	inst->reconfig_width = 0;
+	inst->reconfig_height = 0;
 	inst->drain_active = false;
 
 	return 0;
@@ -1310,11 +1357,29 @@ static int vdec_msm_continue(struct venus_inst *inst)
 		}
 	} else if (inst->streamon_cap && (inst->codec_state == VENUS_DEC_STATE_DECODING ||
 					  inst->codec_state == VENUS_DEC_STATE_DRAIN)) {
+		u32 prev_w = inst->width;
+		u32 prev_h = inst->height;
+		u32 prev_ow = inst->out_width;
+		u32 prev_oh = inst->out_height;
+
+		if (inst->reconfig_width && inst->reconfig_height) {
+			inst->width = inst->reconfig_width;
+			inst->height = inst->reconfig_height;
+			inst->out_width = inst->reconfig_width;
+			inst->out_height = inst->reconfig_height;
+		}
 		ret = hfi_session_continue(inst);
 		if (!ret) {
 			venus_helper_queue_dpb_bufs(inst);
 			venus_helper_process_initial_cap_bufs(inst);
 			inst->reconfig = false;
+			inst->reconfig_width = 0;
+			inst->reconfig_height = 0;
+		} else {
+			inst->width = prev_w;
+			inst->height = prev_h;
+			inst->out_width = prev_ow;
+			inst->out_height = prev_oh;
 		}
 	} else {
 		ret = -EINVAL;
@@ -1366,6 +1431,8 @@ static int vdec_start_output(struct venus_inst *inst)
 	venus_helper_init_instance(inst);
 	inst->sequence_out = 0;
 	inst->reconfig = false;
+	inst->reconfig_width = 0;
+	inst->reconfig_height = 0;
 	inst->next_buf_last = false;
 
 	ret = vdec_set_properties(inst);
@@ -1828,8 +1895,15 @@ static void vdec_event_change(struct venus_inst *inst,
 
 	vdec_try_fmt_common(inst, &format);
 
-	inst->width = format.fmt.pix_mp.width;
-	inst->height = format.fmt.pix_mp.height;
+	if (inst->core->msm_vidc) {
+		inst->reconfig_width = format.fmt.pix_mp.width;
+		inst->reconfig_height = format.fmt.pix_mp.height;
+	} else {
+		inst->width = format.fmt.pix_mp.width;
+		inst->height = format.fmt.pix_mp.height;
+		inst->out_width = ev_data->width;
+		inst->out_height = ev_data->height;
+	}
 	/*
 	 * Some versions of the firmware do not report crop information for
 	 * all codecs. For these cases, set the crop to the coded resolution.
@@ -1849,10 +1923,7 @@ static void vdec_event_change(struct venus_inst *inst,
 	inst->fw_min_cnt = ev_data->buf_count;
 	/* overwriting this to 11 for vp9 due to fw bug */
 	if (inst->hfi_codec == HFI_VIDEO_CODEC_VP9)
-		inst->fw_min_cnt = 11;
-
-	inst->out_width = ev_data->width;
-	inst->out_height = ev_data->height;
+		inst->fw_min_cnt = max_t(u32, inst->fw_min_cnt, 11);
 
 	if (inst->core->msm_vidc) {
 		bool ten_bit = vdec_msm_ten_bit(ev_data->bit_depth);
