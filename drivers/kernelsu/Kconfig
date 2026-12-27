@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menu "KernelSU"
+
+config KSU
+	bool "KernelSU in-kernel root subsystem"
+	depends on EXT4_FS && SECURITY_SELINUX && SECCOMP_FILTER
+	help
+	  Enable kernel-level root privilege management, SELinux policy
+	  patching, and per-application profile enforcement for Android.
+	  This port integrates static manual hooks into core VFS, execve,
+	  input, setresuid, and reboot paths without kprobes or runtime
+	  kernel text patching.
+
+config KSU_DEBUG
+	bool "KernelSU debug mode"
+	depends on KSU
+	help
+	  Enable verbose KernelSU diagnostic logging during early boot and
+	  supercall dispatch, and allow UID 2000 (Android shell) root
+	  escalation unconditionally without an explicit allowlist entry.
+	  Leave disabled on production builds.
+
+config KSU_DISABLE_MANAGER
+	bool "Disable KernelSU manager APK tracker"
+	depends on KSU
+	help
+	  Disable automatic filesystem scanning and signature verification
+	  for the KernelSU manager application APK at boot. Enable this
+	  only when managing allowlist policies exclusively through pre-seeded
+	  files or ksud tooling without a GUI manager.
+
+config KSU_DISABLE_POLICY
+	bool "Disable KernelSU per-app policy profiles"
+	depends on KSU
+	help
+	  Disable storage and lookup of custom per-application root and
+	  non-root profiles in KernelSU. When enabled, all applications fall
+	  back to default profile templates and custom per-UID capability
+	  overrides are unavailable.
+
+endmenu

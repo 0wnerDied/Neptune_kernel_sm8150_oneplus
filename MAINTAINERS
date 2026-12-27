@@ -14447,6 +14447,11 @@ F:	arch/x86/kvm/*/
 F:	tools/testing/selftests/kvm/*/x86/
 F:	tools/testing/selftests/kvm/x86/
 
+KERNELSU IN-KERNEL ROOT SUBSYSTEM
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	drivers/kernelsu/
+
 KERNFS
 M:	Greg Kroah-Hartman <gregkh@linuxfoundation.org>
 M:	Tejun Heo <tj@kernel.org>

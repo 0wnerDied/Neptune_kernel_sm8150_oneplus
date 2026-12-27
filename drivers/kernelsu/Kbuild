@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-$(CONFIG_KSU) += kernelsu.o
+
+kernelsu-y := \
+	core/init.o \
+	feature/adb_root.o \
+	feature/kernel_umount.o \
+	feature/shell_su_adb_only.o \
+	feature/sucompat.o \
+	feature/sulog.o \
+	hook/manual_hook.o \
+	hook/setuid_hook.o \
+	hook/tp_marker.o \
+	infra/event_queue.o \
+	infra/file_wrapper.o \
+	infra/seccomp_cache.o \
+	infra/su_mount_ns.o \
+	policy/allowlist.o \
+	policy/app_profile.o \
+	policy/feature.o \
+	policy/uid_policy.o \
+	runtime/boot_event.o \
+	runtime/ksud_integration.o \
+	selinux/inode.o \
+	selinux/rules.o \
+	selinux/selinux.o \
+	selinux/sepolicy.o \
+	sulog/event.o \
+	sulog/fd.o \
+	supercall/dispatch.o \
+	supercall/perm.o \
+	supercall/supercall.o
+
+ifneq ($(CONFIG_KSU_DISABLE_MANAGER),y)
+kernelsu-y += \
+	manager/apk_sign.o \
+	manager/pkg_observer.o \
+	manager/throne_tracker.o
+endif
+
+genhdrs := flask.h av_permissions.h
+hostprogs := selinux/genheaders
+HOSTCFLAGS_selinux/genheaders.o := -I$(srctree)/security/selinux/include
+
+quiet_cmd_ksu_genhdrs = GEN     $(addprefix $(obj)/,$(genhdrs))
+      cmd_ksu_genhdrs = $< $(addprefix $(obj)/,$(genhdrs))
+
+targets += $(genhdrs)
+$(obj)/flask.h: $(obj)/selinux/genheaders FORCE
+	$(call if_changed,ksu_genhdrs)
+
+$(addprefix $(obj)/,$(kernelsu-y)): $(obj)/flask.h
+
+ifeq ($(filter /%,$(src)),)
+KSU_KERNEL_DIR := $(srctree)/$(src)
+else
+KSU_KERNEL_DIR := $(src)
+endif
+ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include
+ccflags-y += -I$(srctree)/security/selinux -I$(srctree)/security/selinux/include
+ccflags-y += -I$(obj) -include $(srctree)/include/uapi/asm-generic/errno.h
+
+KSU_VERSION ?= 32767
+KSU_PACKAGE_NAME ?= me.weishu.kernelsu
+KSU_EXPECTED_SIZE ?= 0x033b
+KSU_EXPECTED_HASH ?= c371061b19d8c7d7d6133c6a9bafe198fa944e50c1b31c9d8daa8d7f1fc2d2d6
+
+ccflags-y += -DKSU_VERSION=$(KSU_VERSION)
+ccflags-y += -DKSU_NO_PREINIT
+ccflags-y += -DKSU_IS_PR_BUILD=0
+ccflags-y += -DKSU_PACKAGE_NAME=\"$(KSU_PACKAGE_NAME)\"
+ccflags-y += -DEXPECTED_SIZE=$(KSU_EXPECTED_SIZE)
+ccflags-y += -DEXPECTED_HASH=\"$(KSU_EXPECTED_HASH)\"
+ccflags-y += -Wno-declaration-after-statement
