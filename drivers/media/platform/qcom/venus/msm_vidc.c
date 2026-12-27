@@ -629,6 +629,7 @@ int venus_msm_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 	struct v4l2_plane *user_planes = buf->m.planes;
 	struct vb2_queue *vq;
 	struct vb2_buffer *vb;
+	u32 user_flags = buf->flags;
 	unsigned int i;
 	int ret;
 
@@ -668,11 +669,15 @@ int venus_msm_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 		vbuf->msm_offset = planes[0].data_offset;
 		vbuf->input_tag = planes[0].reserved[5];
 		vbuf->output_tag = planes[0].reserved[6];
+		vbuf->msm_flags = user_flags;
+		vbuf->msm_hfi_flags = 0;
 	}
 
+	buf->flags = user_flags & ~VIDC_MSM_BUF_FLAG_EXT_MASK;
 	buf->memory = V4L2_MEMORY_DMABUF;
 	buf->m.planes = planes;
 	ret = v4l2_m2m_ioctl_qbuf(file, fh, buf);
+	buf->flags = user_flags;
 	buf->m.planes = user_planes;
 	buf->memory = V4L2_MEMORY_USERPTR;
 	if (ret)
@@ -712,30 +717,35 @@ int venus_msm_dqbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 		plane->bytesused -= min(plane->bytesused, plane->data_offset);
 	}
 
-	if (vb && buf->length) {
+	if (vb) {
 		struct venus_buffer *vbuf =
 			to_venus_buffer(to_vb2_v4l2_buffer(vb));
 
-		if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
-		    V4L2_TYPE_IS_CAPTURE(buf->type)) {
-			struct v4l2_rect crop = vbuf->crop;
-			u32 width = vbuf->width;
-			u32 height = vbuf->height;
+		buf->flags = venus_msm_buffer_flags(buf->flags,
+						    vbuf->msm_hfi_flags);
+		vbuf->msm_hfi_flags = 0;
+		if (buf->length) {
+			if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
+			    V4L2_TYPE_IS_CAPTURE(buf->type)) {
+				struct v4l2_rect crop = vbuf->crop;
+				u32 width = vbuf->width;
+				u32 height = vbuf->height;
 
-			if (!width || !height) {
-				crop = inst->crop;
-				width = inst->width;
-				height = inst->height;
+				if (!width || !height) {
+					crop = inst->crop;
+					width = inst->width;
+					height = inst->height;
+				}
+				buf->m.planes[0].reserved[2] = crop.left;
+				buf->m.planes[0].reserved[3] = crop.top;
+				buf->m.planes[0].reserved[4] = crop.width;
+				buf->m.planes[0].reserved[5] = crop.height;
+				buf->m.planes[0].reserved[6] = width;
+				buf->m.planes[0].reserved[7] = height;
+			} else {
+				buf->m.planes[0].reserved[5] = vbuf->input_tag;
+				buf->m.planes[0].reserved[6] = vbuf->output_tag;
 			}
-			buf->m.planes[0].reserved[2] = crop.left;
-			buf->m.planes[0].reserved[3] = crop.top;
-			buf->m.planes[0].reserved[4] = crop.width;
-			buf->m.planes[0].reserved[5] = crop.height;
-			buf->m.planes[0].reserved[6] = width;
-			buf->m.planes[0].reserved[7] = height;
-		} else {
-			buf->m.planes[0].reserved[5] = vbuf->input_tag;
-			buf->m.planes[0].reserved[6] = vbuf->output_tag;
 		}
 	}
 
@@ -789,7 +799,10 @@ static void venus_msm_flush_queue(struct venus_inst *inst, unsigned int type)
 
 	if (type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		while ((vbuf = v4l2_m2m_src_buf_remove(inst->m2m_ctx))) {
-			to_venus_buffer(vbuf)->in_fw = false;
+			buf = to_venus_buffer(vbuf);
+			buf->in_fw = false;
+			buf->msm_flags = 0;
+			buf->msm_hfi_flags = 0;
 			vb2_set_plane_payload(&vbuf->vb2_buf, 0, 0);
 			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
 		}
@@ -798,7 +811,10 @@ static void venus_msm_flush_queue(struct venus_inst *inst, unsigned int type)
 						 queued_entry) {
 				if (vb->state != VB2_BUF_STATE_ACTIVE)
 					continue;
-				to_venus_buffer(to_vb2_v4l2_buffer(vb))->in_fw = false;
+				buf = to_venus_buffer(to_vb2_v4l2_buffer(vb));
+				buf->in_fw = false;
+				buf->msm_flags = 0;
+				buf->msm_hfi_flags = 0;
 				vb2_set_plane_payload(vb, 0, 0);
 				vb2_buffer_done(vb, VB2_BUF_STATE_DONE);
 			}
@@ -810,6 +826,8 @@ static void venus_msm_flush_queue(struct venus_inst *inst, unsigned int type)
 	while ((vbuf = v4l2_m2m_dst_buf_remove(inst->m2m_ctx))) {
 		buf = to_venus_buffer(vbuf);
 		buf->in_fw = false;
+		buf->msm_flags = 0;
+		buf->msm_hfi_flags = 0;
 		buf->width = 0;
 		buf->height = 0;
 		scoped_guard(spinlock, &inst->registeredbufs_lock) {
@@ -827,6 +845,8 @@ static void venus_msm_flush_queue(struct venus_inst *inst, unsigned int type)
 				continue;
 			buf = to_venus_buffer(to_vb2_v4l2_buffer(vb));
 			buf->in_fw = false;
+			buf->msm_flags = 0;
+			buf->msm_hfi_flags = 0;
 			buf->width = 0;
 			buf->height = 0;
 			scoped_guard(spinlock, &inst->registeredbufs_lock) {

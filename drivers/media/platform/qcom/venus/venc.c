@@ -1537,9 +1537,12 @@ static void venc_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	if (!vbuf)
 		return;
 
-	vbuf->flags = flags;
-	if (inst->core->msm_vidc)
-		vbuf->flags = venus_msm_buffer_flags(flags, hfi_flags);
+	if (inst->core->msm_vidc) {
+		vbuf->flags = flags & ~V4L2_BUF_FLAG_LAST;
+		to_venus_buffer(vbuf)->msm_hfi_flags = hfi_flags;
+	} else {
+		vbuf->flags = flags;
+	}
 
 	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		vb = &vbuf->vb2_buf;

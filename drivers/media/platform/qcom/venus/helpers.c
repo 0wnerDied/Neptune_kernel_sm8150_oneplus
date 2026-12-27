@@ -733,15 +733,15 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		fdata.filled_len = vb2_get_plane_payload(vb, 0);
 		fdata.offset = vb->planes[0].data_offset;
 
-		if (vbuf->flags & V4L2_BUF_FLAG_LAST || !fdata.filled_len)
-			fdata.flags |= HFI_BUFFERFLAG_EOS;
-
 		if (inst->core->msm_vidc) {
 			fdata.filled_len -= min(fdata.filled_len, fdata.offset);
-			if (vbuf->flags & VIDC_MSM_BUF_FLAG_EOS)
+			if (buf->msm_flags & VIDC_MSM_BUF_FLAG_EOS)
 				fdata.flags |= HFI_BUFFERFLAG_EOS;
-			if (vbuf->flags & VIDC_MSM_BUF_FLAG_CODECCONFIG)
+			if (buf->msm_flags & VIDC_MSM_BUF_FLAG_CODECCONFIG)
 				fdata.flags |= HFI_BUFFERFLAG_CODECCONFIG;
+		} else if (vbuf->flags & V4L2_BUF_FLAG_LAST ||
+			   !fdata.filled_len) {
+			fdata.flags |= HFI_BUFFERFLAG_EOS;
 		}
 
 		if (inst->session_type == VIDC_SESSION_TYPE_DEC)

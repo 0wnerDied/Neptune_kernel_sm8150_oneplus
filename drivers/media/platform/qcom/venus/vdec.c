@@ -1773,9 +1773,12 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 		return;
 	}
 
-	vbuf->flags = flags;
-	if (inst->core->msm_vidc)
-		vbuf->flags = venus_msm_buffer_flags(flags, hfi_flags);
+	if (inst->core->msm_vidc) {
+		vbuf->flags = flags & ~V4L2_BUF_FLAG_LAST;
+		to_venus_buffer(vbuf)->msm_hfi_flags = hfi_flags;
+	} else {
+		vbuf->flags = flags;
+	}
 	vbuf->field = V4L2_FIELD_NONE;
 	vb = &vbuf->vb2_buf;
 
