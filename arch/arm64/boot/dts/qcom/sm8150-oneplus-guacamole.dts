@@ -12,7 +12,9 @@
 	compatible = "oneplus,guacamole", "oneplus,sm8150", "qcom,sm8150";
 
 	qcom,msm-id = <339 0x20000>, <339 0x10000>;
-	qcom,board-id = <0 0>;
+	qcom,board-id = <8 0>;
+	oplus,dtsi_no = <18821>;
+	oplus,pcb_range = <0 55>;
 };
 
 &guacamole_charger {
