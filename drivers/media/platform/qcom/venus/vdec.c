@@ -1568,6 +1568,9 @@ static int vdec_stop_capture(struct venus_inst *inst)
 		break;
 	case VENUS_DEC_STATE_DRC:
 		ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT, true);
+		if (!ret && inst->core->msm_vidc &&
+		    inst->opb_buftype == HFI_BUFFER_OUTPUT2)
+			ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT2, true);
 		inst->codec_state = VENUS_DEC_STATE_CAPTURE_SETUP;
 		if (!ret || !inst->secure)
 			venus_helper_free_dpb_bufs(inst);

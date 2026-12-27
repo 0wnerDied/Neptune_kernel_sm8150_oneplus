@@ -782,13 +782,26 @@ EXPORT_SYMBOL_GPL(venus_msm_event);
 
 static void venus_msm_flush_queue(struct venus_inst *inst, unsigned int type)
 {
+	struct vb2_queue *q = v4l2_m2m_get_vq(inst->m2m_ctx, type);
 	struct vb2_v4l2_buffer *vbuf;
-	struct venus_buffer *buf;
+	struct venus_buffer *buf, *n;
+	struct vb2_buffer *vb, *tmp;
 
 	if (type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		while ((vbuf = v4l2_m2m_src_buf_remove(inst->m2m_ctx))) {
+			to_venus_buffer(vbuf)->in_fw = false;
 			vb2_set_plane_payload(&vbuf->vb2_buf, 0, 0);
-			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
+		}
+		if (q) {
+			list_for_each_entry_safe(vb, tmp, &q->queued_list,
+						 queued_entry) {
+				if (vb->state != VB2_BUF_STATE_ACTIVE)
+					continue;
+				to_venus_buffer(to_vb2_v4l2_buffer(vb))->in_fw = false;
+				vb2_set_plane_payload(vb, 0, 0);
+				vb2_buffer_done(vb, VB2_BUF_STATE_DONE);
+			}
 		}
 		memset(inst->tss, 0, sizeof(inst->tss));
 		return;
@@ -796,13 +809,38 @@ static void venus_msm_flush_queue(struct venus_inst *inst, unsigned int type)
 
 	while ((vbuf = v4l2_m2m_dst_buf_remove(inst->m2m_ctx))) {
 		buf = to_venus_buffer(vbuf);
+		buf->in_fw = false;
+		buf->width = 0;
+		buf->height = 0;
 		scoped_guard(spinlock, &inst->registeredbufs_lock) {
 			list_del_init(&buf->ref_list);
 			WRITE_ONCE(buf->flags, 0);
 		}
 		vb2_set_plane_payload(&vbuf->vb2_buf, 0, 0);
-		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
 	}
+
+	if (q) {
+		list_for_each_entry_safe(vb, tmp, &q->queued_list,
+					 queued_entry) {
+			if (vb->state != VB2_BUF_STATE_ACTIVE)
+				continue;
+			buf = to_venus_buffer(to_vb2_v4l2_buffer(vb));
+			buf->in_fw = false;
+			buf->width = 0;
+			buf->height = 0;
+			scoped_guard(spinlock, &inst->registeredbufs_lock) {
+				list_del_init(&buf->ref_list);
+				WRITE_ONCE(buf->flags, 0);
+			}
+			vb2_set_plane_payload(vb, 0, 0);
+			vb2_buffer_done(vb, VB2_BUF_STATE_DONE);
+		}
+		vb2_clear_last_buffer_dequeued(q);
+	}
+
+	list_for_each_entry_safe(buf, n, &inst->delayed_process, ref_list)
+		list_del_init(&buf->ref_list);
 
 	scoped_guard(spinlock, &inst->registeredbufs_lock) {
 		list_for_each_entry(buf, &inst->registeredbufs, reg_list) {
@@ -818,29 +856,38 @@ int venus_msm_flush(struct venus_inst *inst, u32 flags)
 	struct venus_core *core = inst->core;
 	struct device *dev = inst->session_type == VIDC_SESSION_TYPE_DEC ?
 			     core->dev_dec : core->dev_enc;
+	struct vb2_queue *src_q, *dst_q;
+	bool ip_flush, op_flush, flush_op2, flush_all = false;
 	bool do_hfi;
-	u32 flush_type;
+	u32 flush_type, done_flags;
 	int ret = 0;
 
-	switch (flags) {
-	case VIDC_MSM_FLUSH_OUTPUT:
-		flush_type = HFI_FLUSH_INPUT;
-		break;
-	case VIDC_MSM_FLUSH_CAPTURE:
-		flush_type = HFI_FLUSH_OUTPUT;
-		break;
-	case VIDC_MSM_FLUSH_OUTPUT | VIDC_MSM_FLUSH_CAPTURE:
-		flush_type = HFI_FLUSH_ALL;
-		break;
-	default:
+	if (!flags || (flags & ~(VIDC_MSM_FLUSH_OUTPUT | VIDC_MSM_FLUSH_CAPTURE)))
 		return -EINVAL;
+
+	ip_flush = !!(flags & VIDC_MSM_FLUSH_OUTPUT);
+	op_flush = !!(flags & VIDC_MSM_FLUSH_CAPTURE);
+	if (ip_flush) {
+		/* Iris1 does not support input-only flush; promote to flush all. */
+		flush_type = HFI_FLUSH_ALL;
+		op_flush = true;
+	} else {
+		flush_type = HFI_FLUSH_OUTPUT;
 	}
 
 	guard(mutex)(&inst->ctx_q_lock);
 
+	src_q = v4l2_m2m_get_src_vq(inst->m2m_ctx);
+	dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+
 	mutex_lock(&inst->lock);
 	inst->msm_flushing = true;
-	do_hfi = inst->state == INST_START;
+	flush_op2 = !ip_flush && inst->session_type == VIDC_SESSION_TYPE_DEC &&
+		    inst->opb_buftype == HFI_BUFFER_OUTPUT2;
+	do_hfi = inst->state == INST_START && !inst->session_error &&
+		 !test_bit(0, &core->sys_error);
+	if (inst->session_error || test_bit(0, &core->sys_error))
+		flush_all = true;
 	mutex_unlock(&inst->lock);
 
 	if (do_hfi) {
@@ -851,30 +898,52 @@ int venus_msm_flush(struct venus_inst *inst, u32 flags)
 			 * deadlock in vdec_event_change() ahead of FLUSH_DONE.
 			 */
 			ret = hfi_session_flush(inst, flush_type, true);
+			if (!ret && flush_op2)
+				ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT2, true);
 			pm_runtime_put_autosuspend(dev);
 		}
-		if (ret)
+		if (ret) {
 			dev_warn_ratelimited(dev,
 					     "msm_vidc flush failed: ret=%d sess=%u flags=0x%x state=%u codec=%u err=%u\n",
 					     ret, inst->session_type, flags,
 					     inst->state, inst->codec_state,
 					     inst->error);
+			flush_all = true;
+		}
 	}
 
 	mutex_lock(&inst->lock);
 	inst->msm_flushing = false;
-	if (!ret) {
-		if (flags & VIDC_MSM_FLUSH_OUTPUT)
-			venus_msm_flush_queue(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
-		if (flags & VIDC_MSM_FLUSH_CAPTURE)
-			venus_msm_flush_queue(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	if (ip_flush || flush_all)
+		venus_msm_flush_queue(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	if (op_flush || flush_all)
+		venus_msm_flush_queue(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	if ((ip_flush || flush_all) &&
+	    inst->session_type == VIDC_SESSION_TYPE_DEC) {
+		inst->drain_active = false;
+		if ((inst->codec_state == VENUS_DEC_STATE_DRAIN ||
+		     inst->codec_state == VENUS_DEC_STATE_STOPPED) &&
+		    inst->streamon_out && inst->streamon_cap)
+			inst->codec_state = VENUS_DEC_STATE_DECODING;
 	}
 	mutex_unlock(&inst->lock);
 
-	if (!ret)
-		venus_msm_event(inst, VIDC_MSM_EVENT_FLUSH_DONE, &flags, sizeof(flags));
+	if ((ip_flush || flush_all) && src_q && !src_q->streaming &&
+	    src_q->queued_count)
+		vb2_streamoff(src_q, src_q->type);
+	if ((op_flush || flush_all) && dst_q && !dst_q->streaming &&
+	    dst_q->queued_count)
+		vb2_streamoff(dst_q, dst_q->type);
 
-	return ret;
+	if ((op_flush || flush_all) && venus_msm_cap_active(inst))
+		venus_msm_cap_clear_rbr(inst);
+
+	done_flags = (ip_flush || flush_all) ?
+		     (VIDC_MSM_FLUSH_OUTPUT | VIDC_MSM_FLUSH_CAPTURE) : flags;
+	venus_msm_event(inst, VIDC_MSM_EVENT_FLUSH_DONE, &done_flags,
+			sizeof(done_flags));
+
+	return 0;
 }
 EXPORT_SYMBOL_GPL(venus_msm_flush);
 
