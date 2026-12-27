@@ -1756,11 +1756,6 @@ static const struct power_supply_desc smb5_pc_port_desc = {
 
 static char *smb5_oneplus_usb_consumers[] = { "pc_port" };
 
-static unsigned int smb5_dcp_icl_ua(const struct smb_chip *chip)
-{
-	return chip->is_oneplus_sm8150 ? DCP_CURRENT_UA : SMB5_DCP_ICL_UA;
-}
-
 static unsigned int smb5_panel_icl_ua(const struct smb_chip *chip)
 {
 	if (IS_REACHABLE(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC) &&
@@ -2171,8 +2166,8 @@ static int smb5_apply_charge_limits_locked(struct smb_chip *chip)
 		icl_ua = SMB5_RP3P0_ICL_UA;
 		fcc_ua = SMB5_RP3P0_ICL_UA;
 	} else if (usb_type == POWER_SUPPLY_USB_TYPE_DCP) {
-		icl_ua = smb5_dcp_icl_ua(chip);
-		fcc_ua = icl_ua;
+		icl_ua = SMB5_DCP_ICL_UA;
+		fcc_ua = SMB5_DCP_ICL_UA;
 	} else if (usb_type == POWER_SUPPLY_USB_TYPE_CDP) {
 		icl_ua = SMB5_CDP_ICL_UA;
 		fcc_ua = SMB5_CDP_ICL_UA;
@@ -2247,7 +2242,7 @@ static int smb5_pd_restore_icl(struct smb_chip *chip)
 		if (snk_stat & SMB5_SNK_RP_3P0_BIT)
 			fallback = SMB5_RP3P0_ICL_UA;
 		else if (type == POWER_SUPPLY_USB_TYPE_DCP)
-			fallback = smb5_dcp_icl_ua(chip);
+			fallback = SMB5_DCP_ICL_UA;
 		else if (type == POWER_SUPPLY_USB_TYPE_CDP)
 			fallback = SMB5_CDP_ICL_UA;
 		else if (snk_stat & SMB5_SNK_RP_1P5_BIT)
