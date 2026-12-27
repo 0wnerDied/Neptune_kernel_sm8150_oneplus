@@ -187,6 +187,11 @@ static QDF_STATUS target_if_vdev_mgr_rsp_flush_cb(struct scheduler_msg *msg)
 	return QDF_STATUS_SUCCESS;
 }
 
+static void target_if_vdev_mgr_rsp_timer_mc_cb(void *arg)
+{
+	target_if_vdev_mgr_rsp_timer_cb(arg);
+}
+
 static void
 target_if_vdev_mgr_rsp_cb_mc_ctx(void *arg)
 {
@@ -202,7 +207,7 @@ target_if_vdev_mgr_rsp_cb_mc_ctx(void *arg)
 
 	msg.type = SYS_MSG_ID_MC_TIMER;
 	msg.reserved = SYS_MSG_COOKIE;
-	msg.callback = target_if_vdev_mgr_rsp_timer_cb;
+	msg.callback = target_if_vdev_mgr_rsp_timer_mc_cb;
 	msg.bodyptr = vdev_rsp;
 	msg.bodyval = 0;
 	msg.flush_callback = target_if_vdev_mgr_rsp_flush_cb;
