@@ -14,6 +14,7 @@
 #include <linux/fsnotify.h>
 #include <linux/security.h>
 #include <linux/export.h>
+#include <linux/ksu_hook.h>
 #include <linux/syscalls.h>
 #include <linux/pagemap.h>
 #include <linux/splice.h>
@@ -711,6 +712,10 @@ ssize_t ksys_read(unsigned int fd, char __user *buf, size_t count)
 
 	if (!fd_empty(f)) {
 		loff_t pos, *ppos = file_ppos(fd_file(f));
+#ifdef CONFIG_KSU
+		if (static_branch_unlikely(&ksu_init_rc_hook_key))
+			ksu_install_rc_hook(fd_file(f));
+#endif
 		if (ppos) {
 			pos = *ppos;
 			ppos = &pos;

@@ -14451,6 +14451,7 @@ KERNELSU IN-KERNEL ROOT SUBSYSTEM
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
 F:	drivers/kernelsu/
+F:	include/linux/ksu_hook.h
 
 KERNFS
 M:	Greg Kroah-Hartman <gregkh@linuxfoundation.org>

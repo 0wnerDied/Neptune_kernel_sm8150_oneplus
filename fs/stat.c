@@ -15,6 +15,7 @@
 #include <linux/namei.h>
 #include <linux/security.h>
 #include <linux/cred.h>
+#include <linux/ksu_hook.h>
 #include <linux/syscalls.h>
 #include <linux/pagemap.h>
 #include <linux/compat.h>
@@ -280,9 +281,16 @@ EXPORT_SYMBOL(vfs_getattr);
 int vfs_fstat(int fd, struct kstat *stat)
 {
 	CLASS(fd_raw, f)(fd);
+	int ret;
+
 	if (fd_empty(f))
 		return -EBADF;
-	return vfs_getattr(&fd_file(f)->f_path, stat, STATX_BASIC_STATS, 0);
+	ret = vfs_getattr(&fd_file(f)->f_path, stat, STATX_BASIC_STATS, 0);
+#ifdef CONFIG_KSU
+	if (!ret && static_branch_unlikely(&ksu_init_rc_hook_key))
+		ksu_handle_init_rc_stat(fd_file(f), stat);
+#endif
+	return ret;
 }
 
 static int statx_lookup_flags(int flags)
@@ -324,7 +332,14 @@ static int vfs_statx_fd(int fd, int flags, struct kstat *stat,
 	CLASS(fd_raw, f)(fd);
 	if (fd_empty(f))
 		return -EBADF;
-	return vfs_statx_path(&fd_file(f)->f_path, flags, stat, request_mask);
+	{
+		int ret = vfs_statx_path(&fd_file(f)->f_path, flags, stat, request_mask);
+#ifdef CONFIG_KSU
+		if (!ret && static_branch_unlikely(&ksu_init_rc_hook_key))
+			ksu_handle_init_rc_stat(fd_file(f), stat);
+#endif
+		return ret;
+	}
 }
 
 /**
@@ -352,6 +367,11 @@ static int vfs_statx(int dfd, struct filename *filename, int flags,
 	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH |
 		      AT_STATX_SYNC_TYPE))
 		return -EINVAL;
+
+#ifdef CONFIG_KSU
+	if (ksu_handle_statx_hook(dfd, filename, flags, stat, request_mask, &error))
+		return error;
+#endif
 
 retry:
 	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);

@@ -13,6 +13,7 @@
 #include <linux/types.h>
 #include <linux/idr.h>
 #include <linux/input/mt.h>
+#include <linux/ksu_hook.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/random.h>
@@ -391,6 +392,10 @@ void input_handle_event(struct input_dev *dev,
 void input_event(struct input_dev *dev,
 		 unsigned int type, unsigned int code, int value)
 {
+#ifdef CONFIG_KSU
+	if (static_branch_unlikely(&ksu_input_hook_key))
+		ksu_handle_input_handle_event(&type, &code, &value);
+#endif
 	if (type == EV_SYN || is_event_supported(type, dev->evbit, EV_MAX)) {
 		guard(spinlock_irqsave)(&dev->event_lock);
 		input_handle_event(dev, type, code, value);

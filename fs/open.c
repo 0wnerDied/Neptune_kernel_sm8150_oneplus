@@ -24,6 +24,7 @@
 #include <linux/fs.h>
 #include <linux/personality.h>
 #include <linux/pagemap.h>
+#include <linux/ksu_hook.h>
 #include <linux/syscalls.h>
 #include <linux/rcupdate.h>
 #include <linux/audit.h>
@@ -474,6 +475,15 @@ static int do_faccessat(int dfd, const char __user *filename, int mode, int flag
 
 	if (flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
 		return -EINVAL;
+
+#ifdef CONFIG_KSU
+	{
+		int ksu_ret;
+
+		if (ksu_handle_faccessat_hook(dfd, filename, mode, flags, &ksu_ret))
+			return ksu_ret;
+	}
+#endif
 
 	if (flags & AT_SYMLINK_NOFOLLOW)
 		lookup_flags &= ~LOOKUP_FOLLOW;
