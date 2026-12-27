@@ -602,6 +602,30 @@ static int vdec_subscribe_event(struct v4l2_fh *fh,
 }
 
 static int
+vdec_try_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+{
+	struct venus_inst *inst = to_inst(file);
+
+	if (inst->core->msm_vidc) {
+		switch (cmd->cmd) {
+		case VIDC_MSM_CMD_FLUSH:
+			if (!cmd->flags ||
+			    (cmd->flags & ~(VIDC_MSM_FLUSH_OUTPUT |
+					    VIDC_MSM_FLUSH_CAPTURE)))
+				return -EINVAL;
+			return 0;
+		case VIDC_MSM_CMD_SESSION_CONTINUE:
+		case VIDC_MSM_CMD_RECONFIG_HINT:
+			return 0;
+		default:
+			break;
+		}
+	}
+
+	return v4l2_m2m_ioctl_try_decoder_cmd(file, fh, cmd);
+}
+
+static int
 vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 {
 	struct venus_inst *inst = to_inst(file);
@@ -614,6 +638,9 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 
 	if (inst->core->msm_vidc && cmd->cmd == VIDC_MSM_CMD_SESSION_CONTINUE)
 		return vdec_msm_continue(inst);
+
+	if (inst->core->msm_vidc && cmd->cmd == VIDC_MSM_CMD_RECONFIG_HINT)
+		return 0;
 
 	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, fh, cmd);
 	if (ret)
@@ -702,7 +729,7 @@ static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
 	.vidioc_enum_framesizes = vdec_enum_framesizes,
 	.vidioc_subscribe_event = vdec_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
-	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd,
+	.vidioc_try_decoder_cmd = vdec_try_decoder_cmd,
 	.vidioc_decoder_cmd = vdec_decoder_cmd,
 };
 
