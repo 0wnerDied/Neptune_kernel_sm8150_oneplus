@@ -60,4 +60,15 @@ int oneplus_sm8150_select_tbus(struct device_node *parent);
 struct clk;
 int oneplus_sm8150_ipa_set_qos(struct device *dev, struct clk *core);
 
+#if IS_REACHABLE(CONFIG_DRM_MSM) && IS_ENABLED(CONFIG_DRM_MSM_DPU)
+void oneplus_sm8150_dpu_read_roi_state(u64 *roi_gen, bool *roi_sec);
+#else
+static inline void oneplus_sm8150_dpu_read_roi_state(u64 *roi_gen,
+						     bool *roi_sec)
+{
+	*roi_gen = 0;
+	*roi_sec = false;
+}
+#endif
+
 #endif

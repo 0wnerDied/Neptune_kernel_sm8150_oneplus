@@ -203,6 +203,8 @@ struct dpu_crtc {
 	atomic64_t last_sf_commit_ns;
 	struct msm_dpu_dc_dimming applied_dc_pcc;
 	struct msm_dpu_dc_dimming applied_dc_gc;
+	u64 roi_sig;
+	bool roi_sig_valid;
 	struct dpu_hw_gc_lut gc_lut;
 	u8 applied_dc_dither;
 };

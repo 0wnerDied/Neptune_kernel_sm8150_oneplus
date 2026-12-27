@@ -1357,6 +1357,77 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 	 */
 }
 
+static atomic64_t dpu_primary_roi_gen = ATOMIC64_INIT(0);
+static atomic_t dpu_primary_roi_sec = ATOMIC_INIT(0);
+
+static bool dpu_crtc_has_only_internal_output(struct drm_crtc_state *crtc_state);
+
+void oneplus_sm8150_dpu_read_roi_state(u64 *roi_gen, bool *roi_sec)
+{
+	*roi_gen = atomic64_read(&dpu_primary_roi_gen);
+	*roi_sec = !!atomic_read(&dpu_primary_roi_sec);
+}
+EXPORT_SYMBOL_GPL(oneplus_sm8150_dpu_read_roi_state);
+
+static bool dpu_crtc_is_primary_dsi(struct drm_crtc *crtc)
+{
+	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
+	struct drm_connector *panel_conn = READ_ONCE(dpu_kms->panel_connector);
+
+	if (panel_conn)
+		return !!(crtc->state->connector_mask &
+			  drm_connector_mask(panel_conn));
+
+	return dpu_crtc_has_only_internal_output(crtc->state);
+}
+
+static void dpu_crtc_update_roi_state(struct drm_crtc *crtc)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct drm_plane *plane;
+	u64 sig = 0xcbf29ce484222325ULL;
+	bool sec = false;
+
+	if (!dpu_crtc_is_primary_dsi(crtc))
+		return;
+
+	drm_atomic_crtc_for_each_plane(plane, crtc) {
+		const struct drm_plane_state *pstate = plane->state;
+		const struct dpu_plane_state *dpu_pstate;
+		u64 tuple[6];
+		unsigned int i;
+
+		if (!pstate || !pstate->visible)
+			continue;
+
+		dpu_pstate = to_dpu_plane_state(pstate);
+		if (dpu_pstate->protected_scanout ||
+		    (pstate->fb && msm_framebuffer_is_protected(pstate->fb)))
+			sec = true;
+
+		tuple[0] = ((u64)plane->base.id << 32) |
+			   (pstate->fb ? pstate->fb->base.id : 0);
+		tuple[1] = ((u64)(u32)pstate->crtc_x << 32) |
+			   (u32)pstate->crtc_y;
+		tuple[2] = ((u64)pstate->crtc_w << 32) | pstate->crtc_h;
+		tuple[3] = ((u64)pstate->src_x << 32) | pstate->src_y;
+		tuple[4] = ((u64)pstate->src_w << 32) | pstate->src_h;
+		tuple[5] = ((u64)pstate->alpha << 32) | pstate->normalized_zpos;
+
+		for (i = 0; i < ARRAY_SIZE(tuple); i++) {
+			sig ^= tuple[i];
+			sig *= 0x100000001b3ULL;
+		}
+	}
+
+	atomic_set(&dpu_primary_roi_sec, sec ? 1 : 0);
+	if (!dpu_crtc->roi_sig_valid || dpu_crtc->roi_sig != sig) {
+		dpu_crtc->roi_sig = sig;
+		dpu_crtc->roi_sig_valid = true;
+		atomic64_inc(&dpu_primary_roi_gen);
+	}
+}
+
 static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
@@ -1414,6 +1485,8 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 			dpu_plane_set_error(plane, true);
 		dpu_plane_flush(plane);
 	}
+
+	dpu_crtc_update_roi_state(crtc);
 
 	/* Kickoff will be scheduled by outer layer */
 }
@@ -1975,6 +2048,9 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	dpu_crtc->applied_dc_pcc = (struct msm_dpu_dc_dimming){};
 	dpu_crtc->applied_dc_gc = (struct msm_dpu_dc_dimming){};
 	dpu_crtc->applied_dc_dither = 0;
+	dpu_crtc->roi_sig_valid = false;
+	if (dpu_crtc_is_primary_dsi(crtc))
+		atomic_set(&dpu_primary_roi_sec, 0);
 
 	pending = atomic_xchg(&dpu_crtc->frame_pending, 0);
 	if (pending) {
