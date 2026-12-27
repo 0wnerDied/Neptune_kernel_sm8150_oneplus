@@ -452,8 +452,26 @@ vdec_g_selection(struct file *file, void *fh, struct v4l2_selection *s)
 
 	switch (s->target) {
 	case V4L2_SEL_TGT_CROP_BOUNDS:
+		if (inst->core->msm_vidc &&
+		    s->type == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
+			s->r.width = inst->reconfig && inst->reconfig_width ?
+				     inst->reconfig_width : inst->width;
+			s->r.height = inst->reconfig && inst->reconfig_height ?
+				      inst->reconfig_height : inst->height;
+			break;
+		}
+		if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
+			return -EINVAL;
+		s->r.width = inst->out_width;
+		s->r.height = inst->out_height;
+		break;
 	case V4L2_SEL_TGT_CROP_DEFAULT:
 	case V4L2_SEL_TGT_CROP:
+		if (inst->core->msm_vidc &&
+		    s->type == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
+			s->r = inst->crop;
+			break;
+		}
 		if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
 			return -EINVAL;
 		s->r.width = inst->out_width;
