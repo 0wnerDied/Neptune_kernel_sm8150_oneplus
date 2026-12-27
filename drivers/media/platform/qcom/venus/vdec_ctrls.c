@@ -78,22 +78,28 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	return 0;
 }
 
+#define VIDC_MSM_MIN_OUTPUT_BUFS_VP9	6
+#define VIDC_MSM_DEC_EXTRA_CAP_BUFS	4
+
 static int vdec_msm_min_buffers(struct venus_inst *inst, u32 type, s32 *count)
 {
 	struct device *dev = inst->core->dev_dec;
 	struct hfi_buffer_requirements req;
+	u32 min_cnt, min_host;
 	int ret;
 
 	if (inst->state == INST_UNINIT) {
-		if (type == HFI_BUFFER_INPUT)
-			*count = 4;
-		else if (inst->fmt_out->pixfmt == V4L2_PIX_FMT_VP9)
-			*count = 9;
-		else if (inst->fmt_out->pixfmt == V4L2_PIX_FMT_VP8 ||
-			 inst->fmt_out->pixfmt == V4L2_PIX_FMT_MPEG2)
-			*count = 6;
-		else
-			*count = 8;
+		if (type == HFI_BUFFER_INPUT) {
+			*count = inst->fmt_out->pixfmt == V4L2_PIX_FMT_VP9 ?
+				 VIDC_MSM_MIN_OUTPUT_BUFS_VP9 : 4;
+		} else if (inst->fmt_out->pixfmt == V4L2_PIX_FMT_VP9) {
+			*count = 11 + VIDC_MSM_DEC_EXTRA_CAP_BUFS;
+		} else if (inst->fmt_out->pixfmt == V4L2_PIX_FMT_VP8 ||
+			   inst->fmt_out->pixfmt == V4L2_PIX_FMT_MPEG2) {
+			*count = 6 + VIDC_MSM_DEC_EXTRA_CAP_BUFS;
+		} else {
+			*count = 8 + VIDC_MSM_DEC_EXTRA_CAP_BUFS;
+		}
 		return 0;
 	}
 
@@ -106,10 +112,19 @@ static int vdec_msm_min_buffers(struct venus_inst *inst, u32 type, s32 *count)
 	if (ret)
 		return ret;
 
-	*count = max(hfi_bufreq_get_count_min_host(&req, HFI_VERSION_4XX),
-		     hfi_bufreq_get_count_min(&req, HFI_VERSION_4XX));
-	if (type != HFI_BUFFER_INPUT)
-		*count = max_t(s32, *count, inst->fw_min_cnt);
+	min_cnt = hfi_bufreq_get_count_min(&req, HFI_VERSION_4XX);
+	min_host = hfi_bufreq_get_count_min_host(&req, HFI_VERSION_4XX);
+	if (type == HFI_BUFFER_INPUT) {
+		*count = max(min_host, min_cnt);
+		if (inst->fmt_out->pixfmt == V4L2_PIX_FMT_VP9)
+			*count = max_t(s32, *count, VIDC_MSM_MIN_OUTPUT_BUFS_VP9);
+	} else {
+		u32 cap_min = max(min_cnt, inst->fw_min_cnt);
+
+		*count = min_t(s32,
+			       max(min_host, cap_min + VIDC_MSM_DEC_EXTRA_CAP_BUFS),
+			       VIDEO_MAX_FRAME);
+	}
 	return 0;
 }
 

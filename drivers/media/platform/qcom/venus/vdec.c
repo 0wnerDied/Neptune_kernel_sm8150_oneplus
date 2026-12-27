@@ -1033,6 +1033,8 @@ static int vdec_num_buffers(struct venus_inst *inst, unsigned int *in_num,
 	*in_num = hfi_bufreq_get_count_min(&bufreq, ver);
 	if (inst->core->msm_vidc) {
 		*in_num = max(*in_num, hfi_bufreq_get_count_min_host(&bufreq, ver));
+		if (inst->fmt_out->pixfmt == V4L2_PIX_FMT_VP9)
+			*in_num = max(*in_num, 6U);
 		if (inst->controls.dec.msm_split_output)
 			opb_type = HFI_BUFFER_OUTPUT2;
 	}
@@ -1045,8 +1047,11 @@ static int vdec_num_buffers(struct venus_inst *inst, unsigned int *in_num,
 
 	*out_num = hfi_bufreq_get_count_min(&bufreq, ver);
 	if (inst->core->msm_vidc) {
-		*out_num = max(*out_num, hfi_bufreq_get_count_min_host(&bufreq, ver));
-		*out_num = max(*out_num, inst->fw_min_cnt);
+		unsigned int min_host = hfi_bufreq_get_count_min_host(&bufreq, ver);
+		unsigned int cap_min = max(*out_num, inst->fw_min_cnt);
+
+		*out_num = min_t(unsigned int, max(min_host, cap_min + 4),
+				 VIDEO_MAX_FRAME);
 	}
 
 	return 0;
