@@ -435,6 +435,8 @@ struct sir_set_dual_mac_cfg {
 	struct policy_mgr_dual_mac_config set_dual_mac;
 };
 
+typedef void (*antenna_mode_cb)(u32 status, void *context);
+
 /**
  * struct sir_antenna_mode_param - antenna mode param
  * @num_tx_chains: Number of TX chains
@@ -445,7 +447,7 @@ struct sir_set_dual_mac_cfg {
 struct sir_antenna_mode_param {
 	uint32_t num_tx_chains;
 	uint32_t num_rx_chains;
-	void *set_antenna_mode_resp;
+	antenna_mode_cb set_antenna_mode_resp;
 	void *set_antenna_mode_ctx;
 };
 
@@ -4388,8 +4390,6 @@ struct send_extcap_ie {
 	uint16_t length;
 	uint8_t session_id;
 };
-
-typedef void (*antenna_mode_cb)(uint32_t status, void *context);
 
 /**
  * struct cfg_action_frm_tb_ppdu - action frame TB PPDU cfg
