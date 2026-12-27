@@ -8,11 +8,14 @@
 #include <linux/overflow.h>
 #include <linux/pm_runtime.h>
 #include <linux/poll.h>
+#include <linux/scatterlist.h>
+#include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-dma-contig.h>
 
 #include "core.h"
 #include "msm_vidc.h"
@@ -96,7 +99,9 @@ int venus_msm_prepare_format(struct file *file, struct vb2_queue *q,
 		for (i = 0; i < q->max_num_buffers; i++) {
 			struct vb2_buffer *vb = vb2_get_buffer(q, i);
 
-			if (vb && (vb->prepared || vb->planes[0].dbuf))
+			if (vb && (vb->prepared ||
+				   vb->state != VB2_BUF_STATE_DEQUEUED ||
+				   (inst->secure && vb->planes[0].dbuf)))
 				return -EBUSY;
 		}
 	}
@@ -143,34 +148,459 @@ int venus_msm_restore_format(struct file *file, void *fh, struct vb2_queue *q,
 }
 EXPORT_SYMBOL_GPL(venus_msm_restore_format);
 
-static int venus_msm_capture_ref(struct venus_inst *inst, unsigned int index,
-				 const struct v4l2_plane *plane)
-{
-	struct vb2_queue *q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
-	struct vb2_buffer *vb = vb2_get_buffer(q, index);
-	struct venus_buffer *buffer;
+struct venus_msm_cap_ref {
+	struct list_head list;
+	struct device *dev;
 	struct dma_buf *dmabuf;
-	size_t length;
-	int ret = 0;
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+	enum dma_data_direction dma_dir;
+	dma_addr_t dma_addr;
+	unsigned long contig_size;
+	unsigned int map_refs;
+	bool rbr_pending;
+	int fd;
+	u32 offset;
+	u32 output_tag;
+};
 
-	if (!vb || !vb->planes[0].dbuf)
-		return 0;
+struct venus_msm_cap_mem {
+	bool is_dmabuf;
+	bool freshly_mapped;
+	union {
+		struct {
+			struct venus_inst *inst;
+			struct venus_msm_cap_ref *ref;
+		} dmabuf;
+		void *dc_priv;
+	};
+};
 
-	buffer = to_venus_buffer(to_vb2_v4l2_buffer(vb));
-	if (!(READ_ONCE(buffer->flags) & HFI_BUFFERFLAG_READONLY))
-		return 0;
-
-	dmabuf = dma_buf_get(plane->m.fd);
-	if (IS_ERR(dmabuf))
-		return PTR_ERR(dmabuf);
-
-	length = plane->length ?: dmabuf->size;
-	if (dmabuf != vb->planes[0].dbuf || length != vb->planes[0].length)
-		ret = -EBUSY;
-	dma_buf_put(dmabuf);
-
-	return ret;
+bool venus_msm_cap_active(const struct venus_inst *inst)
+{
+	return inst->core->msm_vidc &&
+	       inst->session_type == VIDC_SESSION_TYPE_DEC &&
+	       !inst->secure;
 }
+EXPORT_SYMBOL_GPL(venus_msm_cap_active);
+
+static unsigned long venus_msm_sg_contig_size(struct sg_table *sgt)
+{
+	struct scatterlist *s;
+	dma_addr_t expected = sg_dma_address(sgt->sgl);
+	unsigned long size = 0;
+	unsigned int i;
+
+	for_each_sgtable_dma_sg(sgt, s, i) {
+		if (sg_dma_address(s) != expected)
+			break;
+		expected += sg_dma_len(s);
+		size += sg_dma_len(s);
+	}
+
+	return size;
+}
+
+static void venus_msm_cap_ref_free(struct venus_msm_cap_ref *ref)
+{
+	if (ref->sgt)
+		dma_buf_unmap_attachment_unlocked(ref->attach, ref->sgt,
+						  ref->dma_dir);
+	if (ref->attach)
+		dma_buf_detach(ref->dmabuf, ref->attach);
+	if (ref->dmabuf)
+		dma_buf_put(ref->dmabuf);
+	put_device(ref->dev);
+	kfree(ref);
+}
+
+static void *venus_msm_cap_alloc(struct vb2_buffer *vb, struct device *dev,
+				 unsigned long size)
+{
+	struct venus_msm_cap_mem *mem;
+	void *dc_priv;
+
+	mem = kzalloc_obj(*mem);
+	if (!mem)
+		return ERR_PTR(-ENOMEM);
+
+	dc_priv = vb2_dma_contig_memops.alloc(vb, dev, size);
+	if (IS_ERR(dc_priv)) {
+		kfree(mem);
+		return dc_priv;
+	}
+
+	mem->dc_priv = dc_priv;
+	return mem;
+}
+
+static void venus_msm_cap_put(void *buf_priv)
+{
+	struct venus_msm_cap_mem *mem = buf_priv;
+
+	vb2_dma_contig_memops.put(mem->dc_priv);
+	kfree(mem);
+}
+
+static struct dma_buf *venus_msm_cap_get_dmabuf(struct vb2_buffer *vb,
+						void *buf_priv,
+						unsigned long flags)
+{
+	struct venus_msm_cap_mem *mem = buf_priv;
+
+	if (mem->is_dmabuf)
+		return ERR_PTR(-EINVAL);
+
+	return vb2_dma_contig_memops.get_dmabuf(vb, mem->dc_priv, flags);
+}
+
+static void venus_msm_cap_prepare(void *buf_priv)
+{
+	struct venus_msm_cap_mem *mem = buf_priv;
+
+	if (!mem->is_dmabuf)
+		vb2_dma_contig_memops.prepare(mem->dc_priv);
+}
+
+static void venus_msm_cap_finish(void *buf_priv)
+{
+	struct venus_msm_cap_mem *mem = buf_priv;
+
+	if (!mem->is_dmabuf)
+		vb2_dma_contig_memops.finish(mem->dc_priv);
+}
+
+static void *venus_msm_cap_vaddr(struct vb2_buffer *vb, void *buf_priv)
+{
+	struct venus_msm_cap_mem *mem = buf_priv;
+
+	if (mem->is_dmabuf)
+		return NULL;
+
+	return vb2_dma_contig_memops.vaddr(vb, mem->dc_priv);
+}
+
+static unsigned int venus_msm_cap_num_users(void *buf_priv)
+{
+	struct venus_msm_cap_mem *mem = buf_priv;
+
+	if (mem->is_dmabuf)
+		return 1;
+
+	return vb2_dma_contig_memops.num_users(mem->dc_priv);
+}
+
+static int venus_msm_cap_mmap(void *buf_priv, struct vm_area_struct *vma)
+{
+	struct venus_msm_cap_mem *mem = buf_priv;
+
+	if (mem->is_dmabuf)
+		return -EINVAL;
+
+	return vb2_dma_contig_memops.mmap(mem->dc_priv, vma);
+}
+
+static void *venus_msm_cap_cookie(struct vb2_buffer *vb, void *buf_priv)
+{
+	struct venus_msm_cap_mem *mem = buf_priv;
+
+	if (mem->is_dmabuf)
+		return &mem->dmabuf.ref->dma_addr;
+
+	return vb2_dma_contig_memops.cookie(vb, mem->dc_priv);
+}
+
+static void *venus_msm_cap_attach_dmabuf(struct vb2_buffer *vb,
+					 struct device *dev,
+					 struct dma_buf *dbuf,
+					 unsigned long size)
+{
+	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+	enum dma_data_direction dir = vb->vb2_queue->dma_dir;
+	struct venus_msm_cap_ref *ref, *existing = NULL;
+	struct venus_msm_cap_mem *mem;
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+	unsigned long contig_size;
+	int ret;
+
+	if (dbuf->size < size)
+		return ERR_PTR(-EFAULT);
+	if (WARN_ON(!dev))
+		return ERR_PTR(-EINVAL);
+
+	mem = kzalloc_obj(*mem);
+	if (!mem)
+		return ERR_PTR(-ENOMEM);
+
+	mem->is_dmabuf = true;
+	mem->dmabuf.inst = inst;
+
+	scoped_guard(spinlock, &inst->msm_cap_lock) {
+		list_for_each_entry(ref, &inst->msm_cap_refs, list) {
+			if (ref->dmabuf != dbuf || ref->dev != dev ||
+			    ref->dma_dir != dir)
+				continue;
+			if (ref->contig_size < size) {
+				kfree(mem);
+				return ERR_PTR(-EFAULT);
+			}
+			ref->map_refs++;
+			mem->dmabuf.ref = ref;
+			return mem;
+		}
+	}
+
+	ref = kzalloc_obj(*ref);
+	if (!ref) {
+		kfree(mem);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	attach = dma_buf_attach(dbuf, dev);
+	if (IS_ERR(attach)) {
+		ret = PTR_ERR(attach);
+		kfree(ref);
+		kfree(mem);
+		return ERR_PTR(ret);
+	}
+
+	attach->dma_map_attrs |=
+		vb->vb2_queue->dma_attrs & DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
+	sgt = dma_buf_map_attachment_unlocked(attach, dir);
+	if (IS_ERR(sgt)) {
+		ret = PTR_ERR(sgt);
+		dma_buf_detach(dbuf, attach);
+		kfree(ref);
+		kfree(mem);
+		return ERR_PTR(ret);
+	}
+
+	contig_size = venus_msm_sg_contig_size(sgt);
+	if (contig_size < size) {
+		dma_buf_unmap_attachment_unlocked(attach, sgt, dir);
+		dma_buf_detach(dbuf, attach);
+		kfree(ref);
+		kfree(mem);
+		return ERR_PTR(-EFAULT);
+	}
+
+	get_dma_buf(dbuf);
+	ref->dev = get_device(dev);
+	ref->dmabuf = dbuf;
+	ref->attach = attach;
+	ref->sgt = sgt;
+	ref->dma_dir = dir;
+	ref->dma_addr = sg_dma_address(sgt->sgl);
+	ref->contig_size = contig_size;
+	ref->map_refs = 1;
+
+	scoped_guard(spinlock, &inst->msm_cap_lock) {
+		struct venus_msm_cap_ref *cur;
+
+		list_for_each_entry(cur, &inst->msm_cap_refs, list) {
+			if (cur->dmabuf == dbuf && cur->dev == dev &&
+			    cur->dma_dir == dir) {
+				existing = cur;
+				break;
+			}
+		}
+		if (existing) {
+			existing->map_refs++;
+			mem->dmabuf.ref = existing;
+		} else {
+			list_add_tail(&ref->list, &inst->msm_cap_refs);
+			mem->dmabuf.ref = ref;
+			mem->freshly_mapped = true;
+		}
+	}
+
+	if (existing)
+		venus_msm_cap_ref_free(ref);
+
+	return mem;
+}
+
+static int venus_msm_cap_map_dmabuf(void *buf_priv)
+{
+	return 0;
+}
+
+static void venus_msm_cap_unmap_dmabuf(void *buf_priv)
+{
+}
+
+static void venus_msm_cap_detach_dmabuf(void *buf_priv)
+{
+	struct venus_msm_cap_mem *mem = buf_priv;
+	struct venus_inst *inst = mem->dmabuf.inst;
+	struct venus_msm_cap_ref *ref = mem->dmabuf.ref;
+	bool free_now = false;
+
+	scoped_guard(spinlock, &inst->msm_cap_lock) {
+		if (!WARN_ON(!ref->map_refs))
+			ref->map_refs--;
+		if (!ref->map_refs && !ref->rbr_pending) {
+			list_del_init(&ref->list);
+			free_now = true;
+		}
+	}
+
+	if (free_now)
+		venus_msm_cap_ref_free(ref);
+	kfree(mem);
+}
+
+const struct vb2_mem_ops venus_msm_cap_memops = {
+	.alloc = venus_msm_cap_alloc,
+	.put = venus_msm_cap_put,
+	.get_dmabuf = venus_msm_cap_get_dmabuf,
+	.cookie = venus_msm_cap_cookie,
+	.vaddr = venus_msm_cap_vaddr,
+	.mmap = venus_msm_cap_mmap,
+	.prepare = venus_msm_cap_prepare,
+	.finish = venus_msm_cap_finish,
+	.map_dmabuf = venus_msm_cap_map_dmabuf,
+	.unmap_dmabuf = venus_msm_cap_unmap_dmabuf,
+	.attach_dmabuf = venus_msm_cap_attach_dmabuf,
+	.detach_dmabuf = venus_msm_cap_detach_dmabuf,
+	.num_users = venus_msm_cap_num_users,
+};
+EXPORT_SYMBOL_GPL(venus_msm_cap_memops);
+
+bool venus_msm_cap_take_fresh_sync(struct vb2_buffer *vb)
+{
+	struct venus_msm_cap_mem *mem;
+	bool fresh;
+
+	if (vb->memory != VB2_MEMORY_DMABUF || !vb->planes[0].mem_priv)
+		return false;
+
+	mem = vb->planes[0].mem_priv;
+	fresh = mem->is_dmabuf && mem->freshly_mapped;
+	mem->freshly_mapped = false;
+	return fresh;
+}
+EXPORT_SYMBOL_GPL(venus_msm_cap_take_fresh_sync);
+
+void venus_msm_cap_acquire_ref(struct venus_inst *inst,
+			       struct vb2_v4l2_buffer *vbuf)
+{
+	struct vb2_buffer *vb = &vbuf->vb2_buf;
+	struct venus_buffer *buf = to_venus_buffer(vbuf);
+	struct venus_msm_cap_mem *mem = vb->planes[0].mem_priv;
+	struct venus_msm_cap_ref *ref;
+
+	if (!mem || !mem->is_dmabuf || !mem->dmabuf.ref)
+		return;
+
+	ref = mem->dmabuf.ref;
+	guard(spinlock)(&inst->msm_cap_lock);
+	ref->rbr_pending = true;
+	ref->fd = buf->msm_fd;
+	ref->offset = buf->msm_offset;
+	ref->output_tag = buf->output_tag;
+}
+EXPORT_SYMBOL_GPL(venus_msm_cap_acquire_ref);
+
+bool venus_msm_cap_is_rbr_pending(struct venus_inst *inst,
+				  struct vb2_v4l2_buffer *vbuf)
+{
+	struct vb2_buffer *vb = &vbuf->vb2_buf;
+	struct venus_msm_cap_mem *mem = vb->planes[0].mem_priv;
+
+	if (!mem || !mem->is_dmabuf || !mem->dmabuf.ref)
+		return false;
+
+	guard(spinlock)(&inst->msm_cap_lock);
+	return mem->dmabuf.ref->rbr_pending;
+}
+EXPORT_SYMBOL_GPL(venus_msm_cap_is_rbr_pending);
+
+void venus_msm_cap_release_ref(struct venus_inst *inst, u32 addr)
+{
+	struct venus_msm_cap_ref *ref;
+	u32 payload[3];
+	bool notify = false;
+
+	scoped_guard(spinlock, &inst->msm_cap_lock) {
+		list_for_each_entry(ref, &inst->msm_cap_refs, list) {
+			if (ref->dma_addr != addr || !ref->rbr_pending)
+				continue;
+
+			payload[0] = ref->fd;
+			payload[1] = ref->offset;
+			payload[2] = ref->output_tag;
+			ref->rbr_pending = false;
+			if (!ref->map_refs)
+				list_move_tail(&ref->list,
+					       &inst->msm_cap_retired);
+			notify = true;
+			break;
+		}
+	}
+
+	if (notify) {
+		schedule_work(&inst->delayed_process_work);
+		venus_msm_event(inst, VIDC_MSM_EVENT_RELEASE_BUFFER, payload,
+				sizeof(payload));
+	}
+}
+EXPORT_SYMBOL_GPL(venus_msm_cap_release_ref);
+
+void venus_msm_cap_reap(struct venus_inst *inst)
+{
+	struct venus_msm_cap_ref *ref, *n;
+	LIST_HEAD(retired);
+
+	scoped_guard(spinlock, &inst->msm_cap_lock)
+		list_splice_init(&inst->msm_cap_retired, &retired);
+
+	list_for_each_entry_safe(ref, n, &retired, list) {
+		list_del_init(&ref->list);
+		venus_msm_cap_ref_free(ref);
+	}
+}
+EXPORT_SYMBOL_GPL(venus_msm_cap_reap);
+
+void venus_msm_cap_clear_rbr(struct venus_inst *inst)
+{
+	struct venus_msm_cap_ref *ref, *n;
+	LIST_HEAD(retired);
+
+	scoped_guard(spinlock, &inst->msm_cap_lock) {
+		list_for_each_entry_safe(ref, n, &inst->msm_cap_refs, list) {
+			ref->rbr_pending = false;
+			if (!ref->map_refs)
+				list_move_tail(&ref->list, &retired);
+		}
+		list_splice_init(&inst->msm_cap_retired, &retired);
+	}
+
+	list_for_each_entry_safe(ref, n, &retired, list) {
+		list_del_init(&ref->list);
+		venus_msm_cap_ref_free(ref);
+	}
+}
+EXPORT_SYMBOL_GPL(venus_msm_cap_clear_rbr);
+
+void venus_msm_cap_destroy(struct venus_inst *inst)
+{
+	struct venus_msm_cap_ref *ref, *n;
+	LIST_HEAD(retired);
+
+	scoped_guard(spinlock, &inst->msm_cap_lock) {
+		list_splice_init(&inst->msm_cap_refs, &retired);
+		list_splice_init(&inst->msm_cap_retired, &retired);
+	}
+
+	list_for_each_entry_safe(ref, n, &retired, list) {
+		WARN_ON(ref->map_refs);
+		list_del_init(&ref->list);
+		venus_msm_cap_ref_free(ref);
+	}
+}
+EXPORT_SYMBOL_GPL(venus_msm_cap_destroy);
 
 static void venus_msm_log_qbuf_err(struct venus_inst *inst,
 				   const struct v4l2_buffer *buf,
@@ -225,14 +655,6 @@ int venus_msm_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 				       &plane->bytesused) || plane->bytesused > plane->length) {
 			venus_msm_log_qbuf_err(inst, buf, &planes[0], -EINVAL);
 			return -EINVAL;
-		}
-	}
-
-	if (inst->session_type == VIDC_SESSION_TYPE_DEC && V4L2_TYPE_IS_CAPTURE(buf->type)) {
-		ret = venus_msm_capture_ref(inst, buf->index, planes);
-		if (ret) {
-			venus_msm_log_qbuf_err(inst, buf, &planes[0], ret);
-			return ret;
 		}
 	}
 

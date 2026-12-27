@@ -460,6 +460,9 @@ enum venus_inst_modes {
  * @internalbufs:	a list of internal bufferes
  * @registeredbufs:	a list of registered capture bufferes
  * @registeredbufs_lock:	protects buffer registration and reference release
+ * @msm_cap_refs:	detached msm_vidc capture dma_buf reference mappings
+ * @msm_cap_retired:	retired msm_vidc capture mappings awaiting unmap
+ * @msm_cap_lock:	protects msm_cap_refs and msm_cap_retired
  * @delayed_process:	a list of delayed buffers
  * @delayed_process_work:	a work_struct for process delayed buffers
  * @nonblock:		nonblocking flag
@@ -539,6 +542,9 @@ struct venus_inst {
 	struct list_head internalbufs;
 	struct list_head registeredbufs;
 	spinlock_t registeredbufs_lock;
+	struct list_head msm_cap_refs;
+	struct list_head msm_cap_retired;
+	spinlock_t msm_cap_lock; /* protects msm_cap_refs and msm_cap_retired */
 	struct list_head delayed_process;
 	struct work_struct delayed_process_work;
 	bool nonblock;

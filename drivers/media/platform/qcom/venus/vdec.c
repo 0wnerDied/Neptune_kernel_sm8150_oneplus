@@ -1603,6 +1603,7 @@ static void vdec_session_release(struct venus_inst *inst)
 	INIT_LIST_HEAD(&inst->registeredbufs);
 	mutex_unlock(&inst->lock);
 
+	venus_msm_cap_clear_rbr(inst);
 	venus_pm_release_core(inst);
 	vdec_pm_put(inst, false);
 }
@@ -2020,7 +2021,8 @@ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst_vq->ops = &vdec_vb2_ops;
-	dst_vq->mem_ops = &vb2_dma_contig_memops;
+	dst_vq->mem_ops = inst->core->msm_vidc ? &venus_msm_cap_memops :
+			  &vb2_dma_contig_memops;
 	dst_vq->drv_priv = inst;
 	dst_vq->buf_struct_size = sizeof(struct venus_buffer);
 	dst_vq->allow_zero_bytesused = 1;
@@ -2052,6 +2054,9 @@ static int vdec_open(struct file *file)
 	INIT_LIST_HEAD(&inst->dpbbufs);
 	INIT_LIST_HEAD(&inst->registeredbufs);
 	spin_lock_init(&inst->registeredbufs_lock);
+	INIT_LIST_HEAD(&inst->msm_cap_refs);
+	INIT_LIST_HEAD(&inst->msm_cap_retired);
+	spin_lock_init(&inst->msm_cap_lock);
 	INIT_LIST_HEAD(&inst->internalbufs);
 	INIT_LIST_HEAD(&inst->list);
 	mutex_init(&inst->lock);
@@ -2127,6 +2132,7 @@ static int vdec_close(struct file *file)
 	if (!inst->buf_count && inst->state != INST_UNINIT)
 		vdec_session_release(inst);
 	venus_close_common(inst, file);
+	venus_msm_cap_destroy(inst);
 	venus_secure_close(inst);
 	ida_destroy(&inst->dpb_ids);
 	vdec_pm_put(inst, false);

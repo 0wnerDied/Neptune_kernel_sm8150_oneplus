@@ -15,7 +15,10 @@ struct v4l2_pix_format_mplane;
 struct v4l2_requestbuffers;
 struct venus_inst;
 struct video_device;
+struct vb2_buffer;
+struct vb2_mem_ops;
 struct vb2_queue;
+struct vb2_v4l2_buffer;
 
 #define VIDC_MSM_EVENT_BASE		(V4L2_EVENT_PRIVATE_START + 0x1000)
 #define VIDC_MSM_EVENT_FLUSH_DONE	(VIDC_MSM_EVENT_BASE + 1)
@@ -104,5 +107,18 @@ extern const char * const venus_msm_hevc_level_menu[];
 
 long venus_msm_queryctrl(struct venus_inst *inst, void __user *arg);
 __poll_t venus_msm_poll(struct file *file, struct poll_table_struct *wait);
+
+extern const struct vb2_mem_ops venus_msm_cap_memops;
+
+bool venus_msm_cap_active(const struct venus_inst *inst);
+bool venus_msm_cap_take_fresh_sync(struct vb2_buffer *vb);
+void venus_msm_cap_acquire_ref(struct venus_inst *inst,
+			       struct vb2_v4l2_buffer *vbuf);
+bool venus_msm_cap_is_rbr_pending(struct venus_inst *inst,
+				  struct vb2_v4l2_buffer *vbuf);
+void venus_msm_cap_release_ref(struct venus_inst *inst, u32 addr);
+void venus_msm_cap_reap(struct venus_inst *inst);
+void venus_msm_cap_clear_rbr(struct venus_inst *inst);
+void venus_msm_cap_destroy(struct venus_inst *inst);
 
 #endif

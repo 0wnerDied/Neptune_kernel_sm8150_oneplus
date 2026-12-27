@@ -1661,6 +1661,9 @@ static int venc_open(struct file *file)
 	INIT_LIST_HEAD(&inst->dpbbufs);
 	INIT_LIST_HEAD(&inst->registeredbufs);
 	spin_lock_init(&inst->registeredbufs_lock);
+	INIT_LIST_HEAD(&inst->msm_cap_refs);
+	INIT_LIST_HEAD(&inst->msm_cap_retired);
+	spin_lock_init(&inst->msm_cap_lock);
 	INIT_LIST_HEAD(&inst->internalbufs);
 	INIT_LIST_HEAD(&inst->list);
 	mutex_init(&inst->lock);
