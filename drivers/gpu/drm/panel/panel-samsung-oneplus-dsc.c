@@ -259,6 +259,7 @@ struct samsung_oneplus_dsc {
 	bool dc_applied_valid;
 	unsigned int dc_vrefresh;
 	struct msm_dpu_dc_dimming dc_applied;
+	atomic64_t optical_pcc;
 	struct delayed_work dc_update_work;
 	bool optical_hbm;
 	bool optical_withdrawal_pending;
@@ -830,8 +831,9 @@ static int samsung_oneplus_dsc_program_hbm(struct samsung_oneplus_dsc *ctx,
 	};
 	int ret;
 
-	ctx->dbv_valid = false;
+	WRITE_ONCE(ctx->dbv_valid, false);
 	WRITE_ONCE(ctx->dc_pcc_active, false);
+	atomic64_set(&ctx->optical_pcc, 0);
 	ctx->dc_applied_valid = false;
 	ctx->dc_restore_pending = false;
 	if (ctx->s6e3fc2x01)
@@ -1328,6 +1330,10 @@ static int samsung_oneplus_prepare_dc(void *data, struct msm_dpu_dc_dimming dimm
 	guard(mutex)(&ctx->io_lock);
 	ctx->dc_applied = dimming;
 	ctx->dc_applied_valid = true;
+	atomic64_set(&ctx->optical_pcc,
+		     dimming.enable ?
+		     ((1ULL << 48) | ((u64)dimming.r_pcc << 32) |
+		      ((u64)dimming.g_pcc << 16) | dimming.b_pcc) : 0);
 
 	if (dimming.enable) {
 		floor = samsung_oneplus_dc_effective_floor(ctx);
@@ -4055,9 +4061,10 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 	}
 
 panel_ready:
-	ctx->applied_dbv = 0;
-	ctx->dbv_valid = false;
+	WRITE_ONCE(ctx->applied_dbv, 0);
+	WRITE_ONCE(ctx->dbv_valid, false);
 	WRITE_ONCE(ctx->dc_pcc_active, false);
+	atomic64_set(&ctx->optical_pcc, 0);
 	ctx->dc_applied_valid = false;
 	ctx->dc_restore_pending = false;
 	if (ctx->auth_status == SAMSUNG_ONEPLUS_FP_AUTH_RESUME)
@@ -4134,9 +4141,10 @@ static int samsung_oneplus_dsc_unprepare(struct drm_panel *panel)
 		WRITE_ONCE(ctx->notify_dim_cmd, 0);
 		WRITE_ONCE(ctx->notify_fppress_state, 0);
 		ctx->optical_hbm = false;
-		ctx->applied_dbv = 0;
-		ctx->dbv_valid = false;
+		WRITE_ONCE(ctx->applied_dbv, 0);
+		WRITE_ONCE(ctx->dbv_valid, false);
 		WRITE_ONCE(ctx->dc_pcc_active, false);
+		atomic64_set(&ctx->optical_pcc, 0);
 		ctx->dc_applied_valid = false;
 		ctx->dc_restore_pending = false;
 	}
@@ -4441,6 +4449,70 @@ static int samsung_oneplus_brightness_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+static int samsung_oneplus_optical_state_show(struct seq_file *m, void *v)
+{
+	struct samsung_oneplus_dsc *ctx = m->private;
+	enum msm_dpu_panel_power_state ps = READ_ONCE(ctx->power_state);
+	enum samsung_oneplus_hbm_state hbm_state = READ_ONCE(ctx->hbm_state);
+	bool prepared = READ_ONCE(ctx->prepared);
+	bool optical_hbm = READ_ONCE(ctx->optical_hbm);
+	u32 bl = READ_ONCE(ctx->brightness);
+	u32 dc_mode = READ_ONCE(ctx->dc_mode);
+	u32 fps = READ_ONCE(ctx->control_display) == 0x30 ? 90 : 60;
+	u64 pcc_val = atomic64_read(&ctx->optical_pcc);
+	u64 roi_gen = 0;
+	bool roi_sec = false;
+	u32 pwr, hbm, dbv, pcc_en, r_pcc, g_pcc, b_pcc;
+
+	if (ps == MSM_DPU_PANEL_OFF ||
+	    (!prepared && !msm_dsi_has_boot_link(ctx->dsi->host)))
+		pwr = 0;
+	else if (ps == MSM_DPU_PANEL_ON)
+		pwr = 1;
+	else
+		pwr = 2;
+
+	if (pwr == 0)
+		hbm = 0;
+	else if (optical_hbm || hbm_state == SAMSUNG_ONEPLUS_HBM_ON)
+		hbm = 5;
+	else if (hbm_state == SAMSUNG_ONEPLUS_HBM_BRIGHTNESS ||
+		 hbm_state == SAMSUNG_ONEPLUS_HBM_BRIGHTNESS_UNKNOWN)
+		hbm = clamp_t(u32, READ_ONCE(ctx->hbm_level) ?: 1U, 1U, 4U);
+	else
+		hbm = 0;
+
+	if (pwr == 0)
+		dbv = 0;
+	else if (hbm == 5)
+		dbv = 4095;
+	else if (READ_ONCE(ctx->dbv_valid))
+		dbv = READ_ONCE(ctx->applied_dbv);
+	else
+		dbv = bl;
+
+	if (pwr != 0 && hbm == 0 && READ_ONCE(ctx->dc_pcc_active) &&
+	    (pcc_val >> 48)) {
+		pcc_en = 1;
+		r_pcc = (pcc_val >> 32) & 0xffffU;
+		g_pcc = (pcc_val >> 16) & 0xffffU;
+		b_pcc = pcc_val & 0xffffU;
+	} else {
+		pcc_en = 0;
+		r_pcc = MSM_DPU_PCC_IDENTITY;
+		g_pcc = MSM_DPU_PCC_IDENTITY;
+		b_pcc = MSM_DPU_PCC_IDENTITY;
+	}
+
+	oneplus_sm8150_dpu_read_roi_state(&roi_gen, &roi_sec);
+
+	seq_printf(m,
+		   "bl=%u dbv=%u dc_mode=%u pcc_en=%u r_pcc=%u g_pcc=%u b_pcc=%u hbm=%u fps=%u pwr=%u roi_gen=%llu roi_sec=%u\n",
+		   bl, dbv, dc_mode, pcc_en, r_pcc, g_pcc, b_pcc,
+		   hbm, fps, pwr, roi_gen, roi_sec ? 1U : 0U);
+	return 0;
+}
+
 static ssize_t samsung_oneplus_sensor_event_num_read(struct file *file,
 						     char __user *user_buf,
 						     size_t count, loff_t *ppos)
@@ -4591,6 +4663,8 @@ static void samsung_oneplus_init_sensor_proc(struct samsung_oneplus_dsc *ctx)
 	if (ctx->bl_sensor.dir) {
 		proc_create_single_data("brightness", 0444, ctx->bl_sensor.dir,
 					samsung_oneplus_brightness_show, ctx);
+		proc_create_single_data("optical_state", 0444, ctx->bl_sensor.dir,
+					samsung_oneplus_optical_state_show, ctx);
 		proc_create_data("brightness_event_num", 0444, ctx->bl_sensor.dir,
 				 &samsung_oneplus_sensor_event_num_ops,
 				 &ctx->bl_sensor);
