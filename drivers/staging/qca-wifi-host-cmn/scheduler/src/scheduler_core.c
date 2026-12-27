@@ -422,7 +422,7 @@ int scheduler_thread(void *arg)
 static void scheduler_flush_single_queue(struct scheduler_mq_type *mq)
 {
 	struct scheduler_msg *msg;
-	QDF_STATUS (*flush_cb)(struct scheduler_msg *);
+	scheduler_msg_process_fn_t flush_cb;
 
 	while ((msg = scheduler_mq_get(mq))) {
 		if (msg->flush_callback) {

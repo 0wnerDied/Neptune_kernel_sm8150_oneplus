@@ -7051,7 +7051,7 @@ QDF_STATUS hdd_update_smps_antenna_mode(struct hdd_context *hdd_ctx, int mode)
  * Return: None
  */
 static void
-wlan_hdd_soc_set_antenna_mode_cb(enum set_antenna_mode_status status,
+wlan_hdd_soc_set_antenna_mode_cb(u32 status,
 				 void *context)
 {
 	struct osif_request *request = NULL;
@@ -7130,7 +7130,7 @@ int hdd_set_antenna_mode(struct hdd_adapter *adapter,
 	}
 
 	params.set_antenna_mode_ctx = osif_request_cookie(request);
-	params.set_antenna_mode_resp = (void *)wlan_hdd_soc_set_antenna_mode_cb;
+	params.set_antenna_mode_resp = wlan_hdd_soc_set_antenna_mode_cb;
 	hdd_debug("Set antenna mode rx chains: %d tx chains: %d",
 		 params.num_rx_chains,
 		 params.num_tx_chains);
