@@ -10,7 +10,9 @@
 #include <linux/input.h>
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
+#include <linux/kmsg_dump.h>
 #include <linux/kobject.h>
+#include <linux/ktime.h>
 #include <linux/leds-aw8697.h>
 #include <linux/log2.h>
 #include <linux/module.h>
@@ -21,6 +23,9 @@
 #include <linux/pm_wakeup.h>
 #include <linux/proc_fs.h>
 #include <linux/property.h>
+#include <linux/qcom_early_wdt.h>
+#include <linux/reboot.h>
+#include <linux/sched/debug.h>
 #include <linux/seq_file.h>
 #include <linux/sysfs.h>
 #include <linux/uaccess.h>
@@ -31,6 +36,9 @@
 #define SLIDER_DEBOUNCE_MS		15
 #define SLIDER_BOOT_SYNC_FIRST_S	5
 #define SLIDER_BOOT_SYNC_SECOND_S	15
+#define SLIDER_RESCUE_WINDOW_NS		(4ULL * NSEC_PER_SEC)
+#define SLIDER_RESCUE_BOOT_LIMIT_NS	(300ULL * NSEC_PER_SEC)
+#define SLIDER_RESCUE_TOGGLES		3
 
 enum oneplus_slider_contact {
 	SLIDER_SILENT,
@@ -61,6 +69,7 @@ struct oneplus_slider {
 	int outer_limit;
 	int num_irqs;
 	bool calibrated;
+	bool recalibrating;
 	struct input_dev *input;
 	struct proc_dir_entry *proc_dir;
 	struct mutex lock;
@@ -70,6 +79,8 @@ struct oneplus_slider {
 	unsigned long reported;
 	unsigned int state;
 	unsigned int boot_sync_stage;
+	u64 rescue_first_ns;
+	unsigned int rescue_count;
 	bool wake_armed;
 };
 
@@ -102,6 +113,37 @@ static void oneplus_slider_debounce(struct oneplus_slider *slider)
 {
 	mod_delayed_work(system_freezable_wq, &slider->work,
 			 msecs_to_jiffies(SLIDER_DEBOUNCE_MS));
+}
+
+static void oneplus_slider_check_rescue(struct oneplus_slider *slider)
+{
+	u64 now = ktime_get_boottime_ns();
+
+	if (now >= SLIDER_RESCUE_BOOT_LIMIT_NS) {
+		slider->rescue_count = 0;
+		return;
+	}
+
+	if (!slider->rescue_count || now - slider->rescue_first_ns > SLIDER_RESCUE_WINDOW_NS) {
+		slider->rescue_first_ns = now;
+		slider->rescue_count = 1;
+		return;
+	}
+
+	if (++slider->rescue_count < SLIDER_RESCUE_TOGGLES)
+		return;
+
+	slider->rescue_count = 0;
+	dev_emerg(slider->dev,
+		  "alert slider 3x rescue: rebooting to fastboot\n");
+	if (IS_BUILTIN(CONFIG_ONEPLUS_ALERT_SLIDER))
+		show_state_filter(TASK_UNINTERRUPTIBLE);
+	qcom_early_wdt_set_fastboot_cookie();
+	qcom_pon_set_bootloader_mode();
+	reboot_mode = REBOOT_WARM;
+	if (IS_BUILTIN(CONFIG_ONEPLUS_ALERT_SLIDER))
+		kmsg_dump(KMSG_DUMP_PANIC);
+	emergency_restart();
 }
 
 static int oneplus_hall_sample(struct oneplus_slider *slider, int *down, int *up)
@@ -232,6 +274,7 @@ static void oneplus_hall_calibrate(struct oneplus_slider *slider, const int *val
 	guard(mutex)(&slider->lock);
 	memcpy(slider->calib, values, sizeof(slider->calib));
 	slider->calibrated = true;
+	slider->recalibrating = true;
 	oneplus_slider_debounce(slider);
 }
 
@@ -300,6 +343,7 @@ static ssize_t hall_set_value_store(struct device *dev, struct device_attribute 
 	guard(mutex)(&slider->lock);
 	slider->tolerance = v[0];
 	slider->outer_limit = v[1];
+	slider->recalibrating = true;
 	oneplus_slider_debounce(slider);
 	return count;
 }
@@ -422,7 +466,7 @@ static void oneplus_slider_report(struct oneplus_slider *slider, bool force)
 	char state_env[sizeof("STATE=USB=0\nUSB-HOST=0\n(null)=0")];
 	char *envp[3] = { name, state_env, NULL };
 	unsigned long active = 0;
-	unsigned int pos, key;
+	unsigned int prev_state, pos, key;
 	int ret;
 
 	guard(mutex)(&slider->lock);
@@ -438,14 +482,29 @@ static void oneplus_slider_report(struct oneplus_slider *slider, bool force)
 	if (!is_power_of_2(active))
 		return;
 
+	prev_state = slider->state;
 	pos = oneplus_slider_active_to_state(active);
-	if (pos != slider->state && pos != SLIDER_STATE_RING) {
+	if (pos != prev_state && pos != SLIDER_STATE_RING) {
 		struct device_node *haptic __free(device_node) =
 			of_parse_phandle(slider->dev->of_node, "oneplus,haptics", 0);
 
 		aw8697_stop_vibration(haptic);
 	}
 	WRITE_ONCE(slider->state, pos);
+
+	if (!force && !slider->recalibrating && prev_state != SLIDER_STATE_UNKNOWN &&
+	    pos != prev_state) {
+		int down, up;
+
+		/* Confirm Hall movement with a fresh conversion before rescue. */
+		if (slider->contacts ||
+		    (!oneplus_hall_sample(slider, &down, &up) &&
+		     oneplus_hall_position(slider, down, up) == active))
+			oneplus_slider_check_rescue(slider);
+	}
+	if (slider->recalibrating)
+		slider->rescue_count = 0;
+	slider->recalibrating = false;
 
 	if (!force && active == slider->reported)
 		return;
