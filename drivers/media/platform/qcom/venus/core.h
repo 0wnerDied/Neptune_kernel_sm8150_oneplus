@@ -398,6 +398,10 @@ struct venus_buffer {
 	struct list_head ref_list;
 	bool in_fw;
 	bool dmabuf_map_synced;
+	int msm_fd;
+	u32 msm_offset;
+	u32 input_tag;
+	u32 output_tag;
 	struct v4l2_rect crop;
 	u32 width;
 	u32 height;

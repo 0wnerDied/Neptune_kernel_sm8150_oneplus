@@ -197,6 +197,8 @@ int venus_msm_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 	struct venus_inst *inst = to_inst(file);
 	struct v4l2_plane planes[VIDEO_MAX_PLANES];
 	struct v4l2_plane *user_planes = buf->m.planes;
+	struct vb2_queue *vq;
+	struct vb2_buffer *vb;
 	unsigned int i;
 	int ret;
 
@@ -234,6 +236,18 @@ int venus_msm_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 		}
 	}
 
+	vq = v4l2_m2m_get_vq(inst->m2m_ctx, buf->type);
+	vb = vq ? vb2_get_buffer(vq, buf->index) : NULL;
+	if (vb && vb->state == VB2_BUF_STATE_DEQUEUED) {
+		struct venus_buffer *vbuf =
+			to_venus_buffer(to_vb2_v4l2_buffer(vb));
+
+		vbuf->msm_fd = planes[0].m.fd;
+		vbuf->msm_offset = planes[0].data_offset;
+		vbuf->input_tag = planes[0].reserved[5];
+		vbuf->output_tag = planes[0].reserved[6];
+	}
+
 	buf->memory = V4L2_MEMORY_DMABUF;
 	buf->m.planes = planes;
 	ret = v4l2_m2m_ioctl_qbuf(file, fh, buf);
@@ -249,6 +263,7 @@ int venus_msm_dqbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 {
 	struct venus_inst *inst = to_inst(file);
 	struct vb2_queue *vq;
+	struct vb2_buffer *vb;
 	unsigned int i;
 	int ret;
 
@@ -265,38 +280,41 @@ int venus_msm_dqbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 	if (ret)
 		return ret;
 
+	vb = vb2_get_buffer(vq, buf->index);
 	for (i = 0; i < buf->length; i++) {
 		struct v4l2_plane *plane = &buf->m.planes[i];
 
+		memset(plane->reserved, 0, sizeof(plane->reserved));
 		plane->reserved[0] = plane->m.fd;
 		plane->reserved[1] = plane->data_offset;
 		plane->bytesused -= min(plane->bytesused, plane->data_offset);
 	}
 
-	if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
-	    V4L2_TYPE_IS_CAPTURE(buf->type) && buf->length) {
-		struct vb2_buffer *vb = vb2_get_buffer(vq, buf->index);
-		struct v4l2_plane *plane = &buf->m.planes[0];
-		struct v4l2_rect crop = inst->crop;
-		u32 width = inst->width;
-		u32 height = inst->height;
+	if (vb && buf->length) {
+		struct venus_buffer *vbuf =
+			to_venus_buffer(to_vb2_v4l2_buffer(vb));
 
-		if (vb) {
-			struct venus_buffer *vbuf = to_venus_buffer(to_vb2_v4l2_buffer(vb));
+		if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
+		    V4L2_TYPE_IS_CAPTURE(buf->type)) {
+			struct v4l2_rect crop = vbuf->crop;
+			u32 width = vbuf->width;
+			u32 height = vbuf->height;
 
-			if (vbuf->width && vbuf->height) {
-				crop = vbuf->crop;
-				width = vbuf->width;
-				height = vbuf->height;
+			if (!width || !height) {
+				crop = inst->crop;
+				width = inst->width;
+				height = inst->height;
 			}
+			buf->m.planes[0].reserved[2] = crop.left;
+			buf->m.planes[0].reserved[3] = crop.top;
+			buf->m.planes[0].reserved[4] = crop.width;
+			buf->m.planes[0].reserved[5] = crop.height;
+			buf->m.planes[0].reserved[6] = width;
+			buf->m.planes[0].reserved[7] = height;
+		} else {
+			buf->m.planes[0].reserved[5] = vbuf->input_tag;
+			buf->m.planes[0].reserved[6] = vbuf->output_tag;
 		}
-
-		plane->reserved[2] = crop.left;
-		plane->reserved[3] = crop.top;
-		plane->reserved[4] = crop.width;
-		plane->reserved[5] = crop.height;
-		plane->reserved[6] = width;
-		plane->reserved[7] = height;
 	}
 
 	return 0;

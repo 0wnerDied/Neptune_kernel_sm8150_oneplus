@@ -1681,7 +1681,6 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 {
 	enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
 	struct vb2_v4l2_buffer *vbuf;
-	struct venus_buffer *buf;
 	struct vb2_buffer *vb;
 	unsigned int type;
 
@@ -1705,13 +1704,14 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	vb = &vbuf->vb2_buf;
 
 	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-		buf = to_venus_buffer(vbuf);
-		buf->crop = inst->crop;
-		buf->width = inst->width;
-		buf->height = inst->height;
+		if (inst->core->msm_vidc) {
+			struct venus_buffer *vbuf_priv = to_venus_buffer(vbuf);
 
-		if (inst->core->msm_vidc)
 			bytesused += data_offset;
+			vbuf_priv->crop = inst->crop;
+			vbuf_priv->width = inst->width;
+			vbuf_priv->height = inst->height;
+		}
 		vb2_set_plane_payload(vb, 0, bytesused);
 		vb->planes[0].data_offset = data_offset;
 		vb->timestamp = timestamp_us * NSEC_PER_USEC;
