@@ -933,6 +933,8 @@ void cgroup_update_frozen(struct cgroup *cgrp);
 void cgroup_freeze(struct cgroup *cgrp, bool freeze);
 void cgroup_freezer_migrate_task(struct task_struct *task, struct cgroup *src,
 				 struct cgroup *dst);
+struct cgroup *cgroup_freezer_demand_thaw_acquire(struct task_struct *tsk);
+void cgroup_freezer_demand_thaw_release(struct cgroup *cgrp);
 
 static inline bool cgroup_task_frozen(struct task_struct *task)
 {
@@ -963,6 +965,13 @@ static inline bool pid_is_cgroup_frozen(struct pid *pid)
 
 static inline void cgroup_enter_frozen(void) { }
 static inline void cgroup_leave_frozen(bool always_leave) { }
+static inline struct cgroup *
+cgroup_freezer_demand_thaw_acquire(struct task_struct *tsk)
+{
+	return NULL;
+}
+
+static inline void cgroup_freezer_demand_thaw_release(struct cgroup *cgrp) { }
 static inline bool cgroup_task_frozen(struct task_struct *task)
 {
 	return false;

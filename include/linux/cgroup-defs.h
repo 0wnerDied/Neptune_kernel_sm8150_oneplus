@@ -454,6 +454,9 @@ struct cgroup_freezer_state {
 	/* Should the cgroup actually be frozen? */
 	bool e_freeze;
 
+	/* Active kernel demand-thaw holds (protected by cgroup_mutex) */
+	unsigned int demand_thaw_cnt;
+
 	/* Fields below are protected by css_set_lock */
 
 	/* Number of frozen descendant cgroups */

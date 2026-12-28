@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/cgroup.h>
+#include <linux/export.h>
 #include <linux/jiffies.h>
 #include <linux/oneplus/sm8150.h>
 #include <linux/sched.h>
@@ -619,10 +620,15 @@ void cgroup_freeze(struct cgroup *cgrp, bool freeze)
 		}
 
 		/*
-		 * Do change actual state: freeze or unfreeze.
+		 * Transition actual state unless a temporary kernel
+		 * demand-thaw hold is keeping the cgroup unfrozen.
 		 */
-		cgroup_do_freeze(dsct, freeze, ts_nsec);
-		applied = true;
+		if (!dsct->freezer.demand_thaw_cnt &&
+		    test_bit(CGRP_FREEZE, &dsct->flags) !=
+		    dsct->freezer.e_freeze) {
+			cgroup_do_freeze(dsct, dsct->freezer.e_freeze, ts_nsec);
+			applied = true;
+		}
 	}
 
 	/*
@@ -639,3 +645,47 @@ void cgroup_freeze(struct cgroup *cgrp, bool freeze)
 		cgroup_file_notify(&cgrp->events_file);
 	}
 }
+
+struct cgroup *cgroup_freezer_demand_thaw_acquire(struct task_struct *tsk)
+{
+	struct cgroup *cgrp;
+
+	if (!tsk)
+		return NULL;
+
+	cgroup_lock();
+	spin_lock_irq(&css_set_lock);
+	cgrp = task_dfl_cgroup(tsk);
+	if (!cgrp || !cgroup_parent(cgrp) || cgroup_is_dead(cgrp) ||
+	    !css_tryget(&cgrp->self))
+		cgrp = NULL;
+	spin_unlock_irq(&css_set_lock);
+
+	if (cgrp && !cgrp->freezer.demand_thaw_cnt++ &&
+	    test_bit(CGRP_FREEZE, &cgrp->flags))
+		cgroup_do_freeze(cgrp, false, ktime_get_ns());
+	cgroup_unlock();
+
+	return cgrp;
+}
+EXPORT_SYMBOL_GPL(cgroup_freezer_demand_thaw_acquire);
+
+void cgroup_freezer_demand_thaw_release(struct cgroup *cgrp)
+{
+	if (!cgrp)
+		return;
+
+	cgroup_lock();
+	if (!WARN_ON_ONCE(!cgrp->freezer.demand_thaw_cnt)) {
+		cgrp->freezer.demand_thaw_cnt--;
+		if (!cgrp->freezer.demand_thaw_cnt &&
+		    cgrp->freezer.e_freeze &&
+		    !test_bit(CGRP_FREEZE, &cgrp->flags) &&
+		    !cgroup_is_dead(cgrp))
+			cgroup_do_freeze(cgrp, true, ktime_get_ns());
+	}
+	cgroup_unlock();
+
+	css_put(&cgrp->self);
+}
+EXPORT_SYMBOL_GPL(cgroup_freezer_demand_thaw_release);
