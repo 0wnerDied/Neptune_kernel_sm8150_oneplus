@@ -46,7 +46,6 @@ struct netlink_sock {
 	void			(*netlink_release)(struct sock *sk,
 						   unsigned long *groups);
 	struct module		*module;
-	struct pid		*owner_pid;
 
 	struct rhash_head	node;
 	struct rcu_head		rcu;
