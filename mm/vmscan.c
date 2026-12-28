@@ -7742,9 +7742,38 @@ clear_reclaim_active(pg_data_t *pgdat, int highest_zoneidx)
  * or lower is eligible for reclaim until at least one usable zone is
  * balanced.
  */
+static cpumask_t kswapd_gold_mask __read_mostly;
+
+static bool pgdat_below_low_wmark(pg_data_t *pgdat, int order,
+				  int highest_zoneidx)
+{
+	struct zone *zone;
+	int i;
+
+	for_each_managed_zone_pgdat(zone, pgdat, i, highest_zoneidx) {
+		if (!zone_watermark_ok(zone, order, low_wmark_pages(zone),
+				       highest_zoneidx, 0))
+			return true;
+	}
+
+	return false;
+}
+
+static void kswapd_set_cluster_affinity(bool expand_gold)
+{
+	if (cpumask_empty(cpu_lp_mask))
+		return;
+
+	if (expand_gold && !cpumask_empty(&kswapd_gold_mask))
+		set_cpus_allowed_ptr(current, &kswapd_gold_mask);
+	else
+		set_cpus_allowed_ptr(current, cpu_lp_mask);
+}
+
 static int balance_pgdat(pg_data_t *pgdat, int order, int highest_zoneidx)
 {
 	int i;
+	bool kswapd_gold_expanded = false;
 	unsigned long nr_soft_reclaimed;
 	unsigned long nr_soft_scanned;
 	unsigned long pflags;
@@ -7850,6 +7879,15 @@ restart:
 		 * referenced before reclaiming. All pages are rotated
 		 * regardless of classzone as this is about consistent aging.
 		 */
+		if (!kswapd_gold_expanded &&
+		    (sc.priority < DEF_PRIORITY - 2 ||
+		     pgdat_below_low_wmark(pgdat, sc.order, highest_zoneidx))) {
+			__fs_reclaim_release(_THIS_IP_);
+			kswapd_set_cluster_affinity(true);
+			__fs_reclaim_acquire(_THIS_IP_);
+			kswapd_gold_expanded = true;
+		}
+
 		kswapd_age_node(pgdat, &sc);
 
 		/* Call soft limit reclaim before calling shrink_node. */
@@ -7952,6 +7990,9 @@ out:
 	__fs_reclaim_release(_THIS_IP_);
 	psi_memstall_leave(&pflags);
 	set_task_reclaim_state(current, NULL);
+
+	if (kswapd_gold_expanded)
+		kswapd_set_cluster_affinity(false);
 
 	trace_mm_vmscan_balance_pgdat_end(pgdat->node_id, sc.order,
 					  highest_zoneidx, sc.nr_reclaimed);
@@ -8328,9 +8369,13 @@ void __meminit kswapd_run(int nid)
 			BUG_ON(system_state < SYSTEM_RUNNING);
 			pgdat->kswapd = NULL;
 		} else {
-			if (!cpumask_empty(cpu_lp_mask))
+			if (!cpumask_empty(cpu_lp_mask)) {
+				if (!cpumask_empty(cpu_perf_mask))
+					cpumask_or(&kswapd_gold_mask,
+						   cpu_lp_mask, cpu_perf_mask);
 				kthread_affine_preferred(pgdat->kswapd,
 							 cpu_lp_mask);
+			}
 			wake_up_process(pgdat->kswapd);
 		}
 	}
