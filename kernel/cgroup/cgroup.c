@@ -2123,7 +2123,7 @@ static void init_cgroup_housekeeping(struct cgroup *cgrp)
 	INIT_LIST_HEAD(&cgrp->self.children);
 	INIT_LIST_HEAD(&cgrp->cset_links);
 	INIT_LIST_HEAD(&cgrp->pidlists);
-	INIT_LIST_HEAD(&cgrp->freezer.reclaim_node);
+	cgroup_freezer_init(cgrp);
 	mutex_init(&cgrp->pidlist_mutex);
 	cgrp->self.cgroup = cgrp;
 	cgrp->self.flags |= CSS_ONLINE;
@@ -5756,6 +5756,7 @@ static void css_free_rwork_fn(struct work_struct *work)
 		if (!cgroup_on_dfl(cgrp))
 			cgroup1_pidlist_destroy_all(cgrp);
 		cancel_work_sync(&cgrp->release_agent_work);
+		cgroup_freezer_destroy(cgrp);
 		bpf_cgrp_storage_free(cgrp);
 
 		if (cgroup_parent(cgrp)) {
@@ -6393,6 +6394,7 @@ static int cgroup_destroy_locked(struct cgroup *cgrp)
 	spin_unlock_irq(&css_set_lock);
 
 	cgroup_freezer_reclaim_cancel(cgrp);
+	cgroup_freezer_ptrace_thaw_cancel(cgrp);
 
 	for_each_css(css, ssid, cgrp)
 		kill_css_sync(css);

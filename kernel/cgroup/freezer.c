@@ -9,6 +9,7 @@
 #include <linux/sched/signal.h>
 #include <linux/spinlock.h>
 #include <linux/swap.h>
+#include <linux/workqueue.h>
 #include <linux/zswapd.h>
 
 #include "cgroup-internal.h"
@@ -670,12 +671,10 @@ struct cgroup *cgroup_freezer_demand_thaw_acquire(struct task_struct *tsk)
 }
 EXPORT_SYMBOL_GPL(cgroup_freezer_demand_thaw_acquire);
 
-void cgroup_freezer_demand_thaw_release(struct cgroup *cgrp)
+static void cgroup_freezer_demand_thaw_put_locked(struct cgroup *cgrp)
 {
-	if (!cgrp)
-		return;
+	lockdep_assert_held(&cgroup_mutex);
 
-	cgroup_lock();
 	if (!WARN_ON_ONCE(!cgrp->freezer.demand_thaw_cnt)) {
 		cgrp->freezer.demand_thaw_cnt--;
 		if (!cgrp->freezer.demand_thaw_cnt &&
@@ -684,8 +683,204 @@ void cgroup_freezer_demand_thaw_release(struct cgroup *cgrp)
 		    !cgroup_is_dead(cgrp))
 			cgroup_do_freeze(cgrp, true, ktime_get_ns());
 	}
+}
+
+void cgroup_freezer_demand_thaw_release(struct cgroup *cgrp)
+{
+	if (!cgrp)
+		return;
+
+	cgroup_lock();
+	cgroup_freezer_demand_thaw_put_locked(cgrp);
 	cgroup_unlock();
 
 	css_put(&cgrp->self);
 }
 EXPORT_SYMBOL_GPL(cgroup_freezer_demand_thaw_release);
+
+/*
+ * Asynchronous demand-thaw kick for frozen ptrace tracers whose tracee just
+ * entered EXIT_ZOMBIE. freezer_ptrace_lock is a leaf IRQ-safe spinlock that
+ * protects ptrace_thaw_queued, ptrace_thaw_active, and ptrace_thaw_until;
+ * neither cgroup_mutex nor css_put() is called under it. A single css
+ * reference is held from css_tryget() across ptrace_thaw_work and
+ * ptrace_thaw_release_work until teardown or final release.
+ */
+#define FREEZER_PTRACE_THAW_HOLD_MS	1500U
+
+static DEFINE_SPINLOCK(freezer_ptrace_lock);
+
+static void freezer_ptrace_thaw_release_work_fn(struct work_struct *work)
+{
+	struct cgroup *cgrp = container_of(to_delayed_work(work), struct cgroup,
+					   freezer.ptrace_thaw_release_work);
+	unsigned long flags, now, delay = 0;
+	bool requeue_release = false;
+	bool requeue_acquire = false;
+
+	spin_lock_irqsave(&freezer_ptrace_lock, flags);
+	now = jiffies;
+	if (!cgroup_is_dead(cgrp) &&
+	    time_before(now, cgrp->freezer.ptrace_thaw_until)) {
+		delay = cgrp->freezer.ptrace_thaw_until - now;
+		requeue_release = true;
+	}
+	spin_unlock_irqrestore(&freezer_ptrace_lock, flags);
+
+	if (requeue_release) {
+		queue_delayed_work(system_freezable_wq,
+				   &cgrp->freezer.ptrace_thaw_release_work,
+				   delay);
+		return;
+	}
+
+	cgroup_lock();
+	cgroup_freezer_demand_thaw_put_locked(cgrp);
+	cgroup_unlock();
+
+	spin_lock_irqsave(&freezer_ptrace_lock, flags);
+	if (!cgroup_is_dead(cgrp) &&
+	    time_before(jiffies, cgrp->freezer.ptrace_thaw_until)) {
+		cgrp->freezer.ptrace_thaw_active = false;
+		cgrp->freezer.ptrace_thaw_queued = true;
+		requeue_acquire = true;
+	} else {
+		cgrp->freezer.ptrace_thaw_active = false;
+	}
+	spin_unlock_irqrestore(&freezer_ptrace_lock, flags);
+
+	if (requeue_acquire) {
+		queue_work(system_freezable_wq,
+			   &cgrp->freezer.ptrace_thaw_work);
+		return;
+	}
+
+	css_put(&cgrp->self);
+}
+
+static void freezer_ptrace_thaw_work_fn(struct work_struct *work)
+{
+	struct cgroup *cgrp = container_of(work, struct cgroup,
+					   freezer.ptrace_thaw_work);
+	unsigned long flags, now, delay;
+	bool acquired = false;
+
+	cgroup_lock();
+	if (!cgroup_is_dead(cgrp) &&
+	    (test_bit(CGRP_FREEZE, &cgrp->flags) || cgrp->freezer.e_freeze)) {
+		if (!cgrp->freezer.demand_thaw_cnt++ &&
+		    test_bit(CGRP_FREEZE, &cgrp->flags))
+			cgroup_do_freeze(cgrp, false, ktime_get_ns());
+		acquired = true;
+	}
+	cgroup_unlock();
+
+	if (!acquired) {
+		spin_lock_irqsave(&freezer_ptrace_lock, flags);
+		cgrp->freezer.ptrace_thaw_queued = false;
+		spin_unlock_irqrestore(&freezer_ptrace_lock, flags);
+		css_put(&cgrp->self);
+		return;
+	}
+
+	spin_lock_irqsave(&freezer_ptrace_lock, flags);
+	now = jiffies;
+	if (!cgroup_is_dead(cgrp) &&
+	    time_after(cgrp->freezer.ptrace_thaw_until, now))
+		delay = cgrp->freezer.ptrace_thaw_until - now;
+	else
+		delay = 0;
+	cgrp->freezer.ptrace_thaw_queued = false;
+	cgrp->freezer.ptrace_thaw_active = true;
+	spin_unlock_irqrestore(&freezer_ptrace_lock, flags);
+
+	queue_delayed_work(system_freezable_wq,
+			   &cgrp->freezer.ptrace_thaw_release_work, delay);
+}
+
+void cgroup_freezer_init(struct cgroup *cgrp)
+{
+	INIT_LIST_HEAD(&cgrp->freezer.reclaim_node);
+	INIT_WORK(&cgrp->freezer.ptrace_thaw_work,
+		  freezer_ptrace_thaw_work_fn);
+	INIT_DELAYED_WORK(&cgrp->freezer.ptrace_thaw_release_work,
+			  freezer_ptrace_thaw_release_work_fn);
+}
+
+void cgroup_freezer_ptrace_thaw_cancel(struct cgroup *cgrp)
+{
+	unsigned long flags;
+	bool drop_acquired = false;
+	bool drop_queued = false;
+
+	lockdep_assert_held(&cgroup_mutex);
+
+	if (cancel_work(&cgrp->freezer.ptrace_thaw_work)) {
+		spin_lock_irqsave(&freezer_ptrace_lock, flags);
+		if (cgrp->freezer.ptrace_thaw_queued) {
+			cgrp->freezer.ptrace_thaw_queued = false;
+			drop_queued = true;
+		}
+		spin_unlock_irqrestore(&freezer_ptrace_lock, flags);
+	}
+
+	if (cancel_delayed_work(&cgrp->freezer.ptrace_thaw_release_work)) {
+		spin_lock_irqsave(&freezer_ptrace_lock, flags);
+		if (cgrp->freezer.ptrace_thaw_active) {
+			cgrp->freezer.ptrace_thaw_active = false;
+			drop_acquired = true;
+		}
+		spin_unlock_irqrestore(&freezer_ptrace_lock, flags);
+	}
+
+	if (drop_acquired) {
+		cgroup_freezer_demand_thaw_put_locked(cgrp);
+		css_put(&cgrp->self);
+	}
+
+	if (drop_queued)
+		css_put(&cgrp->self);
+}
+
+void cgroup_freezer_destroy(struct cgroup *cgrp)
+{
+	cancel_work_sync(&cgrp->freezer.ptrace_thaw_work);
+	cancel_delayed_work_sync(&cgrp->freezer.ptrace_thaw_release_work);
+}
+
+void cgroup_freezer_kick_ptrace_tracer(struct task_struct *tracer)
+{
+	struct cgroup *cgrp;
+	unsigned long flags;
+	bool queue_acquire = false;
+
+	if (!tracer)
+		return;
+
+	rcu_read_lock();
+	cgrp = task_dfl_cgroup(tracer);
+	if (!cgrp || !cgroup_parent(cgrp) || cgroup_is_dead(cgrp) ||
+	    (!test_bit(CGRP_FREEZE, &cgrp->flags) &&
+	     !READ_ONCE(cgrp->freezer.e_freeze))) {
+		rcu_read_unlock();
+		return;
+	}
+
+	spin_lock_irqsave(&freezer_ptrace_lock, flags);
+	if (cgrp->freezer.ptrace_thaw_queued ||
+	    cgrp->freezer.ptrace_thaw_active) {
+		cgrp->freezer.ptrace_thaw_until =
+			jiffies + msecs_to_jiffies(FREEZER_PTRACE_THAW_HOLD_MS);
+	} else if (!cgroup_is_dead(cgrp) && css_tryget(&cgrp->self)) {
+		cgrp->freezer.ptrace_thaw_queued = true;
+		cgrp->freezer.ptrace_thaw_until =
+			jiffies + msecs_to_jiffies(FREEZER_PTRACE_THAW_HOLD_MS);
+		queue_acquire = true;
+	}
+	spin_unlock_irqrestore(&freezer_ptrace_lock, flags);
+	rcu_read_unlock();
+
+	if (queue_acquire)
+		queue_work(system_freezable_wq,
+			   &cgrp->freezer.ptrace_thaw_work);
+}

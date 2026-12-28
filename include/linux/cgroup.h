@@ -935,6 +935,7 @@ void cgroup_freezer_migrate_task(struct task_struct *task, struct cgroup *src,
 				 struct cgroup *dst);
 struct cgroup *cgroup_freezer_demand_thaw_acquire(struct task_struct *tsk);
 void cgroup_freezer_demand_thaw_release(struct cgroup *cgrp);
+void cgroup_freezer_kick_ptrace_tracer(struct task_struct *tracer);
 
 static inline bool cgroup_task_frozen(struct task_struct *task)
 {
@@ -972,6 +973,7 @@ cgroup_freezer_demand_thaw_acquire(struct task_struct *tsk)
 }
 
 static inline void cgroup_freezer_demand_thaw_release(struct cgroup *cgrp) { }
+static inline void cgroup_freezer_kick_ptrace_tracer(struct task_struct *tracer) { }
 static inline bool cgroup_task_frozen(struct task_struct *task)
 {
 	return false;

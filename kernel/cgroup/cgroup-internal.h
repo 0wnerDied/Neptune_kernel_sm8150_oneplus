@@ -268,6 +268,9 @@ int cgroup_task_count(const struct cgroup *cgrp);
 /*
  * freezer.c
  */
+void cgroup_freezer_init(struct cgroup *cgrp);
+void cgroup_freezer_destroy(struct cgroup *cgrp);
+void cgroup_freezer_ptrace_thaw_cancel(struct cgroup *cgrp);
 void cgroup_freezer_reclaim_cancel(struct cgroup *cgrp);
 
 /*

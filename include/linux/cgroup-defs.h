@@ -457,6 +457,13 @@ struct cgroup_freezer_state {
 	/* Active kernel demand-thaw holds (protected by cgroup_mutex) */
 	unsigned int demand_thaw_cnt;
 
+	/* Asynchronous tracer demand-thaw state (protected by freezer_ptrace_lock) */
+	bool ptrace_thaw_queued;
+	bool ptrace_thaw_active;
+	unsigned long ptrace_thaw_until;
+	struct work_struct ptrace_thaw_work;
+	struct delayed_work ptrace_thaw_release_work;
+
 	/* Fields below are protected by css_set_lock */
 
 	/* Number of frozen descendant cgroups */

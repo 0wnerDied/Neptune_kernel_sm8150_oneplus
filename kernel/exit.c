@@ -749,7 +749,7 @@ static void forget_original_parent(struct task_struct *father,
 static void exit_notify(struct task_struct *tsk, int group_dead)
 {
 	bool autoreap;
-	struct task_struct *p, *n;
+	struct task_struct *p, *n, *tracer = NULL;
 	LIST_HEAD(dead);
 
 	write_lock_irq(&tasklist_lock);
@@ -764,6 +764,8 @@ static void exit_notify(struct task_struct *tsk, int group_dead)
 		int sig = thread_group_empty(tsk) && !ptrace_reparented(tsk)
 			  ? tsk->exit_signal : SIGCHLD;
 		autoreap = do_notify_parent(tsk, sig);
+		if (!autoreap && tsk->parent)
+			tracer = get_task_struct(tsk->parent);
 	} else if (thread_group_leader(tsk)) {
 		autoreap = thread_group_empty(tsk) &&
 			   do_notify_parent(tsk, tsk->exit_signal);
@@ -782,6 +784,11 @@ static void exit_notify(struct task_struct *tsk, int group_dead)
 	if (unlikely(tsk->signal->notify_count < 0))
 		wake_up_process(tsk->signal->group_exec_task);
 	write_unlock_irq(&tasklist_lock);
+
+	if (unlikely(tracer)) {
+		cgroup_freezer_kick_ptrace_tracer(tracer);
+		put_task_struct(tracer);
+	}
 
 	list_for_each_entry_safe(p, n, &dead, ptrace_entry) {
 		list_del_init(&p->ptrace_entry);
