@@ -49,8 +49,9 @@
 					 MS_NOSUID | MS_NODEV | MS_NOEXEC)
 #define ICE_STAGE2_POLL_MS		1000
 #define ICE_STAGE2_MAX_TRIES		120
-#define ICE_VM_SWAPPINESS		100
-#define ICE_WMARK_SCALE_FACTOR		65
+#define ICE_VM_SWAPPINESS		140
+#define ICE_WMARK_SCALE_FACTOR		20
+#define ICE_MIN_FREE_KBYTES		32768
 #define ICE_VM_REENFORCE_DELAY_MS	8000
 
 struct ice_memory_profile {
@@ -61,9 +62,9 @@ struct ice_memory_profile {
 };
 
 static const struct ice_memory_profile ice_profiles[] = {
-	{ 96, 150, 250, 350 },
-	{ 128, 200, 300, 400 },
-	{ 192, 250, 400, 500 },
+	{ 96, 200, 350, 550 },
+	{ 128, 250, 400, 650 },
+	{ 192, 250, 400, 650 },
 };
 
 static const char ice_stage2_script_fmt[] =
@@ -78,9 +79,9 @@ static const char ice_stage2_script_fmt[] =
 	"/system/bin/cmd device_config put activity_manager use_oom_re_ranking false &&\n"
 	"/system/bin/cmd device_config put activity_manager use_tiered_cached_adj false &&\n"
 	"/system/bin/cmd device_config put activity_manager_native_boot use_freezer true &&\n"
-	"/system/bin/cmd device_config put activity_manager_native_boot freeze_debounce_timeout 5000 &&\n"
+	"/system/bin/cmd device_config put activity_manager_native_boot freeze_debounce_timeout 15000 &&\n"
 	"(/system/bin/cmd device_config delete activity_manager_native_boot freeze_binder_divisor || true) &&\n"
-	"/system/bin/cmd device_config put activity_manager_native_boot freeze_binder_enabled true &&\n"
+	"/system/bin/cmd device_config put activity_manager_native_boot freeze_binder_enabled false &&\n"
 	"/system/bin/cmd device_config put activity_manager_native_boot freeze_binder_divisor 2 &&\n"
 	"/system/bin/cmd device_config put activity_manager_native_boot freeze_binder_threshold 100 &&\n"
 	"/system/bin/cmd device_config put activity_manager_native_boot freeze_binder_offset 50 &&\n"
@@ -89,12 +90,12 @@ static const char ice_stage2_script_fmt[] =
 	"/system/bin/cmd device_config put lmkd_native psi_partial_stall_ms %u &&\n"
 	"/system/bin/cmd device_config put lmkd_native psi_complete_stall_ms %u &&\n"
 	"/system/bin/cmd device_config put lmkd_native swap_free_low_percentage 5 &&\n"
-	"/system/bin/cmd device_config put lmkd_native swap_util_max 100 &&\n"
+	"/system/bin/cmd device_config put lmkd_native swap_util_max 95 &&\n"
 	"/system/bin/cmd device_config put lmkd_native thrashing_limit 100 &&\n"
 	"/system/bin/cmd device_config put lmkd_native thrashing_limit_critical 200 &&\n"
-	"/system/bin/cmd device_config put lmkd_native thrashing_limit_decay 10 &&\n"
-	"/system/bin/cmd device_config put lmkd_native kill_heaviest_task false &&\n"
-	"/system/bin/cmd device_config put lmkd_native kill_timeout_ms 100 &&\n"
+	"/system/bin/cmd device_config put lmkd_native thrashing_limit_decay 25 &&\n"
+	"/system/bin/cmd device_config put lmkd_native kill_heaviest_task true &&\n"
+	"/system/bin/cmd device_config put lmkd_native kill_timeout_ms 250 &&\n"
 	"/system/bin/cmd device_config put device_idle light_after_inactive_to 60000 &&\n"
 	"/system/bin/cmd device_config put device_idle light_idle_to 300000 &&\n"
 	"/system/bin/cmd device_config put device_idle inactive_to 300000 &&\n"
@@ -106,6 +107,13 @@ static const char ice_stage2_script_fmt[] =
 	"/system/bin/cmd device_config put device_idle idle_pending_to 120000 &&\n"
 	"/system/bin/cmd device_config put device_idle max_idle_pending_to 300000 &&\n"
 	"/system/bin/cmd device_config put device_idle idle_to 3600000 &&\n"
+	"(echo 0-7 > /dev/cpuset/top-app/cpus || true) &&\n"
+	"(echo 0-7 > /dev/cpuset/foreground/cpus || true) &&\n"
+	"([ ! -f /dev/cpuset/foreground/boost/cpus ] || echo 0-7 > /dev/cpuset/foreground/boost/cpus || true) &&\n"
+	"(echo 0-7 > /dev/cpuset/system-background/cpus || true) &&\n"
+	"(echo 0-7 > /dev/cpuset/restricted/cpus || true) &&\n"
+	"(echo 0-2 > /dev/cpuset/background/cpus || true) &&\n"
+	"(/system/bin/lmkd --reinit || true) &&\n"
 	"/system/bin/setprop lmkd.reinit 1\n";
 
 static const struct ice_memory_profile *ice_profile;
@@ -153,6 +161,30 @@ static bool ice_build_prop_matches(const char *buf, size_t len)
 					true);
 }
 
+static char *ice_xml_find_uncommented(char *xml, const char *needle)
+{
+	char *p = xml;
+
+	while (*p) {
+		char *hit = strstr(p, needle);
+		char *cmt;
+
+		if (!hit)
+			return NULL;
+
+		cmt = strstr(p, "<!--");
+		if (!cmt || hit < cmt)
+			return hit;
+
+		p = strstr(cmt + 4, "-->");
+		if (!p)
+			return NULL;
+		p += 3;
+	}
+
+	return NULL;
+}
+
 static char *ice_xml_set_prop(char *xml, const char *name, const char *val)
 {
 	char needle[96];
@@ -164,7 +196,7 @@ static char *ice_xml_set_prop(char *xml, const char *name, const char *val)
 		return NULL;
 
 	val_len = strlen(val);
-	pos = strstr(xml, needle);
+	pos = ice_xml_find_uncommented(xml, needle);
 	if (pos) {
 		tag_end = strchr(pos, '>');
 		if (!tag_end)
@@ -190,7 +222,7 @@ static char *ice_xml_set_prop(char *xml, const char *name, const char *val)
 		return out;
 	}
 
-	insert_at = strstr(xml, "</PerfConfigs>");
+	insert_at = ice_xml_find_uncommented(xml, "</PerfConfigs>");
 	if (!insert_at)
 		return NULL;
 
@@ -207,15 +239,35 @@ static char *ice_xml_set_prop(char *xml, const char *name, const char *val)
 static char *ice_build_perf_xml(const char *raw, size_t len,
 				const struct ice_memory_profile *prof)
 {
-	char cached_str[16], scrit_str[16];
+	char cached_str[16], partial_str[16], complete_str[16], scrit_str[16];
 	const struct {
 		const char *name;
 		const char *val;
 	} updates[] = {
-		{ "ro.vendor.qti.sys.fw.bg_apps_limit", cached_str },
+		{ "ro.lmk.use_psi", "true" },
+		{ "ro.lmk.use_new_strategy_dup", "false" },
+		{ "ro.lmk.nstrat_psi_partial_ms", partial_str },
+		{ "ro.lmk.psi_partial_stall_ms", partial_str },
+		{ "ro.lmk.nstrat_psi_complete_ms", complete_str },
+		{ "ro.lmk.psi_complete_stall_ms", complete_str },
 		{ "ro.lmk.psi_scrit_complete_stall_ms", scrit_str },
+		{ "ro.lmk.cache_percent", "35" },
+		{ "ro.lmk.kill_heaviest_task", "true" },
+		{ "ro.lmk.kill_heaviest_task_dup", "true" },
+		{ "ro.lmk.kill_timeout_ms", "250" },
+		{ "ro.lmk.kill_timeout_ms_dup", "250" },
+		{ "ro.lmk.thrashing_limit", "100" },
 		{ "ro.lmk.thrashing_threshold", "100" },
+		{ "ro.lmk.thrashing_limit_decay", "25" },
+		{ "ro.lmk.thrashing_decay", "25" },
+		{ "ro.lmk.swap_free_low_percentage", "5" },
 		{ "ro.lmk.nstrat_low_swap", "5" },
+		{ "ro.lmk.swap_util_max", "95" },
+		{ "ro.vendor.qti.sys.fw.bg_apps_limit", cached_str },
+		{ "ro.vendor.qti.sys.fw.bservice_enable", "true" },
+		{ "ro.vendor.qti.sys.fw.bservice_limit", "16" },
+		{ "ro.vendor.qti.sys.fw.bservice_age", "10000" },
+		{ "ro.vendor.qti.sys.fw.use_trim_settings", "false" },
 	};
 	char *cur, *next;
 	int i;
@@ -224,6 +276,8 @@ static char *ice_build_perf_xml(const char *raw, size_t len,
 		return NULL;
 
 	snprintf(cached_str, sizeof(cached_str), "%u", prof->cached);
+	snprintf(partial_str, sizeof(partial_str), "%u", prof->partial_ms);
+	snprintf(complete_str, sizeof(complete_str), "%u", prof->complete_ms);
 	snprintf(scrit_str, sizeof(scrit_str), "%u", prof->scrit_complete_ms);
 
 	cur = kmemdup_nul(raw, len, GFP_KERNEL);
@@ -410,7 +464,7 @@ static int ice_bind_mount_ro(const char *src, const char *dst)
 static int ice_stage_dlkm(unsigned int cached)
 {
 	struct path path;
-	char prop[64];
+	char prop[256];
 	int len, ret;
 
 	if (kern_path(ICE_SYSTEM_DLKM_DIR, LOOKUP_FOLLOW | LOOKUP_DIRECTORY,
@@ -424,7 +478,12 @@ static int ice_stage_dlkm(unsigned int cached)
 	}
 
 	len = snprintf(prop, sizeof(prop),
-		       "ro.vendor.qti.sys.fw.bg_apps_limit=%u\n", cached);
+		       "ro.vendor.qti.sys.fw.bg_apps_limit=%u\n"
+		       "ro.vendor.qti.sys.fw.bservice_enable=true\n"
+		       "ro.vendor.qti.sys.fw.bservice_limit=16\n"
+		       "ro.vendor.qti.sys.fw.bservice_age=10000\n"
+		       "ro.vendor.qti.sys.fw.use_trim_settings=false\n",
+		       cached);
 	if (len <= 0 || len >= sizeof(prop))
 		return -EINVAL;
 
@@ -576,14 +635,15 @@ static int ice_run_umh(const char *script)
 static void ice_apply_vm_tunables(void)
 {
 	WRITE_ONCE(vm_swappiness, ICE_VM_SWAPPINESS);
+	mm_set_min_free_kbytes(ICE_MIN_FREE_KBYTES);
 	mm_set_watermark_scale_factor(ICE_WMARK_SCALE_FACTOR);
 }
 
 static void ice_vm_reenforce_work_fn(struct work_struct *work)
 {
 	ice_apply_vm_tunables();
-	pr_info("oneplus-ice-memory: re-enforced vm_swappiness=%d watermark_scale_factor=%d\n",
-		ICE_VM_SWAPPINESS, ICE_WMARK_SCALE_FACTOR);
+	pr_info("oneplus-ice-memory: re-enforced swappiness=%d min_free_kbytes=%d wmark_scale=%d\n",
+		ICE_VM_SWAPPINESS, ICE_MIN_FREE_KBYTES, ICE_WMARK_SCALE_FACTOR);
 }
 
 static void ice_stage2_work_fn(struct work_struct *work)
