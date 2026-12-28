@@ -35,6 +35,7 @@
 
 #define ICE_BUILD_PROP_PATH		"/system/build.prop"
 #define ICE_PERF_XML_PATH		"/vendor/etc/perf/perfconfigstore.xml"
+#define ICE_BOOST_XML_PATH		"/vendor/etc/perf/perfboostsconfig.xml"
 #define ICE_SYSTEM_DLKM_DIR		"/system_dlkm"
 #define ICE_SYSTEM_DLKM_PROP_PATH	"/system_dlkm/etc/build.prop"
 #define ICE_STAGE_DIR			"/dev/.neptune_mem"
@@ -42,6 +43,11 @@
 #define ICE_STAGE_DLKM_ETC_DIR		"/dev/.neptune_mem/dlkm/etc"
 #define ICE_STAGE_DLKM_PROP_PATH	"/dev/.neptune_mem/dlkm/etc/build.prop"
 #define ICE_STAGE_PERF_XML_PATH		"/dev/.neptune_mem/perfconfigstore.xml"
+#define ICE_STAGE_BOOST_XML_PATH	"/dev/.neptune_mem/perfboostsconfig.xml"
+#define ICE_BOOST_LAUNCH_RESOURCES	\
+	"0x40C70000, 45, 0x40C60000, 1, 0x40CDC000, 1, 0x40400000, 1, 0x42C10000, 1, 0x42804000, 1, 0x4281C000, 1500"
+#define ICE_BOOST_SCROLL_RESOURCES	\
+	"0x40C70000, 35, 0x40C60000, 1, 0x40CDC000, 1, 0x42804000, 2"
 #define ICE_HELPER_CTX			"u:r:neptune_mem_helper:s0"
 #define ICE_SYSTEM_DLKM_CTX		"u:object_r:system_dlkm_file:s0"
 #define ICE_VENDOR_CONFIGS_CTX		"u:object_r:vendor_configs_file:s0"
@@ -118,6 +124,7 @@ static const char ice_stage2_script_fmt[] =
 
 static const struct ice_memory_profile *ice_profile;
 static char *ice_perf_xml;
+static char *ice_boost_xml;
 static unsigned int ice_stage2_tries;
 static DEFINE_MUTEX(ice_probe_lock);
 static bool ice_probed;
@@ -290,6 +297,224 @@ static char *ice_build_perf_xml(const char *raw, size_t len,
 		if (!next)
 			return NULL;
 		cur = next;
+	}
+
+	return cur;
+}
+
+static char *ice_xml_set_span_attr(char *xml, size_t start_off, size_t *end_off,
+				   const char *attr, const char *val)
+{
+	size_t span_len = *end_off - start_off;
+	size_t attr_len = strlen(attr);
+	size_t val_len = strlen(val);
+	char *span = xml + start_off;
+	char *pos, *val_start, *val_end, *out;
+	size_t prefix_len, suffix_len, insert_off;
+
+	pos = strnstr(span, attr, span_len);
+	if (pos) {
+		val_start = pos + attr_len;
+		val_end = memchr(val_start, '"',
+				 (xml + *end_off) - val_start);
+		if (!val_end)
+			return NULL;
+
+		prefix_len = (size_t)(val_start - xml);
+		suffix_len = strlen(val_end);
+		out = kmalloc(prefix_len + val_len + suffix_len + 1,
+			      GFP_KERNEL);
+		if (!out)
+			return NULL;
+
+		memcpy(out, xml, prefix_len);
+		memcpy(out + prefix_len, val, val_len);
+		memcpy(out + prefix_len + val_len, val_end, suffix_len + 1);
+		*end_off = *end_off + val_len - (size_t)(val_end - val_start);
+		return out;
+	}
+
+	insert_off = *end_off;
+	if (insert_off > start_off && xml[insert_off - 1] == '/')
+		insert_off--;
+
+	out = kasprintf(GFP_KERNEL, "%.*s %s%s\"%s", (int)insert_off, xml,
+			attr, val, xml + insert_off);
+	if (!out)
+		return NULL;
+
+	*end_off += 1 + attr_len + val_len + 1;
+	return out;
+}
+
+static bool ice_xml_span_matches_target(const char *span, size_t span_len)
+{
+	const char *tgt, *val_start, *val_end;
+
+	tgt = strnstr(span, "Target=\"", span_len);
+	if (!tgt)
+		return true;
+
+	val_start = tgt + strlen("Target=\"");
+	val_end = memchr(val_start, '"', (span + span_len) - val_start);
+	if (!val_end)
+		return false;
+
+	return strnstr(val_start, "msmnile", (size_t)(val_end - val_start));
+}
+
+static char *ice_xml_insert_boost(char *xml, const char *id,
+				  const char *timeout, const char *resources)
+{
+	char *insert_at = ice_xml_find_uncommented(xml, "</PerfBoost>");
+	size_t prefix_len;
+
+	if (!insert_at)
+		insert_at = ice_xml_find_uncommented(xml, "</BoostConfigs>");
+	if (!insert_at)
+		return xml;
+
+	while (insert_at > xml &&
+	       (insert_at[-1] == ' ' || insert_at[-1] == '\t'))
+		insert_at--;
+
+	prefix_len = (size_t)(insert_at - xml);
+	return kasprintf(GFP_KERNEL,
+			 "%.*s        <Config Id=\"%s\" Type=\"1\" Enable=\"true\" Timeout=\"%s\" Target=\"msmnile\" Resources=\"%s\" />\n%s",
+			 (int)prefix_len, xml, id, timeout, resources,
+			 insert_at);
+}
+
+static char *ice_build_perf_boosts_xml(const char *raw, size_t len)
+{
+	char *cur, *next;
+	size_t off = 0;
+	bool has_launch = false;
+	bool has_scroll = false;
+
+	if (!len || memchr(raw, '\0', len))
+		return NULL;
+
+	cur = kmemdup_nul(raw, len, GFP_KERNEL);
+	if (!cur)
+		return NULL;
+
+	while (cur[off]) {
+		char *tag = ice_xml_find_uncommented(cur + off, "<Config");
+		char *tag_end;
+		size_t start_off, end_off, span_len;
+		bool is_launch, is_scroll, is_drag, is_t1, is_t2, is_t3, is_t4;
+
+		if (!tag)
+			break;
+
+		start_off = (size_t)(tag - cur);
+		if (tag[7] != ' ' && tag[7] != '\t' &&
+		    tag[7] != '\n' && tag[7] != '\r') {
+			off = start_off + 7;
+			continue;
+		}
+
+		tag_end = strchr(tag, '>');
+		if (!tag_end)
+			break;
+		end_off = (size_t)(tag_end - cur);
+		span_len = end_off - start_off;
+
+		if (!ice_xml_span_matches_target(tag, span_len)) {
+			off = end_off + 1;
+			continue;
+		}
+
+		is_launch = strnstr(tag, "Id=\"0x00001081\"", span_len);
+		is_scroll = strnstr(tag, "Id=\"0x00001080\"", span_len);
+		is_drag = strnstr(tag, "Id=\"0x00001087\"", span_len);
+		is_t1 = strnstr(tag, "Type=\"1\"", span_len);
+		is_t2 = strnstr(tag, "Type=\"2\"", span_len);
+		is_t3 = strnstr(tag, "Type=\"3\"", span_len);
+		is_t4 = strnstr(tag, "Type=\"4\"", span_len);
+
+		if (is_launch && (is_t1 || is_t2)) {
+			next = ice_xml_set_span_attr(cur, start_off, &end_off,
+						     "Enable=\"", "true");
+			kfree(cur);
+			if (!next)
+				return NULL;
+			cur = next;
+
+			next = ice_xml_set_span_attr(cur, start_off, &end_off,
+						     "Timeout=\"", "1500");
+			kfree(cur);
+			if (!next)
+				return NULL;
+			cur = next;
+
+			next = ice_xml_set_span_attr(cur, start_off, &end_off,
+						     "Resources=\"",
+						     ICE_BOOST_LAUNCH_RESOURCES);
+			kfree(cur);
+			if (!next)
+				return NULL;
+			cur = next;
+			if (is_t1)
+				has_launch = true;
+		} else if (is_launch && is_t3) {
+			next = ice_xml_set_span_attr(cur, start_off, &end_off,
+						     "Enable=\"", "false");
+			kfree(cur);
+			if (!next)
+				return NULL;
+			cur = next;
+
+			next = ice_xml_set_span_attr(cur, start_off, &end_off,
+						     "Resources=\"", "");
+			kfree(cur);
+			if (!next)
+				return NULL;
+			cur = next;
+		} else if ((is_scroll && (is_t1 || is_t2 || is_t4)) ||
+			   (is_drag && is_t1)) {
+			next = ice_xml_set_span_attr(cur, start_off, &end_off,
+						     "Enable=\"", "true");
+			kfree(cur);
+			if (!next)
+				return NULL;
+			cur = next;
+
+			next = ice_xml_set_span_attr(cur, start_off, &end_off,
+						     "Resources=\"",
+						     ICE_BOOST_SCROLL_RESOURCES);
+			kfree(cur);
+			if (!next)
+				return NULL;
+			cur = next;
+			if (is_scroll && is_t1)
+				has_scroll = true;
+		}
+
+		off = end_off + 1;
+	}
+
+	if (!has_launch) {
+		next = ice_xml_insert_boost(cur, "0x00001081", "1500",
+					    ICE_BOOST_LAUNCH_RESOURCES);
+		if (next != cur) {
+			kfree(cur);
+			if (!next)
+				return NULL;
+			cur = next;
+		}
+	}
+
+	if (!has_scroll) {
+		next = ice_xml_insert_boost(cur, "0x00001080", "0",
+					    ICE_BOOST_SCROLL_RESOURCES);
+		if (next != cur) {
+			kfree(cur);
+			if (!next)
+				return NULL;
+			cur = next;
+		}
 	}
 
 	return cur;
@@ -503,29 +728,33 @@ static int ice_stage_dlkm(unsigned int cached)
 	return ice_bind_mount_ro(ICE_STAGE_DLKM_DIR, ICE_SYSTEM_DLKM_DIR);
 }
 
-static int ice_stage_perf_xml(const char *xml)
+static int ice_stage_vendor_xml(const char *stage_path, const char *dst_path,
+				const char *xml)
 {
 	struct path path;
 	bool is_reg;
 	int ret;
 
-	if (kern_path(ICE_PERF_XML_PATH, LOOKUP_FOLLOW, &path))
+	if (!xml)
+		return 0;
+
+	if (kern_path(dst_path, LOOKUP_FOLLOW, &path))
 		return 0;
 	is_reg = d_is_reg(path.dentry);
 	path_put(&path);
 	if (!is_reg)
 		return 0;
 
-	ret = ice_write_file(ICE_STAGE_PERF_XML_PATH, xml, strlen(xml), 0644,
+	ret = ice_write_file(stage_path, xml, strlen(xml), 0644,
 			     ICE_VENDOR_CONFIGS_CTX);
 	if (ret)
 		return ret;
 
-	return ice_bind_mount_ro(ICE_STAGE_PERF_XML_PATH, ICE_PERF_XML_PATH);
+	return ice_bind_mount_ro(stage_path, dst_path);
 }
 
 static int ice_stage1_mount(const struct ice_memory_profile *prof,
-			    const char *xml)
+			    const char *xml, const char *boost_xml)
 {
 	const struct cred *old_cred;
 	struct cred *cred;
@@ -543,7 +772,7 @@ static int ice_stage1_mount(const struct ice_memory_profile *prof,
 		put_cred(cred);
 		return -ENOMEM;
 	}
-	strscpy(opts, "size=256k,mode=0755", PAGE_SIZE);
+	strscpy(opts, "size=512k,mode=0755", PAGE_SIZE);
 
 	old_cred = override_creds(cred);
 
@@ -568,13 +797,20 @@ static int ice_stage1_mount(const struct ice_memory_profile *prof,
 		stage_ret = ret;
 	}
 
-	ret = ice_stage_perf_xml(xml);
+	ret = ice_stage_vendor_xml(ICE_STAGE_PERF_XML_PATH,
+				   ICE_PERF_XML_PATH, xml);
 	if (ret) {
 		pr_warn("oneplus-ice-memory: failed to stage %s (%d)\n",
 			ICE_PERF_XML_PATH, ret);
 		if (!stage_ret)
 			stage_ret = ret;
 	}
+
+	ret = ice_stage_vendor_xml(ICE_STAGE_BOOST_XML_PATH,
+				   ICE_BOOST_XML_PATH, boost_xml);
+	if (ret)
+		pr_warn("oneplus-ice-memory: failed to stage %s (%d)\n",
+			ICE_BOOST_XML_PATH, ret);
 
 	ret = stage_ret;
 
@@ -736,6 +972,14 @@ void oneplus_ice_memory_probe_rom(void)
 	if (!ice_perf_xml)
 		goto out_done;
 
+	buf = NULL;
+	len = kernel_read_file_from_path(ICE_BOOST_XML_PATH, 0, &buf, SZ_64K,
+					 NULL, READING_UNKNOWN);
+	if (len > 0) {
+		ice_boost_xml = ice_build_perf_boosts_xml(buf, len);
+		vfree(buf);
+	}
+
 	WRITE_ONCE(ice_profile, prof);
 
 out_done:
@@ -753,7 +997,7 @@ void oneplus_ice_memory_on_initial_policy_load(void)
 	    atomic_xchg(&ice_started, 1))
 		return;
 
-	ret = ice_stage1_mount(ice_profile, ice_perf_xml);
+	ret = ice_stage1_mount(ice_profile, ice_perf_xml, ice_boost_xml);
 	if (ret)
 		pr_warn("oneplus-ice-memory: stage-1 VFS staging returned %d\n",
 			ret);
@@ -766,4 +1010,6 @@ void oneplus_ice_memory_on_initial_policy_load(void)
 
 	kfree(ice_perf_xml);
 	ice_perf_xml = NULL;
+	kfree(ice_boost_xml);
+	ice_boost_xml = NULL;
 }
