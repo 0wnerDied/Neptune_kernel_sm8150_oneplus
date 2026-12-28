@@ -1063,6 +1063,9 @@ static bool folio_referenced_one(struct folio *folio,
 		pvmw.address += (nr - 1) * PAGE_SIZE;
 	}
 
+	if (ptes && folio_is_file_lru(folio) && vma_test(vma, VMA_EXEC_BIT))
+		vma_flags_set(&pra->vma_flags, VMA_EXEC_BIT);
+
 	if (referenced)
 		folio_clear_idle(folio);
 	if (folio_test_clear_young(folio))

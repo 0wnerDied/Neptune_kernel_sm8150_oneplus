@@ -229,7 +229,7 @@ static inline void prefetchw_next_lru_folio(struct folio *folio,
 /*
  * From 0 .. MAX_SWAPPINESS.  Higher means more swappy.
  */
-int vm_swappiness = IS_ENABLED(CONFIG_ZRAM) ? 100 : 60;
+int vm_swappiness = IS_ENABLED(CONFIG_ZRAM) ? 140 : 60;
 
 static int sc_swappiness(struct scan_control *sc, struct mem_cgroup *memcg)
 {
@@ -1303,6 +1303,17 @@ static bool folio_inc_lru_refs_isolated(struct folio *folio, const vma_flags_t *
 }
 #endif /* CONFIG_LRU_GEN */
 
+static bool mglru_swap_headroom_ok(void)
+{
+#ifdef CONFIG_SWAP
+	long total = READ_ONCE(total_swap_pages);
+
+	return total > 0 && get_nr_swap_pages() > total / 16;
+#else
+	return false;
+#endif
+}
+
 static enum folio_references folio_check_references(struct folio *folio,
 						  struct scan_control *sc)
 {
@@ -1329,8 +1340,15 @@ static enum folio_references folio_check_references(struct folio *folio,
 		return FOLIOREF_KEEP;
 
 	if (lru_gen_enabled() && !lru_gen_switching()) {
-		if (!referenced_ptes)
+		if (!referenced_ptes) {
+			if (is_exec_file_folio(folio, &vma_flags) &&
+			    sc->priority > DEF_PRIORITY - 4 &&
+			    !sc->proactive &&
+			    oneplus_vbswap_reclaim_ok() &&
+			    mglru_swap_headroom_ok())
+				return FOLIOREF_ACTIVATE;
 			return FOLIOREF_RECLAIM;
+		}
 
 		return folio_inc_lru_refs_isolated(folio, &vma_flags) ?
 		       FOLIOREF_ACTIVATE : FOLIOREF_KEEP;
@@ -5351,17 +5369,18 @@ static int get_type_to_scan(struct lruvec *lruvec, struct scan_control *sc,
 	if (swappiness >= MAX_SWAPPINESS)
 		return LRU_GEN_ANON;
 
-	if (sc->priority > 2 && oneplus_vbswap_reclaim_ok()) {
+	if (sc->priority > 2 && oneplus_vbswap_reclaim_ok() &&
+	    mglru_swap_headroom_ok()) {
 		unsigned long total_file =
 			global_node_page_state(NR_ACTIVE_FILE) +
 			global_node_page_state(NR_INACTIVE_FILE);
-		unsigned long mapped_floor =
-			min(totalram_pages() / 8,
-			    global_node_page_state(NR_FILE_MAPPED) / 2);
-		unsigned long file_floor =
-			max(totalram_pages() / 15, mapped_floor);
+		unsigned long mapped_file =
+			global_node_page_state(NR_FILE_MAPPED);
+		unsigned long unmapped_file =
+			total_file > mapped_file ?
+			total_file - mapped_file : 0;
 
-		if (total_file < file_floor)
+		if (unmapped_file < totalram_pages() / 16)
 			return LRU_GEN_ANON;
 	}
 	/*
@@ -6501,6 +6520,8 @@ static int __init init_lru_gen(void)
 {
 	BUILD_BUG_ON(MIN_NR_GENS + 1 >= MAX_NR_GENS);
 	BUILD_BUG_ON(BIT(LRU_GEN_WIDTH) <= MAX_NR_GENS);
+
+	lru_gen_min_ttl = msecs_to_jiffies(1000);
 
 	if (sysfs_create_group(mm_kobj, &lru_gen_attr_group))
 		pr_err("lru_gen: failed to create sysfs group\n");
