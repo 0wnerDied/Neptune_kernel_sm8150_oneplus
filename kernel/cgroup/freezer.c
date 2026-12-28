@@ -28,7 +28,7 @@
  * css_put() is never called under it. Each cgroup linked on
  * freezer_reclaim_list owns a css reference transferred when unlinked.
  */
-#define FREEZER_RECLAIM_MIN_FROZEN_MS	60000
+#define FREEZER_RECLAIM_MIN_FROZEN_MS	30000
 #define FREEZER_RECLAIM_COOLDOWN_MS	30000
 #define FREEZER_RECLAIM_MAX_MMS		16
 #define FREEZER_RECLAIM_MIN_SWAP	((long)(SWAP_CLUSTER_MAX * 64))
@@ -65,6 +65,7 @@ static void freezer_reclaim_update_next_locked(void)
 static void freezer_reclaim_queue(struct cgroup *cgrp)
 {
 	unsigned long flags, now, due;
+	bool added = false;
 
 	lockdep_assert_held(&css_set_lock);
 
@@ -97,8 +98,12 @@ static void freezer_reclaim_queue(struct cgroup *cgrp)
 		list_add_tail(&cgrp->freezer.reclaim_node,
 			      &freezer_reclaim_list);
 		freezer_reclaim_update_next_locked();
+		added = true;
 	}
 	spin_unlock_irqrestore(&freezer_reclaim_lock, flags);
+
+	if (added)
+		zswapd_schedule_frozen_work();
 }
 
 /*
@@ -264,6 +269,11 @@ out_put:
 		css_put(&cgrp->self);
 
 	return reclaimed;
+}
+
+bool cgroup_freezer_reclaim_has_pending(void)
+{
+	return !list_empty_careful(&freezer_reclaim_list);
 }
 
 bool cgroup_freezer_reclaim_ready(void)
