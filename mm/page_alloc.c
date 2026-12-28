@@ -6895,6 +6895,15 @@ void mm_set_watermark_scale_factor(int factor)
 	setup_per_zone_wmarks();
 }
 
+void mm_set_min_free_kbytes(int kbytes)
+{
+	int clamped = clamp(kbytes, 128, 262144);
+
+	WRITE_ONCE(min_free_kbytes, clamped);
+	WRITE_ONCE(user_min_free_kbytes, clamped);
+	setup_per_zone_wmarks();
+}
+
 /*
  * Initialise min_free_kbytes.
  *
