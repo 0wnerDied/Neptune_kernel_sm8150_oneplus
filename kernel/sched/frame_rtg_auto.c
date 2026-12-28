@@ -69,6 +69,7 @@ static bool frame_rtg_match_render_comm(const char *comm)
 	    !strcmp(comm, "Compositor") ||
 	    !strcmp(comm, "CrGpuMain") ||
 	    !strncmp(comm, "WMShell", 7) ||
+	    !strncmp(comm, "wmshell.", 8) ||
 	    !strncmp(comm, "HwuiTask", 8) ||
 	    !strcmp(comm, "android.ui") ||
 	    !strncmp(comm, "android.anim", 12) ||
