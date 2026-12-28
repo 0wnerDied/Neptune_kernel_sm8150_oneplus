@@ -42,6 +42,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/cgroup.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/frame_rtg.h>
@@ -127,11 +128,23 @@ module_param_named(debug_mask, binder_debug_mask, uint, 0644);
 char *binder_devices_param = CONFIG_ANDROID_BINDER_DEVICES;
 module_param_named(devices, binder_devices_param, charp, 0444);
 
-static u32 binder_frozen_sync_wait_ms = 30;
+static u32 binder_frozen_sync_wait_ms = 1000;
 module_param_named(frozen_sync_wait_ms, binder_frozen_sync_wait_ms,
 		   uint, 0644);
 
+static bool binder_frozen_sync_demand_thaw = true;
+module_param_named(frozen_sync_demand_thaw, binder_frozen_sync_demand_thaw,
+		   bool, 0644);
+MODULE_PARM_DESC(frozen_sync_demand_thaw,
+		 "Temporarily thaw cgroup-frozen targets to serve sync transactions");
+
+#define BINDER_DEMAND_THAW_WAIT_MS	100U
+#define BINDER_DEMAND_THAW_HOLD_MS	1500U
+#define BINDER_DEMAND_THAW_EXTEND_MS	500U
+#define BINDER_DEMAND_THAW_MAX_RETRIES	4U
+
 static struct task_struct *binder_freezer_mgr_tsk;
+static pid_t binder_freezer_mgr_pid;
 
 static DECLARE_WAIT_QUEUE_HEAD(binder_user_error_wait);
 static int binder_stop_on_user_error;
@@ -590,6 +603,7 @@ static void
 binder_defer_work(struct binder_proc *proc, enum binder_deferred_state defer);
 static void binder_free_thread(struct binder_thread *thread);
 static void binder_free_proc(struct binder_proc *proc);
+static bool binder_txns_pending_ilocked(struct binder_proc *proc);
 static void binder_inc_node_tmpref_ilocked(struct binder_node *node);
 
 #define BINDER_MAX_FG_WORKS_PROCEEDED	4
@@ -3123,7 +3137,7 @@ static bool binder_target_unfrozen_or_dead(struct binder_proc *proc,
 	bool ready;
 
 	binder_inner_proc_lock(proc);
-	ready = !proc->is_frozen || proc->is_dead ||
+	ready = !proc->is_frozen || proc->demand_thawed || proc->is_dead ||
 		(thread && thread->is_dead);
 	binder_inner_proc_unlock(proc);
 	return ready;
@@ -3135,6 +3149,149 @@ static void binder_wait_for_thaw(struct binder_proc *proc,
 	wait_event_interruptible_timeout(proc->freeze_wait,
 					 binder_target_unfrozen_or_dead(proc, thread),
 					 msecs_to_jiffies(wait_ms));
+}
+
+static void binder_demand_thaw_work_fn(struct work_struct *work)
+{
+	struct binder_proc *proc =
+		container_of(to_delayed_work(work), struct binder_proc,
+			     demand_thaw_work);
+	struct cgroup *cgrp = NULL;
+	unsigned long now, delay = 0;
+	bool requeue = false;
+
+	mutex_lock(&proc->demand_thaw_lock);
+	now = jiffies;
+	binder_inner_proc_lock(proc);
+	if (proc->demand_thawed && proc->is_frozen && !proc->is_dead) {
+		if (time_before(now, proc->demand_thaw_until)) {
+			delay = proc->demand_thaw_until - now;
+			requeue = true;
+		} else if (binder_txns_pending_ilocked(proc) &&
+			   proc->demand_thaw_retries <
+			   BINDER_DEMAND_THAW_MAX_RETRIES) {
+			proc->demand_thaw_retries++;
+			delay = msecs_to_jiffies(BINDER_DEMAND_THAW_EXTEND_MS);
+			proc->demand_thaw_until = now + delay;
+			requeue = true;
+		} else {
+			proc->demand_thawed = false;
+			proc->demand_thaw_retries = 0;
+			cgrp = proc->demand_thaw_cgrp;
+			proc->demand_thaw_cgrp = NULL;
+		}
+	} else {
+		proc->demand_thawed = false;
+		proc->demand_thaw_retries = 0;
+		cgrp = proc->demand_thaw_cgrp;
+		proc->demand_thaw_cgrp = NULL;
+	}
+	binder_inner_proc_unlock(proc);
+
+	if (requeue) {
+		queue_delayed_work(system_freezable_wq,
+				   &proc->demand_thaw_work, delay);
+		mutex_unlock(&proc->demand_thaw_lock);
+		return;
+	}
+
+	if (cgrp)
+		cgroup_freezer_demand_thaw_release(cgrp);
+
+	proc->demand_thaw_work_queued = false;
+	mutex_unlock(&proc->demand_thaw_lock);
+
+	binder_proc_dec_tmpref(proc);
+}
+
+static bool binder_can_demand_thaw(struct binder_proc *proc)
+{
+	return READ_ONCE(binder_frozen_sync_demand_thaw) &&
+	       proc->context && proc->context->name &&
+	       !strcmp(proc->context->name, "binder");
+}
+
+static bool binder_demand_thaw_start(struct binder_proc *proc)
+{
+	unsigned long hold = msecs_to_jiffies(BINDER_DEMAND_THAW_HOLD_MS);
+	struct cgroup *cgrp;
+	bool active;
+
+	mutex_lock(&proc->demand_thaw_lock);
+	binder_inner_proc_lock(proc);
+	if (!proc->is_frozen || proc->is_dead) {
+		active = !proc->is_frozen && !proc->is_dead;
+		binder_inner_proc_unlock(proc);
+		mutex_unlock(&proc->demand_thaw_lock);
+		return active;
+	}
+	if (proc->demand_thawed) {
+		proc->demand_thaw_until = jiffies + hold;
+		proc->demand_thaw_retries = 0;
+		binder_inner_proc_unlock(proc);
+		mutex_unlock(&proc->demand_thaw_lock);
+		return true;
+	}
+	binder_inner_proc_unlock(proc);
+
+	cgrp = cgroup_freezer_demand_thaw_acquire(proc->tsk);
+	if (!cgrp) {
+		mutex_unlock(&proc->demand_thaw_lock);
+		return false;
+	}
+
+	binder_inner_proc_lock(proc);
+	if (!proc->is_frozen || proc->is_dead) {
+		active = !proc->is_frozen && !proc->is_dead;
+		binder_inner_proc_unlock(proc);
+		cgroup_freezer_demand_thaw_release(cgrp);
+		mutex_unlock(&proc->demand_thaw_lock);
+		return active;
+	}
+
+	proc->demand_thawed = true;
+	proc->demand_thaw_cgrp = cgrp;
+	proc->demand_thaw_retries = 0;
+	proc->demand_thaw_until = jiffies + hold;
+	if (!proc->demand_thaw_work_queued) {
+		proc->tmp_ref++;
+		proc->demand_thaw_work_queued = true;
+		binder_inner_proc_unlock(proc);
+		queue_delayed_work(system_freezable_wq,
+				   &proc->demand_thaw_work, hold);
+	} else {
+		binder_inner_proc_unlock(proc);
+	}
+	wake_up_interruptible_all(&proc->freeze_wait);
+	mutex_unlock(&proc->demand_thaw_lock);
+	return true;
+}
+
+static void binder_demand_thaw_end(struct binder_proc *proc)
+{
+	struct cgroup *cgrp;
+	bool drop_ref = false;
+
+	mutex_lock(&proc->demand_thaw_lock);
+	binder_inner_proc_lock(proc);
+	proc->demand_thawed = false;
+	proc->demand_thaw_retries = 0;
+	cgrp = proc->demand_thaw_cgrp;
+	proc->demand_thaw_cgrp = NULL;
+	binder_inner_proc_unlock(proc);
+
+	if (cgrp)
+		cgroup_freezer_demand_thaw_release(cgrp);
+
+	if (proc->demand_thaw_work_queued &&
+	    cancel_delayed_work(&proc->demand_thaw_work)) {
+		proc->demand_thaw_work_queued = false;
+		drop_ref = true;
+	}
+	mutex_unlock(&proc->demand_thaw_lock);
+
+	if (drop_ref)
+		binder_proc_dec_tmpref(proc);
 }
 
 /**
@@ -3180,7 +3337,7 @@ static int binder_proc_transaction(struct binder_transaction *t,
 	}
 
 	binder_inner_proc_lock(proc);
-	if (proc->is_frozen) {
+	if (proc->is_frozen && !proc->demand_thawed) {
 		frozen = true;
 		proc->sync_recv |= !oneway;
 		proc->async_recv |= oneway;
@@ -3640,14 +3797,38 @@ static void binder_transaction(struct binder_proc *proc,
 		binder_inner_proc_unlock(proc);
 
 		if (!(tr->flags & TF_ONE_WAY) &&
-		    proc->tsk != READ_ONCE(binder_freezer_mgr_tsk)) {
+		    current->pid != READ_ONCE(binder_freezer_mgr_pid)) {
 			u32 wait_ms = READ_ONCE(binder_frozen_sync_wait_ms);
+			bool is_mgr_proc =
+				proc->tsk == READ_ONCE(binder_freezer_mgr_tsk);
 
 			if (wait_ms &&
 			    !binder_target_unfrozen_or_dead(target_proc,
-							    target_thread))
-				binder_wait_for_thaw(target_proc, target_thread,
-						     wait_ms);
+							    target_thread)) {
+				u32 first_wait = is_mgr_proc ? 0 :
+					min_t(u32, wait_ms,
+					      BINDER_DEMAND_THAW_WAIT_MS);
+
+				if (first_wait)
+					binder_wait_for_thaw(target_proc,
+							     target_thread,
+							     first_wait);
+
+				if (!binder_target_unfrozen_or_dead(target_proc,
+								    target_thread) &&
+				    !fatal_signal_pending(current) &&
+				    binder_can_demand_thaw(target_proc))
+					binder_demand_thaw_start(target_proc);
+
+				if (!is_mgr_proc && wait_ms > first_wait &&
+				    !binder_target_unfrozen_or_dead(target_proc,
+								    target_thread) &&
+				    !signal_pending(current))
+					binder_wait_for_thaw(target_proc,
+							     target_thread,
+							     wait_ms -
+							     first_wait);
+			}
 		}
 	}
 
@@ -4147,6 +4328,13 @@ static void binder_transaction(struct binder_proc *proc,
 		binder_free_transaction(in_reply_to);
 	} else if (!(t->flags & TF_ONE_WAY)) {
 		BUG_ON(t->buffer->async_transaction != 0);
+		if (unlikely(READ_ONCE(target_proc->is_frozen) &&
+			     !READ_ONCE(target_proc->demand_thawed)) &&
+		    current->pid != READ_ONCE(binder_freezer_mgr_pid) &&
+		    READ_ONCE(binder_frozen_sync_wait_ms) &&
+		    !fatal_signal_pending(current) &&
+		    binder_can_demand_thaw(target_proc))
+			binder_demand_thaw_start(target_proc);
 		binder_inner_proc_lock(proc);
 		/*
 		 * Defer the TRANSACTION_COMPLETE, so we don't return to
@@ -5707,8 +5895,10 @@ static void binder_free_proc(struct binder_proc *proc)
 		kfree(device);
 	}
 	binder_alloc_deferred_release(&proc->alloc);
-	if (READ_ONCE(binder_freezer_mgr_tsk) == proc->tsk)
+	if (READ_ONCE(binder_freezer_mgr_tsk) == proc->tsk) {
 		cmpxchg(&binder_freezer_mgr_tsk, proc->tsk, NULL);
+		WRITE_ONCE(binder_freezer_mgr_pid, 0);
+	}
 	put_task_struct(proc->tsk);
 	put_cred(proc->cred);
 	binder_stats_deleted(BINDER_STAT_PROC);
@@ -6101,6 +6291,7 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
 		target_proc->async_recv = false;
 		target_proc->is_frozen = false;
 		binder_inner_proc_unlock(target_proc);
+		binder_demand_thaw_end(target_proc);
 		wake_up_interruptible_all(&target_proc->freeze_wait);
 		binder_add_freeze_work(target_proc, false);
 		return 0;
@@ -6135,6 +6326,7 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
 		binder_inner_proc_lock(target_proc);
 		target_proc->is_frozen = false;
 		binder_inner_proc_unlock(target_proc);
+		binder_demand_thaw_end(target_proc);
 		wake_up_interruptible_all(&target_proc->freeze_wait);
 	} else {
 		binder_add_freeze_work(target_proc, true);
@@ -6368,6 +6560,8 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			goto err;
 		if (READ_ONCE(binder_freezer_mgr_tsk) != proc->tsk)
 			WRITE_ONCE(binder_freezer_mgr_tsk, proc->tsk);
+		if (READ_ONCE(binder_freezer_mgr_pid) != current->pid)
+			WRITE_ONCE(binder_freezer_mgr_pid, current->pid);
 		break;
 	}
 	case BINDER_GET_FROZEN_INFO: {
@@ -6507,6 +6701,8 @@ static int binder_open(struct inode *nodp, struct file *filp)
 	proc->cred = get_cred(filp->f_cred);
 	INIT_LIST_HEAD(&proc->todo);
 	INIT_LIST_HEAD(&proc->fg_todo);
+	mutex_init(&proc->demand_thaw_lock);
+	INIT_DELAYED_WORK(&proc->demand_thaw_work, binder_demand_thaw_work_fn);
 	init_waitqueue_head(&proc->freeze_wait);
 	if (binder_supported_policy(current->policy)) {
 		proc->default_priority.sched_policy = current->policy;
@@ -6781,6 +6977,8 @@ static void binder_deferred_release(struct binder_proc *proc)
 	binder_release_work(proc, &proc->todo);
 	binder_release_work(proc, &proc->delivered_death);
 	binder_release_work(proc, &proc->delivered_freeze);
+
+	binder_demand_thaw_end(proc);
 
 	binder_debug(BINDER_DEBUG_OPEN_CLOSE,
 		     "%s: %d threads %d, nodes %d (ref %d), refs %d, active transactions %d\n",

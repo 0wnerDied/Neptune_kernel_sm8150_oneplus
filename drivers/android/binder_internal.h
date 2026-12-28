@@ -11,9 +11,12 @@
 #include <linux/stddef.h>
 #include <linux/types.h>
 #include <linux/uidgid.h>
+#include <linux/workqueue.h>
 #include <uapi/linux/android/binderfs.h>
 #include "binder_alloc.h"
 #include "dbitmap.h"
+
+struct cgroup;
 
 struct binder_context {
 	struct binder_node *binder_context_mgr_node;
@@ -415,6 +418,18 @@ enum binder_prio_state {
  *                        (protected by @inner_lock)
  * @async_recv:           process received async transactions since last frozen
  *                        (protected by @inner_lock)
+ * @demand_thawed:        process is temporarily thawed for a sync transaction
+ *                        (protected by @inner_lock and @demand_thaw_lock)
+ * @demand_thaw_work_queued: true while @demand_thaw_work owns a @tmp_ref
+ *                        (protected by @demand_thaw_lock)
+ * @demand_thaw_retries:  bounded hold extensions while txns remain pending
+ *                        (protected by @inner_lock and @demand_thaw_lock)
+ * @demand_thaw_until:    jiffies deadline for the active demand-thaw hold
+ *                        (protected by @inner_lock and @demand_thaw_lock)
+ * @demand_thaw_cgrp:     refcounted cgroup held thawed during demand-thaw
+ *                        (protected by @inner_lock and @demand_thaw_lock)
+ * @demand_thaw_work:     freezable delayed work releasing @demand_thaw_cgrp
+ * @demand_thaw_lock:     serializes demand-thaw acquisition and teardown
  * @freeze_wait:          waitqueue of processes waiting for all outstanding
  *                        transactions to be processed
  *                        (protected by @inner_lock)
@@ -470,6 +485,13 @@ struct binder_proc {
 	bool is_frozen;
 	bool sync_recv;
 	bool async_recv;
+	bool demand_thawed;
+	bool demand_thaw_work_queued;
+	u8 demand_thaw_retries;
+	unsigned long demand_thaw_until;
+	struct cgroup *demand_thaw_cgrp;
+	struct delayed_work demand_thaw_work;
+	struct mutex demand_thaw_lock; /* serializes demand-thaw state */
 	wait_queue_head_t freeze_wait;
 	struct dbitmap dmap;
 	struct list_head todo;
