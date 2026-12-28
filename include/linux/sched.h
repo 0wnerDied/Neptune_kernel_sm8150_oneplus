@@ -2597,6 +2597,7 @@ struct bio;
 
 #ifdef CONFIG_SCHEDTUNE_COMPAT
 bool schedtune_compat_is_top_app(struct task_struct *p);
+void schedtune_compat_note_cgroup_thaw(bool has_top_app);
 u16 schedtune_compat_binder_uc_min(struct task_struct *p);
 bool schedtune_compat_prefer_idle(struct task_struct *p);
 bool schedtune_compat_binder_prefer_idle(struct task_struct *p);
@@ -2614,6 +2615,10 @@ static inline u16 schedtune_compat_bio_ioprio(struct bio *bio)
 static inline bool schedtune_compat_is_top_app(struct task_struct *p)
 {
 	return false;
+}
+
+static inline void schedtune_compat_note_cgroup_thaw(bool has_top_app)
+{
 }
 
 static inline u16 schedtune_compat_binder_uc_min(struct task_struct *p)

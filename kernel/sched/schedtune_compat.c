@@ -32,9 +32,55 @@ struct schedtune_compat {
 	bool flags[SCHEDTUNE_NUM_FLAGS];
 };
 
+#define SCHEDTUNE_THAW_BOOST_MS		800U
+#define SCHEDTUNE_THAW_WINDOW_MS	500U
+
 static DEFINE_STATIC_KEY_FALSE(schedtune_compat_used);
 static struct uclamp_se touch_top_app_uc_min __read_mostly;
+static struct uclamp_se touch_fg_uc_min __read_mostly;
 static struct uclamp_se touch_rt_uc_min __read_mostly;
+static unsigned long last_cgroup_thaw_jiffies;
+static unsigned long top_app_thaw_boost_until;
+static unsigned int top_app_cur_boost;
+
+static bool schedtune_thaw_boost_active(void)
+{
+	unsigned long until = READ_ONCE(top_app_thaw_boost_until);
+
+	return until && time_before(jiffies, until);
+}
+
+static bool schedtune_ui_boost_active(void)
+{
+	return sm8150_interaction_active() ||
+	       schedtune_thaw_boost_active() ||
+	       READ_ONCE(top_app_cur_boost) > 0;
+}
+
+static void schedtune_arm_thaw_boost(void)
+{
+	unsigned long until = jiffies + msecs_to_jiffies(SCHEDTUNE_THAW_BOOST_MS);
+
+	if (!until)
+		until = 1;
+	WRITE_ONCE(top_app_thaw_boost_until, until);
+}
+
+void schedtune_compat_note_cgroup_thaw(bool has_top_app)
+{
+	unsigned long now = jiffies;
+
+	if (!static_branch_unlikely(&schedtune_compat_used))
+		return;
+	if (samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON)
+		return;
+
+	if (!now)
+		now = 1;
+	WRITE_ONCE(last_cgroup_thaw_jiffies, now);
+	if (has_top_app)
+		schedtune_arm_thaw_boost();
+}
 
 static struct schedtune_compat *css_schedtune(struct cgroup_subsys_state *css)
 {
@@ -61,6 +107,19 @@ static struct uclamp_se schedtune_boost_to_uclamp(unsigned int boost)
 	return uc_min;
 }
 
+static bool schedtune_fg_ui_eligible(struct task_struct *p,
+				     struct schedtune_compat *st)
+{
+	if (p->flags & PF_KTHREAD)
+		return false;
+	if (!st->is_foreground &&
+	    task_cpu_cgrp_role(p) != SCHED_CGRP_FOREGROUND)
+		return false;
+
+	return READ_ONCE(p->frame_rtg_role) != FRAME_RTG_ROLE_NONE ||
+	       p->pid == p->tgid || task_nice(p) < 0;
+}
+
 struct uclamp_se schedtune_compat_min(struct task_struct *p)
 {
 	struct cgroup_subsys_state *css;
@@ -75,20 +134,19 @@ struct uclamp_se schedtune_compat_min(struct task_struct *p)
 	css = task_css(p, schedtune_cgrp_id);
 	st = css_schedtune(css);
 	uc_min = READ_ONCE(st->uc_min);
-	if (sm8150_interaction_active()) {
-		if (rt_task(p) && !(p->flags & PF_KTHREAD)) {
-			struct uclamp_se rt_min = READ_ONCE(touch_rt_uc_min);
+	if (schedtune_ui_boost_active()) {
+		struct uclamp_se boost_min = {};
 
-			if (rt_min.value > uc_min.value)
-				uc_min = rt_min;
-		} else if (st->is_top_app ||
-			   task_cpu_cgrp_role(p) == SCHED_CGRP_TOP_APP) {
-			struct uclamp_se top_min =
-				READ_ONCE(touch_top_app_uc_min);
+		if (rt_task(p) && !(p->flags & PF_KTHREAD))
+			boost_min = READ_ONCE(touch_rt_uc_min);
+		else if (st->is_top_app ||
+			 task_cpu_cgrp_role(p) == SCHED_CGRP_TOP_APP)
+			boost_min = READ_ONCE(touch_top_app_uc_min);
+		else if (schedtune_fg_ui_eligible(p, st))
+			boost_min = READ_ONCE(touch_fg_uc_min);
 
-			if (top_min.value > uc_min.value)
-				uc_min = top_min;
-		}
+		if (boost_min.value > uc_min.value)
+			uc_min = boost_min;
 	}
 
 	binder_uc_min = READ_ONCE(p->binder_uc_min);
@@ -163,8 +221,12 @@ bool schedtune_compat_prefer_idle(struct task_struct *p)
 	guard(rcu)();
 	css = task_css(p, schedtune_cgrp_id);
 	st = css_schedtune(css);
-	return READ_ONCE(st->flags[SCHEDTUNE_PREFER_IDLE]) ||
-	       task_cpu_cgrp_role(p) == SCHED_CGRP_TOP_APP;
+	if (READ_ONCE(st->flags[SCHEDTUNE_PREFER_IDLE]) ||
+	    task_cpu_cgrp_role(p) == SCHED_CGRP_TOP_APP)
+		return true;
+
+	return schedtune_ui_boost_active() &&
+	       (st->is_top_app || schedtune_fg_ui_eligible(p, st));
 }
 EXPORT_SYMBOL_GPL(schedtune_compat_prefer_idle);
 
@@ -380,8 +442,9 @@ static void schedtune_enable_boost(void)
 
 void schedtune_compat_init_top_app(void)
 {
-	WRITE_ONCE(touch_top_app_uc_min, schedtune_boost_to_uclamp(35));
-	WRITE_ONCE(touch_rt_uc_min, schedtune_boost_to_uclamp(38));
+	WRITE_ONCE(touch_top_app_uc_min, schedtune_boost_to_uclamp(45));
+	WRITE_ONCE(touch_fg_uc_min, schedtune_boost_to_uclamp(35));
+	WRITE_ONCE(touch_rt_uc_min, schedtune_boost_to_uclamp(40));
 	schedtune_enable_boost();
 }
 
@@ -416,6 +479,7 @@ static int schedtune_css_online(struct cgroup_subsys_state *css)
 		schedtune_compat_init_top_app();
 		if (CONFIG_SCHEDTUNE_COMPAT_TOP_APP_BOOST) {
 			st->boost = CONFIG_SCHEDTUNE_COMPAT_TOP_APP_BOOST;
+			WRITE_ONCE(top_app_cur_boost, st->boost);
 			st->uc_min = schedtune_boost_to_uclamp(st->boost);
 			schedtune_enable_boost();
 		}
@@ -448,10 +512,26 @@ static void schedtune_attach(struct cgroup_taskset *tset)
 	struct task_struct *task;
 	bool update_uclamp = static_branch_unlikely(&schedtune_compat_used) &&
 			     uclamp_is_used();
+	bool armed = false;
 
 	cgroup_taskset_for_each(task, css, tset) {
-		frame_rtg_on_cgroup_attach(task,
-					   css_schedtune(css)->is_top_app);
+		bool is_top = css_schedtune(css)->is_top_app;
+
+		if (is_top && !armed &&
+		    samsung_oneplus_panel_get_power_state() ==
+		    MSM_DPU_PANEL_ON) {
+			unsigned long last_thaw =
+				READ_ONCE(last_cgroup_thaw_jiffies);
+			unsigned long win =
+				msecs_to_jiffies(SCHEDTUNE_THAW_WINDOW_MS);
+
+			if (cgroup_task_frozen(task) ||
+			    (last_thaw && time_before(jiffies, last_thaw + win))) {
+				schedtune_arm_thaw_boost();
+				armed = true;
+			}
+		}
+		frame_rtg_on_cgroup_attach(task, is_top);
 		if (update_uclamp)
 			uclamp_update_active(task);
 	}
@@ -479,6 +559,8 @@ static int schedtune_boost_write(struct cgroup_subsys_state *css, struct cftype 
 		schedtune_enable_boost();
 
 	WRITE_ONCE(st->boost, boost);
+	if (st->is_top_app)
+		WRITE_ONCE(top_app_cur_boost, boost);
 	WRITE_ONCE(st->uc_min, schedtune_boost_to_uclamp(boost));
 	css_task_iter_start(css, 0, &it);
 	while ((task = css_task_iter_next(&it)))
@@ -495,13 +577,29 @@ static u64 schedtune_flag_read(struct cgroup_subsys_state *css, struct cftype *c
 
 static int schedtune_flag_write(struct cgroup_subsys_state *css, struct cftype *cft, u64 value)
 {
+	struct schedtune_compat *st = css_schedtune(css);
+	bool old;
+
 	if (value > 1)
 		return -EINVAL;
 
 	if (cft->private == SCHEDTUNE_PREFER_IDLE && value)
 		schedtune_enable_used();
 
-	WRITE_ONCE(css_schedtune(css)->flags[cft->private], value);
+	old = READ_ONCE(st->flags[cft->private]);
+	WRITE_ONCE(st->flags[cft->private], value);
+	if (cft->private == SCHEDTUNE_PREFER_IDLE && st->is_foreground &&
+	    old != (bool)value &&
+	    static_branch_unlikely(&schedtune_compat_used) &&
+	    uclamp_is_used()) {
+		struct css_task_iter it;
+		struct task_struct *task;
+
+		css_task_iter_start(css, 0, &it);
+		while ((task = css_task_iter_next(&it)))
+			uclamp_update_active(task);
+		css_task_iter_end(&it);
+	}
 	return 0;
 }
 

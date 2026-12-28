@@ -502,6 +502,7 @@ static void cgroup_do_freeze(struct cgroup *cgrp, bool freeze, u64 ts_nsec)
 {
 	struct css_task_iter it;
 	struct task_struct *task;
+	bool has_top_app = false;
 
 	lockdep_assert_held(&cgroup_mutex);
 
@@ -531,9 +532,14 @@ static void cgroup_do_freeze(struct cgroup *cgrp, bool freeze, u64 ts_nsec)
 		 */
 		if (task->flags & PF_KTHREAD)
 			continue;
+		if (!freeze && !has_top_app && schedtune_compat_is_top_app(task))
+			has_top_app = true;
 		cgroup_freeze_task(task, freeze);
 	}
 	css_task_iter_end(&it);
+
+	if (!freeze)
+		schedtune_compat_note_cgroup_thaw(has_top_app);
 
 	/*
 	 * Cgroup state should be revisited here to cover empty leaf cgroups
