@@ -140,6 +140,34 @@ bool f2fs_available_free_memory(struct f2fs_sb_info *sbi, int type)
 	return res;
 }
 
+unsigned long f2fs_excess_cache_entries(struct f2fs_sb_info *sbi, int type)
+{
+	struct f2fs_nm_info *nm_i = NM_I(sbi);
+	struct f2fs_cached_block_list *cache;
+	struct sysinfo val;
+	unsigned long avail_ram, limit_pages, limit_entries, num_entries;
+	u64 entry_bytes;
+
+	if (!nm_i)
+		return 0;
+
+	if (type == META_BLOCK)
+		cache = META_CACHE(sbi);
+	else if (type == NODE_BLOCK)
+		cache = NODE_CACHE(sbi);
+	else
+		return 0;
+
+	si_meminfo(&val);
+	avail_ram = val.totalram - val.totalhigh;
+	limit_pages = (avail_ram * nm_i->ram_thresh / 100) >> 1;
+	entry_bytes = sizeof(struct f2fs_cached_block) + F2FS_BLKSIZE(sbi);
+	limit_entries = div64_u64((u64)limit_pages << PAGE_SHIFT, entry_bytes);
+	num_entries = READ_ONCE(cache->num_entries);
+
+	return num_entries > limit_entries ? num_entries - limit_entries : 0;
+}
+
 static struct f2fs_cached_block *get_current_nat_cache(struct f2fs_sb_info *sbi,
 		nid_t nid)
 {

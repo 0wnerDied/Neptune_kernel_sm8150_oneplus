@@ -515,12 +515,34 @@ void f2fs_balance_fs_bg(struct f2fs_sb_info *sbi, bool from_bg)
 				AGE_EXTENT_CACHE_SHRINK_NUMBER);
 
 	/* try to shrink meta cache when there is no enough memory */
-	if (!f2fs_available_free_memory(sbi, META_BLOCK))
-		f2fs_shrink_meta_cache(sbi, METADATA_CACHE_SHRINK_NUMBER);
+	if (!f2fs_available_free_memory(sbi, META_BLOCK)) {
+		unsigned long nr = METADATA_CACHE_SHRINK_NUMBER;
+
+		if (from_bg) {
+			unsigned long excess =
+				f2fs_excess_cache_entries(sbi, META_BLOCK);
+
+			nr = clamp(excess * 2UL,
+				   (unsigned long)METADATA_CACHE_SHRINK_NUMBER,
+				   8192UL);
+		}
+		f2fs_shrink_meta_cache(sbi, nr);
+	}
 
 	/* try to shrink node cache when there is no enough memory */
-	if (!f2fs_available_free_memory(sbi, NODE_BLOCK))
-		f2fs_shrink_node_cache(sbi, METADATA_CACHE_SHRINK_NUMBER);
+	if (!f2fs_available_free_memory(sbi, NODE_BLOCK)) {
+		unsigned long nr = METADATA_CACHE_SHRINK_NUMBER;
+
+		if (from_bg) {
+			unsigned long excess =
+				f2fs_excess_cache_entries(sbi, NODE_BLOCK);
+
+			nr = clamp(excess * 2UL,
+				   (unsigned long)METADATA_CACHE_SHRINK_NUMBER,
+				   8192UL);
+		}
+		f2fs_shrink_node_cache(sbi, nr);
+	}
 
 	/* check the # of cached NAT entries */
 	if (!f2fs_available_free_memory(sbi, NAT_ENTRIES))
