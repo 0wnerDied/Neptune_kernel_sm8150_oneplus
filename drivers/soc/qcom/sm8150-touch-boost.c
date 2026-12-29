@@ -362,9 +362,9 @@ static void sm8150_touch_refresh_drag(u64 now)
 	}
 }
 
-static void sm8150_touch_input_event(struct input_handle *handle,
-				     unsigned int type, unsigned int code,
-					int value)
+static bool sm8150_touch_input_filter(struct input_handle *handle,
+				      unsigned int type, unsigned int code,
+				      int value)
 {
 	struct sm8150_touch_handle *th =
 		container_of(handle, struct sm8150_touch_handle, handle);
@@ -373,17 +373,17 @@ static void sm8150_touch_input_event(struct input_handle *handle,
 	if (sm8150_is_wake_key(type, code, value)) {
 		WRITE_ONCE(boost_screen_off, false);
 		sm8150_wake_transition_boost(WAKE_KEY_BOOST_DURATION_MS);
-		return;
+		return false;
 	}
 
 	if (READ_ONCE(boost_screen_off))
-		return;
+		return false;
 
 	if (type == EV_KEY && code == BTN_TOUCH) {
 		now = ktime_get_ns();
 		if (!value) {
 			sm8150_touch_release_handle(th, ~0UL, now);
-			return;
+			return false;
 		}
 		WRITE_ONCE(touch_finger_down, true);
 		WRITE_ONCE(last_touch_ns, now);
@@ -396,7 +396,7 @@ static void sm8150_touch_input_event(struct input_handle *handle,
 		if (code == ABS_MT_SLOT) {
 			th->slot = (value >= 0 && value < BITS_PER_LONG) ?
 				   value : 0;
-			return;
+			return false;
 		}
 
 		now = ktime_get_ns();
@@ -407,8 +407,8 @@ static void sm8150_touch_input_event(struct input_handle *handle,
 			if (value < 0) {
 				sm8150_touch_release_handle(th,
 							    BIT(th->slot),
-							       now);
-				return;
+							    now);
+				return false;
 			}
 
 			scoped_guard(spinlock_irqsave, &touch_handles_lock) {
@@ -424,13 +424,13 @@ static void sm8150_touch_input_event(struct input_handle *handle,
 				}
 			}
 			if (screen_off)
-				return;
+				return false;
 			mt_down = true;
 		} else if (sm8150_is_abs_release(code, value)) {
-			return;
+			return false;
 		} else if (th->has_mt_tracking &&
 			   !READ_ONCE(th->active_slots)) {
-			return;
+			return false;
 		}
 
 		if (READ_ONCE(touch_finger_down)) {
@@ -440,14 +440,14 @@ static void sm8150_touch_input_event(struct input_handle *handle,
 				WRITE_ONCE(touch_finger_down, false);
 			} else {
 				sm8150_touch_refresh_drag(now);
-				return;
+				return false;
 			}
 		}
 
 		if (!mt_down && prev_touch && now >= prev_touch &&
 		    now - prev_touch < TOUCH_REARM_GAP_NS) {
 			WRITE_ONCE(last_touch_ns, now);
-			return;
+			return false;
 		}
 		WRITE_ONCE(touch_finger_down, true);
 		WRITE_ONCE(last_touch_ns, now);
@@ -456,7 +456,7 @@ static void sm8150_touch_input_event(struct input_handle *handle,
 	} else if (type == EV_KEY && value) {
 		now = ktime_get_ns();
 	} else {
-		return;
+		return false;
 	}
 
 	WRITE_ONCE(qos_expires_ns, now + TOUCH_BOOST_DURATION_NS);
@@ -473,6 +473,8 @@ static void sm8150_touch_input_event(struct input_handle *handle,
 		mod_delayed_work(system_unbound_wq, &sm8150_unboost_work,
 				 msecs_to_jiffies(TOUCH_BOOST_DURATION_MS));
 	}
+
+	return false;
 }
 
 static int sm8150_touch_input_connect(struct input_handler *handler,
@@ -574,7 +576,7 @@ static const struct input_device_id sm8150_touch_ids[] = {
 };
 
 static struct input_handler sm8150_touch_handler = {
-	.event		= sm8150_touch_input_event,
+	.filter		= sm8150_touch_input_filter,
 	.connect	= sm8150_touch_input_connect,
 	.disconnect	= sm8150_touch_input_disconnect,
 	.name		= "sm8150_touch_boost",
