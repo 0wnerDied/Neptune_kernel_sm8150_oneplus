@@ -2615,8 +2615,6 @@ static bool recompress_skip_dedup(struct zram *zram, unsigned long index)
 	if (test_slot_flag(zram, index, ZRAM_DEDUP)) {
 		const struct zram_dedup_entry *entry;
 
-		if (!test_slot_flag(zram, index, ZRAM_HUGE))
-			return true;
 		entry = (const struct zram_dedup_entry *)get_slot_handle(zram, index);
 		return refcount_read(&entry->refcnt) != 1;
 	}
@@ -2771,7 +2769,34 @@ static int recompress_slot(struct zram *zram, unsigned long index,
 	zs_obj_write(zram->mem_pool, handle_new, zstrm->buffer, comp_len_new);
 	zcomp_cstrm_put(zstrm);
 
+#ifdef CONFIG_ZRAM_DEDUP
+	if (test_slot_flag(zram, index, ZRAM_DEDUP)) {
+		struct zram_dedup_entry *entry;
+
+		entry = (struct zram_dedup_entry *)get_slot_handle(zram, index);
+		if (!zram_dedup_try_detach_single(zram, entry)) {
+			zs_free(zram->mem_pool, handle_new);
+			return 0;
+		}
+#ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+		zram->table[index].attr.ac_time = 0;
+#endif
+		clear_slot_flag(zram, index, ZRAM_DEDUP);
+		clear_slot_flag(zram, index, ZRAM_IDLE);
+		clear_slot_flag(zram, index, ZRAM_INCOMPRESSIBLE);
+		clear_slot_flag(zram, index, ZRAM_PP_SLOT);
+		if (test_slot_flag(zram, index, ZRAM_HUGE)) {
+			if (!test_slot_flag(zram, index, ZRAM_WB))
+				atomic64_dec(&zram->stats.huge_pages);
+			clear_slot_flag(zram, index, ZRAM_HUGE);
+		}
+		atomic64_dec(&zram->stats.pages_stored);
+	} else {
+		slot_free(zram, index);
+	}
+#else
 	slot_free(zram, index);
+#endif
 	set_slot_handle(zram, index, handle_new);
 	set_slot_size(zram, index, comp_len_new);
 	set_slot_comp_priority(zram, index, prio);

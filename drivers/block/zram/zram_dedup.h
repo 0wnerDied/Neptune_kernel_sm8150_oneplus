@@ -63,6 +63,8 @@ void zram_dedup_slot_attach(struct zram *zram, struct zram_dedup_entry *entry,
 			    bool is_hit);
 void zram_dedup_slot_put(struct zram *zram, struct zram_dedup_entry *entry);
 void zram_dedup_put_ref(struct zram *zram, struct zram_dedup_entry *entry);
+bool zram_dedup_try_detach_single(struct zram *zram,
+				  struct zram_dedup_entry *entry);
 ssize_t zram_dedup_stat_show(struct zram *zram, char *buf);
 
 static inline unsigned long
@@ -122,6 +124,13 @@ static inline void zram_dedup_slot_put(struct zram *zram,
 static inline void zram_dedup_put_ref(struct zram *zram,
 				      struct zram_dedup_entry *entry)
 {
+}
+
+static inline bool
+zram_dedup_try_detach_single(struct zram *zram,
+			     struct zram_dedup_entry *entry)
+{
+	return false;
 }
 #endif
 

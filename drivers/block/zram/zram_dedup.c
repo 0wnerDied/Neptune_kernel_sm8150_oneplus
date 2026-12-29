@@ -272,6 +272,34 @@ void zram_dedup_slot_put(struct zram *zram, struct zram_dedup_entry *entry)
 	zram_dedup_put_ref(zram, entry);
 }
 
+bool zram_dedup_try_detach_single(struct zram *zram,
+				  struct zram_dedup_entry *entry)
+{
+	struct zram_dedup *dedup = zram->dedup;
+	unsigned long bucket = zram_dedup_bucket(dedup, entry->checksum);
+	unsigned int shard = zram_dedup_shard(bucket);
+	bool detached = false;
+
+	spin_lock(&dedup->locks[shard]);
+	if (refcount_dec_if_one(&entry->refcnt)) {
+		hlist_del_init(&entry->node);
+		detached = true;
+	}
+	spin_unlock(&dedup->locks[shard]);
+
+	if (!detached)
+		return false;
+
+	atomic64_dec(&dedup->total_slots);
+	atomic64_sub(entry->len, &dedup->total_bytes);
+	atomic64_dec(&dedup->unique_entries);
+	atomic64_sub(entry->len, &dedup->unique_bytes);
+	atomic64_sub(entry->len, &zram->stats.compr_data_size);
+	zs_free(zram->mem_pool, entry->handle);
+	kmem_cache_free(zram_dedup_cache, entry);
+	return true;
+}
+
 ssize_t zram_dedup_stat_show(struct zram *zram, char *buf)
 {
 	struct zram_dedup *dedup = zram->dedup;
