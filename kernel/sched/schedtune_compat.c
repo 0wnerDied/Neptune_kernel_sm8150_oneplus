@@ -34,6 +34,9 @@ struct schedtune_compat {
 
 #define SCHEDTUNE_THAW_BOOST_MS		800U
 #define SCHEDTUNE_THAW_WINDOW_MS	500U
+#define SCHEDTUNE_BG_TIMER_SLACK_NS	(40ULL * NSEC_PER_MSEC)
+#define SCHEDTUNE_SYSBG_TIMER_SLACK_NS	(20ULL * NSEC_PER_MSEC)
+#define SCHEDTUNE_OFF_TIMER_SLACK_NS	(10ULL * NSEC_PER_MSEC)
 
 static DEFINE_STATIC_KEY_FALSE(schedtune_compat_used);
 static struct uclamp_se touch_top_app_uc_min __read_mostly;
@@ -341,6 +344,75 @@ bool schedtune_compat_is_top_app(struct task_struct *p)
 	       task_cpu_cgrp_role(p) == SCHED_CGRP_TOP_APP;
 }
 EXPORT_SYMBOL_GPL(schedtune_compat_is_top_app);
+
+u64 schedtune_compat_timer_slack_ns(struct task_struct *p)
+{
+	struct cgroup_subsys_state *css;
+	struct schedtune_compat *st;
+	enum sched_cgrp_role role;
+	u64 slack = p->timer_slack_ns;
+	u64 floor = 0;
+
+	if (!static_branch_unlikely(&schedtune_compat_used))
+		return slack;
+
+	if ((p->flags & PF_KTHREAD) || rt_task(p) || dl_task(p) ||
+	    task_is_vip(p) || frame_rtg_task_active(p))
+		return slack;
+
+	guard(rcu)();
+	css = task_css(p, schedtune_cgrp_id);
+	st = css_schedtune(css);
+	role = task_cpu_cgrp_role(p);
+
+	if (st->is_top_app || role == SCHED_CGRP_TOP_APP)
+		return slack;
+
+	if (css->parent && css->cgroup && css->cgroup->kn) {
+		const char *st_name = rcu_dereference(css->cgroup->kn->name);
+
+		if (st_name && !strcmp(st_name, "audio-app"))
+			return slack;
+	}
+
+	if (st->is_background || role == SCHED_CGRP_BACKGROUND) {
+		floor = SCHEDTUNE_BG_TIMER_SLACK_NS;
+	} else if (role == SCHED_CGRP_SYS_BACKGROUND ||
+		   role == SCHED_CGRP_DEX2OAT) {
+		floor = SCHEDTUNE_SYSBG_TIMER_SLACK_NS;
+	} else {
+#ifdef CONFIG_CPUSETS
+		struct cgroup_subsys_state *cpuset_css;
+
+		cpuset_css = task_css(p, cpuset_cgrp_id);
+		if (cpuset_css && cpuset_css->parent &&
+		    cpuset_css->cgroup && cpuset_css->cgroup->kn) {
+			const char *name =
+				rcu_dereference(cpuset_css->cgroup->kn->name);
+
+			if (name) {
+				if (!strcmp(name, "audio-app"))
+					return slack;
+				if (!strcmp(name, "background") ||
+				    !strcmp(name, "restricted"))
+					floor = SCHEDTUNE_BG_TIMER_SLACK_NS;
+				else if (!strcmp(name, "system-background") ||
+					 !strcmp(name, "dex2oat"))
+					floor = SCHEDTUNE_SYSBG_TIMER_SLACK_NS;
+			}
+		}
+#endif
+	}
+
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+	if (floor < SCHEDTUNE_OFF_TIMER_SLACK_NS &&
+	    samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON)
+		floor = SCHEDTUNE_OFF_TIMER_SLACK_NS;
+#endif
+
+	return max(slack, floor);
+}
+EXPORT_SYMBOL_GPL(schedtune_compat_timer_slack_ns);
 
 bool schedtune_compat_is_foreground(struct task_struct *p)
 {

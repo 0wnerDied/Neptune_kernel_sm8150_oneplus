@@ -2598,6 +2598,11 @@ struct bio;
 #ifdef CONFIG_SCHEDTUNE_COMPAT
 bool schedtune_compat_is_top_app(struct task_struct *p);
 void schedtune_compat_note_cgroup_thaw(bool has_top_app);
+u64 schedtune_compat_timer_slack_ns(struct task_struct *p);
+static inline u64 sched_effective_timer_slack_ns(struct task_struct *p)
+{
+	return schedtune_compat_timer_slack_ns(p);
+}
 u16 schedtune_compat_binder_uc_min(struct task_struct *p);
 bool schedtune_compat_prefer_idle(struct task_struct *p);
 bool schedtune_compat_binder_prefer_idle(struct task_struct *p);
@@ -2619,6 +2624,11 @@ static inline bool schedtune_compat_is_top_app(struct task_struct *p)
 
 static inline void schedtune_compat_note_cgroup_thaw(bool has_top_app)
 {
+}
+
+static inline u64 sched_effective_timer_slack_ns(struct task_struct *p)
+{
+	return p->timer_slack_ns;
 }
 
 static inline u16 schedtune_compat_binder_uc_min(struct task_struct *p)

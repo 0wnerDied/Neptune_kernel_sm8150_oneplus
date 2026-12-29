@@ -77,7 +77,7 @@ u64 select_estimate_accuracy(struct timespec64 *tv)
 {
 	u64 ret;
 	struct timespec64 now;
-	u64 slack = current->timer_slack_ns;
+	u64 slack = sched_effective_timer_slack_ns(current);
 
 	if (slack == 0)
 		return 0;

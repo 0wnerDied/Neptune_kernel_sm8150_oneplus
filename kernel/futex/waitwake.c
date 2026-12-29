@@ -745,7 +745,7 @@ int futex_wait(u32 __user *uaddr, unsigned int flags, u32 val, ktime_t *abs_time
 	int ret;
 
 	to = futex_setup_timer(abs_time, &timeout, flags,
-			       current->timer_slack_ns);
+			       sched_effective_timer_slack_ns(current));
 
 	ret = __futex_wait(uaddr, flags, val, to, bitset);
 
