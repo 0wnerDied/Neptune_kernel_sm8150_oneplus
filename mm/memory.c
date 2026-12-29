@@ -1970,13 +1970,27 @@ static inline int do_zap_pte_range(struct mmu_gather *tlb,
 	return nr;
 }
 
-static bool pte_table_reclaim_possible(unsigned long start, unsigned long end,
-		struct zap_details *details)
+static bool pte_table_reclaim_possible(struct zap_details *details)
 {
 	if (!IS_ENABLED(CONFIG_PT_RECLAIM))
 		return false;
-	/* Only zap if we are allowed to and cover the full page table. */
-	return details && details->reclaim_pt && (end - start >= PMD_SIZE);
+	return details && details->reclaim_pt;
+}
+
+static bool pte_table_is_empty(pte_t *table_base)
+{
+	int i;
+
+	if (!pte_none(ptep_get(&table_base[0])) ||
+	    !pte_none(ptep_get(&table_base[PTRS_PER_PTE - 1])))
+		return false;
+
+	for (i = 1; i < PTRS_PER_PTE - 1; i++) {
+		if (!pte_none(ptep_get(&table_base[i])))
+			return false;
+	}
+
+	return true;
 }
 
 static bool zap_empty_pte_table(struct mm_struct *mm, pmd_t *pmd,
@@ -2033,7 +2047,8 @@ static unsigned long zap_pte_range(struct mmu_gather *tlb,
 				unsigned long addr, unsigned long end,
 				struct zap_details *details)
 {
-	bool can_reclaim_pt = pte_table_reclaim_possible(addr, end, details);
+	bool can_reclaim_pt = pte_table_reclaim_possible(details);
+	bool full_pmd = end - addr >= PMD_SIZE;
 	bool force_flush = false, force_break = false;
 	struct mm_struct *mm = tlb->mm;
 	int rss[NR_MM_COUNTERS];
@@ -2042,10 +2057,13 @@ static unsigned long zap_pte_range(struct mmu_gather *tlb,
 	pte_t *pte;
 	pmd_t pmdval;
 	unsigned long start = addr;
+	unsigned long pmd_start = start & PMD_MASK;
+	unsigned long iter_start;
 	bool direct_reclaim = true;
 	int nr;
 
 retry:
+	iter_start = addr;
 	tlb_change_page_size(tlb, PAGE_SIZE);
 	init_rss_vec(rss);
 	start_pte = pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
@@ -2093,8 +2111,14 @@ retry:
 	 * Clear the PMD after the rmaps for the table have been removed, in case
 	 * an incorrect mapcount is observed after unmapping the folio.
 	 */
-	if (can_reclaim_pt && direct_reclaim && addr == end)
-		direct_reclaim = zap_empty_pte_table(mm, pmd, ptl, &pmdval);
+	if (can_reclaim_pt && direct_reclaim && addr == end) {
+		if (full_pmd ||
+		    pte_table_is_empty(start_pte - pte_index(iter_start)))
+			direct_reclaim = zap_empty_pte_table(mm, pmd, ptl,
+							     &pmdval);
+		else
+			can_reclaim_pt = false;
+	}
 	pte_unmap_unlock(start_pte, ptl);
 
 	/*
@@ -2114,8 +2138,9 @@ retry:
 	}
 
 	if (can_reclaim_pt) {
-		if (direct_reclaim || zap_pte_table_if_empty(mm, pmd, start, &pmdval)) {
-			pte_free_tlb(tlb, pmd_pgtable(pmdval), start);
+		if (direct_reclaim ||
+		    zap_pte_table_if_empty(mm, pmd, pmd_start, &pmdval)) {
+			pte_free_tlb(tlb, pmd_pgtable(pmdval), pmd_start);
 			mm_dec_nr_ptes(mm);
 		}
 	}
