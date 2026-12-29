@@ -484,6 +484,7 @@ __kmem_cache_default_args(const char *name, unsigned int size,
 
 void kmem_cache_destroy(struct kmem_cache *s);
 int kmem_cache_shrink(struct kmem_cache *s);
+void kmem_cache_shrink_all(bool (*should_abort)(void));
 
 /*
  * Please use this macro to create slab caches. Simply specify the

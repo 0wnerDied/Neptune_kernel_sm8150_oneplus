@@ -623,6 +623,32 @@ int kmem_cache_shrink(struct kmem_cache *cachep)
 }
 EXPORT_SYMBOL(kmem_cache_shrink);
 
+void kmem_cache_shrink_all(bool (*should_abort)(void))
+{
+	struct kmem_cache *s;
+
+	if (slab_state < FULL)
+		return;
+	if (should_abort && should_abort())
+		return;
+
+	cpus_read_lock();
+	if (!mutex_trylock(&slab_mutex)) {
+		cpus_read_unlock();
+		return;
+	}
+	list_for_each_entry(s, &slab_caches, list) {
+		if (should_abort && should_abort())
+			break;
+		kasan_cache_shrink(s);
+		__kmem_cache_shrink_locked(s);
+		cond_resched();
+	}
+	mutex_unlock(&slab_mutex);
+	cpus_read_unlock();
+}
+EXPORT_SYMBOL_GPL(kmem_cache_shrink_all);
+
 bool slab_is_available(void)
 {
 	return slab_state >= UP;

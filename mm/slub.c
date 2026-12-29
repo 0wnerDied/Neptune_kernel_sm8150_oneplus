@@ -8551,6 +8551,12 @@ static int __kmem_cache_do_shrink(struct kmem_cache *s)
 	return ret;
 }
 
+int __kmem_cache_shrink_locked(struct kmem_cache *s)
+{
+	flush_all_cpus_locked(s);
+	return __kmem_cache_do_shrink(s);
+}
+
 int __kmem_cache_shrink(struct kmem_cache *s)
 {
 	flush_all(s);
