@@ -41,7 +41,7 @@ D_h	.req	x14
 
 	mov	dst, dstin
 
-#ifdef CONFIG_AS_HAS_MOPS
+#if defined(CONFIG_AS_HAS_MOPS) && !defined(CONFIG_ONEPLUS_BOOT_MODE)
 alternative_if_not ARM64_HAS_MOPS
 	b	.Lno_mops
 alternative_else_nop_endif

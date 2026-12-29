@@ -20,7 +20,7 @@
 SYM_FUNC_START(__arch_clear_user)
 	add	x2, x0, x1
 
-#ifdef CONFIG_AS_HAS_MOPS
+#if defined(CONFIG_AS_HAS_MOPS) && !defined(CONFIG_ONEPLUS_BOOT_MODE)
 	.arch_extension mops
 alternative_if_not ARM64_HAS_MOPS
 	b	.Lno_mops
@@ -60,10 +60,12 @@ USER(7f, sttrb	wzr, [x2, #-1])
 	ret
 
 	// Exception fixups
+#if defined(CONFIG_AS_HAS_MOPS) && !defined(CONFIG_ONEPLUS_BOOT_MODE)
 6:	b.cs	9f
 	// Registers are in Option A format
 	add	x0, x0, x1
 	b	9f
+#endif
 7:	sub	x0, x2, #5	// Adjust for faulting on the final byte...
 8:	add	x0, x0, #4	// ...or the second word of the 4-7 byte case
 9:	sub	x0, x2, x0
