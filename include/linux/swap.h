@@ -419,6 +419,9 @@ unsigned long mm_proactive_pageout_anon(struct mm_struct *mm,
 					unsigned long *next_addr,
 					bool (*should_abort)(void *priv),
 					void *priv);
+bool mm_proactive_cold_ro_file(struct mm_struct *mm,
+			       bool (*should_abort)(void *priv),
+			       void *priv);
 
 /* Allocate / free (hibernation) exclusive entries */
 swp_entry_t swap_alloc_hibernation_slot(int type);
@@ -495,6 +498,13 @@ mm_proactive_pageout_anon(struct mm_struct *mm, unsigned long start_addr,
 	if (next_addr)
 		*next_addr = 0;
 	return 0;
+}
+
+static inline bool
+mm_proactive_cold_ro_file(struct mm_struct *mm,
+			  bool (*should_abort)(void *priv), void *priv)
+{
+	return true;
 }
 
 static inline int add_swap_extent(struct swap_info_struct *sis,

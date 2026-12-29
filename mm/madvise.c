@@ -839,6 +839,76 @@ unsigned long mm_proactive_pageout_anon(struct mm_struct *mm,
 
 	return walk_private.nr_reclaimed;
 }
+
+bool mm_proactive_cold_ro_file(struct mm_struct *mm,
+			       bool (*should_abort)(void *priv),
+			       void *priv)
+{
+	struct madvise_walk_private walk_private = {
+		.pageout = false,
+		.proactive = true,
+		.should_abort = should_abort,
+		.priv = priv,
+	};
+	unsigned long addr = 0;
+	bool done = false;
+
+	lru_add_drain();
+
+	for (;;) {
+		struct vm_area_struct *vma;
+		struct vma_iterator vmi;
+		struct mmu_gather tlb;
+		unsigned long end;
+		int err;
+
+		if (should_abort && should_abort(priv))
+			break;
+		if (!mmap_read_trylock(mm))
+			break;
+		if (mm_flags_test(MMF_UNSTABLE, mm)) {
+			mmap_read_unlock(mm);
+			break;
+		}
+
+		vma_iter_init(&vmi, mm, addr);
+		for_each_vma(vmi, vma) {
+			if (!vma_is_anonymous(vma) && vma->vm_file &&
+			    can_madv_lru_vma(vma) &&
+			    !(vma->vm_flags & (VM_EXEC | VM_WRITE |
+					       VM_MAYSHARE | VM_LOCKED)))
+				break;
+		}
+		if (!vma) {
+			mmap_read_unlock(mm);
+			done = true;
+			break;
+		}
+
+		addr = max(addr, vma->vm_start);
+		end = vma->vm_end;
+		if (end - addr > PROACTIVE_PAGEOUT_CHUNK)
+			end = ALIGN_DOWN(addr + PROACTIVE_PAGEOUT_CHUNK,
+					 PMD_SIZE);
+
+		tlb_gather_mmu(&tlb, mm);
+		walk_private.tlb = &tlb;
+		tlb_start_vma(&tlb, vma);
+		err = walk_page_range_vma(vma, addr, end, &cold_walk_ops,
+					  &walk_private);
+		tlb_end_vma(&tlb, vma);
+		tlb_finish_mmu(&tlb);
+		mmap_read_unlock(mm);
+
+		if (err)
+			break;
+
+		addr = end;
+		cond_resched();
+	}
+
+	return done;
+}
 #endif /* CONFIG_SWAP */
 
 static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
