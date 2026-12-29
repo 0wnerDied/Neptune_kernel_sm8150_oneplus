@@ -938,7 +938,7 @@ static void wlan_hdd_fix_broadcast_eapol(struct hdd_adapter *adapter,
 
 #define HDD_WOW_RX_WINDOW_MS		2000
 #define HDD_WOW_DATA_RATELIMIT_MS	100
-#define HDD_WOW_DATA_HOLD_MS		250
+#define HDD_WOW_DATA_HOLD_MS		150
 
 void hdd_hold_wow_data_wakeup(struct hdd_context *hdd_ctx)
 {

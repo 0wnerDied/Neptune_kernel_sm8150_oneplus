@@ -1186,7 +1186,7 @@ static void hdd_update_conn_state_mask(struct hdd_adapter *adapter,
 		*conn_state_mask |= (1 << adapter->vdev_id);
 }
 
-#define HDD_WOW_DATA_COALESCE_MS 450
+#define HDD_WOW_DATA_COALESCE_MS 120
 
 /**
  * hdd_suspend_wlan() - Driver suspend function
