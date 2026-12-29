@@ -73,7 +73,9 @@ static bool frame_rtg_match_render_comm(const char *comm)
 	    !strncmp(comm, "HwuiTask", 8) ||
 	    !strcmp(comm, "android.ui") ||
 	    !strncmp(comm, "android.anim", 12) ||
-	    !strcmp(comm, "android.display"))
+	    !strcmp(comm, "android.display") ||
+	    !strcmp(comm, "InputReader") ||
+	    !strcmp(comm, "InputDispatcher"))
 		return true;
 
 	return false;
