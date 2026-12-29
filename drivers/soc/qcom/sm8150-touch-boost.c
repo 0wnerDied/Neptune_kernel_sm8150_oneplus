@@ -18,6 +18,7 @@
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/math.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -35,7 +36,9 @@
 #define TOUCH_INTERACT_HOLD_NS		(TOUCH_INTERACT_HOLD_MS * NSEC_PER_MSEC)
 #define TOUCH_DRAG_REFRESH_NS		(32ULL * NSEC_PER_MSEC)
 #define FLING_FRAME_EXTEND_NS		(24ULL * NSEC_PER_MSEC)
-#define FLING_MAX_AFTER_TOUCH_NS	(1800ULL * NSEC_PER_MSEC)
+#define TAP_MAX_AFTER_TOUCH_NS		(240ULL * NSEC_PER_MSEC)
+#define FLING_MAX_AFTER_TOUCH_NS	(900ULL * NSEC_PER_MSEC)
+#define TOUCH_DRAG_THRESHOLD		24
 #define WAKE_KEY_BOOST_DURATION_MS	450U
 #define PANEL_TRANSITION_BOOST_MS	400U
 
@@ -52,6 +55,7 @@ EXPORT_SYMBOL_GPL(sm8150_boost_active);
 static bool boost_ready __read_mostly;
 static bool boost_screen_off __read_mostly;
 static bool touch_finger_down __read_mostly;
+static bool touch_is_drag __read_mostly;
 static bool qos_active __read_mostly;
 static u64 last_touch_ns __read_mostly;
 static u64 last_drag_refresh_ns __read_mostly;
@@ -64,7 +68,14 @@ struct sm8150_touch_handle {
 	struct input_handle handle;
 	struct list_head node;
 	unsigned int slot;
+	unsigned int drag_slot;
 	unsigned long active_slots;
+	int down_x;
+	int down_y;
+	int cur_x;
+	int cur_y;
+	bool has_down_x;
+	bool has_down_y;
 	bool has_mt_tracking;
 };
 
@@ -283,7 +294,7 @@ EXPORT_SYMBOL_GPL(sm8150_wake_transition_boost);
 
 void sm8150_touch_frame_kick(void)
 {
-	u64 now, touch, prev_frame, next_exp;
+	u64 now, touch, prev_frame, next_exp, max_after;
 
 	if (!READ_ONCE(sm8150_boost_active) || READ_ONCE(boost_screen_off))
 		return;
@@ -293,7 +304,9 @@ void sm8150_touch_frame_kick(void)
 	WRITE_ONCE(last_frame_ns, now);
 
 	touch = READ_ONCE(last_touch_ns);
-	if ((now > touch && now - touch > FLING_MAX_AFTER_TOUCH_NS) ||
+	max_after = READ_ONCE(touch_is_drag) ? FLING_MAX_AFTER_TOUCH_NS :
+					       TAP_MAX_AFTER_TOUCH_NS;
+	if ((now > touch && now - touch > max_after) ||
 	    (now > prev_frame && now - prev_frame > FLING_FRAME_EXTEND_NS))
 		return;
 
@@ -362,6 +375,49 @@ static void sm8150_touch_refresh_drag(u64 now)
 	}
 }
 
+static void sm8150_touch_reset_drag(struct sm8150_touch_handle *th)
+{
+	th->drag_slot = th->slot;
+	th->has_down_x = false;
+	th->has_down_y = false;
+	WRITE_ONCE(touch_is_drag, false);
+}
+
+static void sm8150_touch_track_drag(struct sm8150_touch_handle *th,
+				    unsigned int code, int value)
+{
+	int dx, dy;
+
+	if (code == ABS_MT_POSITION_X || code == ABS_MT_POSITION_Y) {
+		if (th->slot != th->drag_slot)
+			return;
+	} else if (code != ABS_X && code != ABS_Y) {
+		return;
+	}
+
+	if (code == ABS_MT_POSITION_X || code == ABS_X) {
+		if (!th->has_down_x) {
+			th->down_x = value;
+			th->has_down_x = true;
+		}
+		th->cur_x = value;
+	} else {
+		if (!th->has_down_y) {
+			th->down_y = value;
+			th->has_down_y = true;
+		}
+		th->cur_y = value;
+	}
+
+	if (READ_ONCE(touch_is_drag))
+		return;
+
+	dx = th->has_down_x ? abs(th->cur_x - th->down_x) : 0;
+	dy = th->has_down_y ? abs(th->cur_y - th->down_y) : 0;
+	if (dx + dy > TOUCH_DRAG_THRESHOLD)
+		WRITE_ONCE(touch_is_drag, true);
+}
+
 static bool sm8150_touch_input_filter(struct input_handle *handle,
 				      unsigned int type, unsigned int code,
 				      int value)
@@ -385,6 +441,7 @@ static bool sm8150_touch_input_filter(struct input_handle *handle,
 			sm8150_touch_release_handle(th, ~0UL, now);
 			return false;
 		}
+		sm8150_touch_reset_drag(th);
 		WRITE_ONCE(touch_finger_down, true);
 		WRITE_ONCE(last_touch_ns, now);
 		WRITE_ONCE(last_drag_refresh_ns, now);
@@ -402,6 +459,7 @@ static bool sm8150_touch_input_filter(struct input_handle *handle,
 		now = ktime_get_ns();
 		if (code == ABS_MT_TRACKING_ID) {
 			bool screen_off;
+			bool first_down = false;
 
 			th->has_mt_tracking = true;
 			if (value < 0) {
@@ -418,19 +476,25 @@ static bool sm8150_touch_input_filter(struct input_handle *handle,
 
 					WRITE_ONCE(th->active_slots,
 						   old | BIT(th->slot));
-					if (!old)
+					if (!old) {
+						first_down = true;
 						WRITE_ONCE(active_mt_handles,
 							   active_mt_handles + 1);
+					}
 				}
 			}
 			if (screen_off)
 				return false;
+			if (first_down)
+				sm8150_touch_reset_drag(th);
 			mt_down = true;
 		} else if (sm8150_is_abs_release(code, value)) {
 			return false;
 		} else if (th->has_mt_tracking &&
 			   !READ_ONCE(th->active_slots)) {
 			return false;
+		} else {
+			sm8150_touch_track_drag(th, code, value);
 		}
 
 		if (READ_ONCE(touch_finger_down)) {
@@ -596,6 +660,7 @@ static int sm8150_touch_panel_cb(struct notifier_block *nb,
 				WRITE_ONCE(th->active_slots, 0);
 			WRITE_ONCE(active_mt_handles, 0);
 			WRITE_ONCE(touch_finger_down, false);
+			WRITE_ONCE(touch_is_drag, false);
 		}
 		WRITE_ONCE(qos_expires_ns, 0);
 		WRITE_ONCE(interaction_expires_ns, 0);
