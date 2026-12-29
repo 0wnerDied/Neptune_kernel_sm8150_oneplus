@@ -491,6 +491,11 @@ static int qcom_pdc_gic_secondary_set_type(struct irq_data *d, unsigned int type
 	return 0;
 }
 
+static int qcom_pdc_gic_retrigger(struct irq_data *d)
+{
+	return 0;
+}
+
 static struct irq_chip qcom_pdc_gic_chip = {
 	.name			= "PDC",
 	.irq_eoi		= irq_chip_eoi_parent,
@@ -500,7 +505,7 @@ static struct irq_chip qcom_pdc_gic_chip = {
 	.irq_enable		= qcom_pdc_gic_enable,
 	.irq_get_irqchip_state	= irq_chip_get_parent_state,
 	.irq_set_irqchip_state	= irq_chip_set_parent_state,
-	.irq_retrigger		= irq_chip_retrigger_hierarchy,
+	.irq_retrigger		= qcom_pdc_gic_retrigger,
 	.irq_set_type		= qcom_pdc_gic_set_type,
 	.flags			= IRQCHIP_MASK_ON_SUSPEND |
 				  IRQCHIP_SET_TYPE_MASKED |
