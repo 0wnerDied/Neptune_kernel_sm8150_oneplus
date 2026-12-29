@@ -3113,6 +3113,132 @@ static bool binder_can_update_transaction(struct binder_transaction *t1,
  *
  * Requires the proc->inner_lock to be held.
  */
+#define BINDER_FROZEN_DEDUP_LOW_ASYNC	SZ_128K
+#define BINDER_FROZEN_DEDUP_MAX_DATA	SZ_4K
+#define BINDER_FROZEN_DEDUP_SCAN_LIMIT	128U
+
+static bool binder_proc_is_frozen_target(const struct binder_proc *proc)
+{
+	struct task_struct *tsk;
+
+	if (READ_ONCE(proc->is_frozen))
+		return true;
+
+	tsk = proc->tsk;
+	return tsk && (READ_ONCE(tsk->jobctl) & JOBCTL_TRAP_FREEZE) &&
+	       cgroup_task_frozen(tsk);
+}
+
+static bool binder_dup_async_ilocked(struct binder_proc *target_proc,
+				     struct binder_node *target_node,
+				     struct binder_transaction_data *tr,
+				     const void *new_buf, void *old_buf,
+				     struct list_head *list,
+				     bool *saw_same_code)
+{
+	struct binder_work *w;
+	unsigned int scanned = 0;
+
+	list_for_each_entry_reverse(w, list, entry) {
+		struct binder_transaction *t_old;
+
+		if (++scanned > BINDER_FROZEN_DEDUP_SCAN_LIMIT) {
+			*saw_same_code = true;
+			break;
+		}
+		if (w->type != BINDER_WORK_TRANSACTION)
+			continue;
+		t_old = container_of(w, struct binder_transaction, work);
+		if (!t_old->is_async || t_old->to_proc != target_proc ||
+		    !t_old->buffer ||
+		    t_old->buffer->target_node != target_node ||
+		    t_old->code != tr->code)
+			continue;
+
+		*saw_same_code = true;
+		if (t_old->flags != tr->flags || t_old->security_ctx ||
+		    t_old->buffer->free || t_old->buffer->allow_user_free ||
+		    t_old->buffer->offsets_size != 0 ||
+		    t_old->buffer->data_size != tr->data_size)
+			return false;
+		if (!tr->data_size)
+			return true;
+		return !binder_alloc_copy_from_buffer(&target_proc->alloc,
+						      old_buf, t_old->buffer, 0,
+						      tr->data_size) &&
+		       !memcmp(old_buf, new_buf, tr->data_size);
+	}
+
+	return false;
+}
+
+static bool binder_try_dedup_frozen_async(struct binder_proc *target_proc,
+					  struct binder_node *target_node,
+					  struct binder_transaction_data *tr,
+					  binder_size_t extra_buffers_size,
+					  bool *pending_frozen)
+{
+	void *new_buf = NULL;
+	void *old_buf = NULL;
+	bool matched = false;
+
+	*pending_frozen = false;
+
+	if (!(tr->flags & TF_ONE_WAY) || tr->offsets_size ||
+	    extra_buffers_size || !target_node ||
+	    target_node->txn_security_ctx ||
+	    tr->data_size > BINDER_FROZEN_DEDUP_MAX_DATA)
+		return false;
+
+	if (!binder_proc_is_frozen_target(target_proc))
+		return false;
+
+	if (binder_alloc_get_free_async_space(&target_proc->alloc) >=
+	    BINDER_FROZEN_DEDUP_LOW_ASYNC)
+		return false;
+
+	if (tr->data_size) {
+		new_buf = kmalloc(tr->data_size, GFP_KERNEL);
+		old_buf = kmalloc(tr->data_size, GFP_KERNEL);
+		if (!new_buf || !old_buf)
+			goto out_free;
+		if (copy_from_user(new_buf,
+				   (const void __user *)(uintptr_t)tr->data.ptr.buffer,
+				   tr->data_size))
+			goto out_free;
+	}
+
+	binder_node_lock(target_node);
+	binder_inner_proc_lock(target_proc);
+	if (!target_proc->is_dead &&
+	    binder_proc_is_frozen_target(target_proc)) {
+		bool saw_same_code = false;
+
+		matched = binder_dup_async_ilocked(target_proc, target_node,
+						   tr, new_buf, old_buf,
+						   &target_node->async_todo,
+						   &saw_same_code);
+		if (!matched && !saw_same_code)
+			matched = binder_dup_async_ilocked(target_proc,
+							   target_node, tr,
+							   new_buf, old_buf,
+							   &target_proc->todo,
+							   &saw_same_code);
+		if (matched && target_proc->is_frozen &&
+		    !target_proc->demand_thawed) {
+			target_proc->async_recv = true;
+			*pending_frozen = true;
+		}
+	}
+	binder_inner_proc_unlock(target_proc);
+	binder_node_unlock(target_node);
+
+out_free:
+	kfree(old_buf);
+	kfree(new_buf);
+	return matched;
+}
+
 static struct binder_transaction *
 binder_find_outdated_transaction_ilocked(struct binder_transaction *t,
 					 struct list_head *target_list)
@@ -3924,6 +4050,35 @@ static void binder_transaction(struct binder_proc *proc,
 	}
 
 	trace_binder_transaction(reply, t, target_node);
+
+	if (!reply) {
+		bool pending_frozen = false;
+
+		if (binder_try_dedup_frozen_async(target_proc, target_node,
+						  tr, extra_buffers_size,
+						  &pending_frozen)) {
+			if (pending_frozen) {
+				tcomplete->type =
+					BINDER_WORK_TRANSACTION_PENDING;
+				binder_netlink_report(proc, t, tr->data_size,
+						      BR_TRANSACTION_PENDING_FROZEN);
+			} else {
+				tcomplete->type =
+					BINDER_WORK_TRANSACTION_COMPLETE;
+			}
+			binder_enqueue_thread_work(thread, tcomplete);
+			if (trace_binder_txn_latency_free_enabled())
+				binder_txn_latency_free(t);
+			kfree(t);
+			binder_stats_deleted(BINDER_STAT_TRANSACTION);
+			binder_dec_node(target_node, 1, 0);
+			binder_dec_node_tmpref(target_node);
+			binder_proc_dec_tmpref(target_proc);
+			binder_transaction_log_publish(&binder_transaction_log,
+						       &entry);
+			return;
+		}
+	}
 
 	t->buffer = binder_alloc_new_buf(&target_proc->alloc, tr->data_size,
 		tr->offsets_size, extra_buffers_size,
