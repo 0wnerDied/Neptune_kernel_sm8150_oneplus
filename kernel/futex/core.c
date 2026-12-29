@@ -34,6 +34,7 @@
 #include <linux/compat.h>
 #include <linux/debugfs.h>
 #include <linux/fault-inject.h>
+#include <linux/frame_rtg.h>
 #include <linux/gfp.h>
 #include <linux/jhash.h>
 #include <linux/memblock.h>
@@ -43,6 +44,7 @@
 #include <linux/plist.h>
 #include <linux/prctl.h>
 #include <linux/rseq.h>
+#include <linux/sched/vip.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/kmemleak.h>
@@ -861,14 +863,18 @@ void __futex_queue(struct futex_q *q, struct futex_hash_bucket *hb,
 	bool already_on_hb = false;
 
 	/*
-	 * The priority used to register this element is
-	 * - either the real thread-priority for the real-time threads
-	 * (i.e. threads with a priority lower than MAX_RT_PRIO)
-	 * - or MAX_RT_PRIO for non-RT threads.
-	 * Thus, all RT-threads are woken first in priority order, and
-	 * the others are woken last, in FIFO order.
+	 * Queue RT tasks by their real-time priority, interactive VIP,
+	 * Frame-RTG, or top-app SCHED_NORMAL tasks at MAX_RT_PRIO, and
+	 * remaining non-RT tasks at MAX_RT_PRIO + 1 so UI threads do not
+	 * wait behind background threads in futex hash bucket chains.
 	 */
-	prio = min(current->normal_prio, MAX_RT_PRIO);
+	if (current->normal_prio < MAX_RT_PRIO)
+		prio = current->normal_prio;
+	else if (task_is_vip(current) || frame_rtg_task_active(current) ||
+		 schedtune_compat_is_top_app(current))
+		prio = MAX_RT_PRIO;
+	else
+		prio = MAX_RT_PRIO + 1;
 
 	plist_node_init(&q->list, prio);
 	q->task = task;
