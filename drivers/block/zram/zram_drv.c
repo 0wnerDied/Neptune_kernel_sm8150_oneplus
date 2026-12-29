@@ -67,6 +67,7 @@ static size_t huge_class_size;
 static const struct block_device_operations zram_devops;
 
 static void slot_free(struct zram *zram, unsigned long index);
+static void zram_note_screen_on_free(struct zram *zram);
 
 /*
  * entry locking rules:
@@ -3005,6 +3006,7 @@ static void zram_bio_discard(struct zram *zram, struct bio *bio)
 		slot_free(zram, index);
 		slot_unlock(zram, index);
 		atomic64_inc(&zram->stats.notify_free);
+		zram_note_screen_on_free(zram);
 		index++;
 		n -= PAGE_SIZE;
 	}
@@ -3105,6 +3107,7 @@ static void zram_slot_free_notify(struct block_device *bdev,
 
 	slot_free(zram, index);
 	slot_unlock(zram, index);
+	zram_note_screen_on_free(zram);
 }
 
 static void zram_comp_params_reset(struct zram *zram)
@@ -3250,6 +3253,7 @@ static ssize_t disksize_store(struct device *dev, struct device_attribute *attr,
 	zram->recompress_write_gen = 0;
 	atomic64_set(&zram->write_gen, 0);
 #endif
+	atomic64_set(&zram->screen_on_freed, 0);
 	zram->disksize = disksize;
 	set_capacity_and_notify(zram->disk, zram->disksize >> SECTOR_SHIFT);
 
@@ -3625,6 +3629,60 @@ static bool zram_panel_nb_registered;
 #define ZRAM_SCREEN_OFF_MIN_LEN		768U
 #define ZRAM_SCREEN_OFF_MIN_SAVING	64U
 #define ZRAM_SCREEN_OFF_REQUEUE_MS	2000U
+#define ZRAM_SCREEN_ON_FREE_THRESHOLD	32768LL
+#define ZRAM_SCREEN_ON_COMPACT_MIN_PGS	4096UL
+
+static struct workqueue_struct *zram_compact_wq;
+
+static bool zram_screen_on_should_abort(void)
+{
+	return sm8150_interaction_active() ||
+	       samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON;
+}
+
+static void zram_screen_on_compact_fn(struct work_struct *work)
+{
+	struct zram *zram;
+	int id;
+
+	if (zram_screen_on_should_abort())
+		return;
+
+	mutex_lock(&zram_index_mutex);
+	idr_for_each_entry(&zram_index_idr, zram, id) {
+		if (zram_screen_on_should_abort())
+			break;
+		if (!down_read_trylock(&zram->dev_lock))
+			continue;
+		if (init_done(zram) &&
+		    zs_pool_can_compact(zram->mem_pool) >=
+		    ZRAM_SCREEN_ON_COMPACT_MIN_PGS)
+			zs_compact_abortable(zram->mem_pool,
+					     zram_screen_on_should_abort);
+		up_read(&zram->dev_lock);
+	}
+	mutex_unlock(&zram_index_mutex);
+}
+
+static DECLARE_WORK(zram_screen_on_compact_work, zram_screen_on_compact_fn);
+
+static void zram_note_screen_on_free(struct zram *zram)
+{
+	s64 freed;
+
+	if (!zram_compact_wq ||
+	    samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON)
+		return;
+
+	freed = atomic64_inc_return(&zram->screen_on_freed);
+	if (freed < ZRAM_SCREEN_ON_FREE_THRESHOLD ||
+	    sm8150_interaction_active())
+		return;
+
+	if (atomic64_xchg(&zram->screen_on_freed, 0) >=
+	    ZRAM_SCREEN_ON_FREE_THRESHOLD)
+		queue_work(zram_compact_wq, &zram_screen_on_compact_work);
+}
 
 static bool zram_screen_off_should_abort(void)
 {
@@ -3793,6 +3851,7 @@ static int zram_panel_notifier_cb(struct notifier_block *nb,
 		atomic_set(&zram_compacted_since_on, 0);
 		break;
 	case MSM_DPU_PANEL_OFF:
+		cancel_work(&zram_screen_on_compact_work);
 		if (atomic_cmpxchg(&zram_compacted_since_on, 0, 1) == 0) {
 			atomic_inc(&zram_screen_off_gen);
 			WRITE_ONCE(zram_screen_off_slab_pending, true);
@@ -3814,6 +3873,20 @@ static struct notifier_block zram_panel_nb = {
 
 static void zram_panel_compact_init(void)
 {
+	struct workqueue_attrs *attrs;
+
+	zram_compact_wq = alloc_workqueue("zram_compact",
+					  WQ_UNBOUND | WQ_FREEZABLE |
+					  WQ_MEM_RECLAIM, 1);
+	if (zram_compact_wq && !cpumask_empty(cpu_lp_mask)) {
+		attrs = alloc_workqueue_attrs();
+		if (attrs) {
+			cpumask_copy(attrs->cpumask, cpu_lp_mask);
+			apply_workqueue_attrs(zram_compact_wq, attrs);
+			free_workqueue_attrs(attrs);
+		}
+	}
+
 	if (!samsung_oneplus_panel_register_notifier(&zram_panel_nb))
 		zram_panel_nb_registered = true;
 }
@@ -3825,8 +3898,17 @@ static void zram_panel_compact_exit(void)
 		zram_panel_nb_registered = false;
 	}
 	cancel_delayed_work_sync(&zram_screen_off_compact_work);
+	cancel_work_sync(&zram_screen_on_compact_work);
+	if (zram_compact_wq) {
+		destroy_workqueue(zram_compact_wq);
+		zram_compact_wq = NULL;
+	}
 }
 #else
+static void zram_note_screen_on_free(struct zram *zram)
+{
+}
+
 static inline void zram_panel_compact_init(void)
 {
 }

@@ -148,6 +148,7 @@ struct zram {
 
 	struct zram_stats stats;
 	int screen_off_compact_gen;
+	atomic64_t screen_on_freed;
 #ifdef CONFIG_ZRAM_MULTI_COMP
 	unsigned long recompress_cursor;
 	unsigned long recompress_scanned;
