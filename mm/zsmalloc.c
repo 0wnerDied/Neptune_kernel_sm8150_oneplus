@@ -2044,7 +2044,8 @@ static unsigned long zs_can_compact(struct size_class *class)
 }
 
 static unsigned long __zs_compact(struct zs_pool *pool,
-				  struct size_class *class)
+				  struct size_class *class,
+				  bool (*should_abort)(void))
 {
 	struct zspage *src_zspage = NULL;
 	struct zspage *dst_zspage = NULL;
@@ -2059,6 +2060,9 @@ static unsigned long __zs_compact(struct zs_pool *pool,
 	spin_lock(&class->lock);
 	while (zs_can_compact(class)) {
 		int fg;
+
+		if (should_abort && should_abort())
+			break;
 
 		if (!dst_zspage) {
 			dst_zspage = isolate_dst_zspage(class);
@@ -2083,14 +2087,19 @@ static unsigned long __zs_compact(struct zs_pool *pool,
 		}
 		src_zspage = NULL;
 
-		if (get_fullness_group(class, dst_zspage) == ZS_INUSE_RATIO_100
-		    || rwlock_is_contended(&pool->lock)) {
+		if (should_abort && rwlock_is_contended(&pool->lock))
+			break;
+
+		if (get_fullness_group(class, dst_zspage) == ZS_INUSE_RATIO_100 ||
+		    rwlock_is_contended(&pool->lock)) {
 			putback_zspage(class, dst_zspage);
 			dst_zspage = NULL;
 
 			spin_unlock(&class->lock);
 			write_unlock(&pool->lock);
 			cond_resched();
+			if (should_abort && should_abort())
+				return pages_freed;
 			write_lock(&pool->lock);
 			spin_lock(&class->lock);
 		}
@@ -2108,7 +2117,25 @@ static unsigned long __zs_compact(struct zs_pool *pool,
 	return pages_freed;
 }
 
-unsigned long zs_compact(struct zs_pool *pool)
+unsigned long zs_pool_can_compact(struct zs_pool *pool)
+{
+	int i;
+	struct size_class *class;
+	unsigned long pages_to_free = 0;
+
+	for (i = ZS_SIZE_CLASSES - 1; i >= 0; i--) {
+		class = pool->size_class[i];
+		if (class->index != i)
+			continue;
+		pages_to_free += zs_can_compact(class);
+	}
+
+	return pages_to_free;
+}
+EXPORT_SYMBOL_GPL(zs_pool_can_compact);
+
+unsigned long zs_compact_abortable(struct zs_pool *pool,
+				   bool (*should_abort)(void))
 {
 	int i;
 	struct size_class *class;
@@ -2124,15 +2151,23 @@ unsigned long zs_compact(struct zs_pool *pool)
 		return 0;
 
 	for (i = ZS_SIZE_CLASSES - 1; i >= 0; i--) {
+		if (should_abort && should_abort())
+			break;
 		class = pool->size_class[i];
 		if (class->index != i)
 			continue;
-		pages_freed += __zs_compact(pool, class);
+		pages_freed += __zs_compact(pool, class, should_abort);
 	}
 	atomic_long_add(pages_freed, &pool->stats.pages_compacted);
 	atomic_set(&pool->compaction_in_progress, 0);
 
 	return pages_freed;
+}
+EXPORT_SYMBOL_GPL(zs_compact_abortable);
+
+unsigned long zs_compact(struct zs_pool *pool)
+{
+	return zs_compact_abortable(pool, NULL);
 }
 EXPORT_SYMBOL_GPL(zs_compact);
 
