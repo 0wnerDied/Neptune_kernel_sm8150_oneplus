@@ -2230,17 +2230,16 @@ static irqreturn_t qcom_geni_serial_rx_wake_irq(int irq, void *data)
 
 	uart_port_lock_irqsave(uport, &flags);
 	if (port->rx_running && port->rpm_suspended && uport->state) {
-		if (port->rx_wake_edges == 2) {
+		if (port->rx_wake_edges == 0) {
 			struct tty_port *tport = &uport->state->port;
 
 			tty_insert_flip_char(tport, SM8150_BT_IBS_WAKE_BYTE,
 					     TTY_NORMAL);
 			tty_flip_buffer_push(tport);
-			port->rx_wake_edges = 0;
-			pm_wakeup_event(dev, SM8150_BT_WAKE_EVENT_MS);
-		} else {
-			port->rx_wake_edges++;
+			pm_wakeup_event(uport->dev, SM8150_BT_WAKE_EVENT_MS);
 		}
+		if (port->rx_wake_edges < U8_MAX)
+			port->rx_wake_edges++;
 	} else {
 		pm_wakeup_event(dev, 0);
 	}
