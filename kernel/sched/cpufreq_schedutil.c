@@ -17,6 +17,7 @@
 #define SUGOV_SCREEN_OFF_DELAY_NS	(4000 * NSEC_PER_USEC)
 #define SUGOV_INTERACTIVE_DOWN_DELAY_NS	(6000LL * NSEC_PER_USEC)
 #define SUGOV_HISPEED_SILVER_KHZ	1113600U
+#define SUGOV_HISPEED_SILVER_OFF_KHZ	940800U
 #define SUGOV_HISPEED_GOLD_KHZ		1497600U
 #define SUGOV_HISPEED_PRIME_KHZ		1612800U
 #define SUGOV_ABOVE_HISPEED_DELAY_NS	(2LL * NSEC_PER_MSEC)
@@ -330,6 +331,9 @@ static unsigned int sugov_apply_hispeed(struct sugov_policy *sg_policy,
 
 	if (!hispeed)
 		return freq;
+
+	if (sugov_is_screen_off() && sg_policy->policy->cpu < 4)
+		hispeed = min(hispeed, SUGOV_HISPEED_SILVER_OFF_KHZ);
 
 	if (freq <= hispeed) {
 		sg_policy->hispeed_enter_ns = 0;
