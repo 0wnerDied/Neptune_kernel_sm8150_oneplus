@@ -218,7 +218,7 @@ bool schedtune_compat_prefer_idle(struct task_struct *p)
 	if (!static_branch_unlikely(&schedtune_compat_used))
 		return false;
 
-	if (READ_ONCE(p->binder_prefer_idle))
+	if (READ_ONCE(p->binder_prefer_idle) || task_is_vip(p))
 		return true;
 
 	guard(rcu)();
