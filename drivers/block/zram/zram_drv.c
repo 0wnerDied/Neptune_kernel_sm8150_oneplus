@@ -2235,8 +2235,17 @@ static int read_compressed_page(struct zram *zram, struct page *page,
 	prio = get_slot_comp_priority(zram, index);
 
 	zs_obj_read_sg_begin(zram->mem_pool, handle, sg, size);
-	if (zcomp_shared_decomp(zram->comps[prio]))
+	if (zcomp_shared_decomp(zram->comps[prio])) {
+		if (sg_is_last(sg)) {
+			dst = kmap_local_page(page);
+			ret = zcomp_decompress_shared_inplace(zram->comps[prio],
+							      sg, size, dst);
+			kunmap_local(dst);
+			zs_obj_read_sg_end(zram->mem_pool, handle);
+			return ret;
+		}
 		mode = ZCOMP_DSTRM_SHARED;
+	}
 
 	zstrm = zcomp_dstrm_get(zram->comps[prio], mode);
 	dst = kmap_local_page(page);

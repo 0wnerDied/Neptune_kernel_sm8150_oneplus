@@ -281,6 +281,25 @@ static int zcomp_decompress_buf(struct zcomp *comp, struct zcomp_dstrm *zstrm,
 	return comp->ops->decompress(comp->params, &zstrm->ctx, req);
 }
 
+int zcomp_decompress_shared_inplace(struct zcomp *comp,
+				    struct scatterlist *sg,
+				    unsigned int src_len, void *dst)
+{
+	struct zcomp_req req = {
+		.dst = dst,
+		.src_len = src_len,
+		.dst_len = PAGE_SIZE,
+	};
+	void *src;
+	int ret;
+
+	src = kmap_local_page(sg_page(sg));
+	req.src = src + sg->offset;
+	ret = comp->ops->decompress(comp->params, NULL, &req);
+	kunmap_local(src);
+	return ret;
+}
+
 int zcomp_decompress(struct zcomp *comp, struct zcomp_dstrm *zstrm,
 		     struct scatterlist *sg, unsigned int src_len, void *dst)
 {

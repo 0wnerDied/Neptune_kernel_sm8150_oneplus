@@ -127,5 +127,8 @@ int zcomp_compress(struct zcomp *comp, struct zcomp_cstrm *zstrm,
 		   const void *src, unsigned int *dst_len);
 int zcomp_decompress(struct zcomp *comp, struct zcomp_dstrm *zstrm,
 		     struct scatterlist *sg, unsigned int src_len, void *dst);
+int zcomp_decompress_shared_inplace(struct zcomp *comp,
+				    struct scatterlist *sg,
+				    unsigned int src_len, void *dst);
 
 #endif /* _ZCOMP_H_ */
