@@ -21,6 +21,7 @@
 #include <linux/blkdev.h>
 #include <linux/buffer_head.h>
 #include <linux/device.h>
+#include <linux/freezer.h>
 #include <linux/highmem.h>
 #include <linux/slab.h>
 #include <linux/backing-dev.h>
@@ -2582,9 +2583,18 @@ static int zram_bvec_write_partial(struct zram *zram, struct bio_vec *bvec,
 static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 			   unsigned long index, int offset)
 {
+	int ret;
+
 	if (is_partial_io(bvec))
-		return zram_bvec_write_partial(zram, bvec, index, offset);
-	return zram_write_page(zram, bvec->bv_page, index);
+		ret = zram_bvec_write_partial(zram, bvec, index, offset);
+	else
+		ret = zram_write_page(zram, bvec->bv_page, index);
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	if (!ret && unlikely(atomic64_read(&zram->write_gen) ==
+			     READ_ONCE(zram->recompress_write_gen)))
+		atomic64_inc(&zram->write_gen);
+#endif
+	return ret;
 }
 
 #ifdef CONFIG_ZRAM_MULTI_COMP
@@ -2671,7 +2681,8 @@ next:
  */
 static int recompress_slot(struct zram *zram, unsigned long index,
 			   struct page *page, u64 *num_recomp_pages,
-			   u32 threshold, u32 prio)
+			   u32 min_len, u32 max_new_len,
+			   u32 min_saving, u32 prio)
 {
 	struct zcomp_cstrm *zstrm = NULL;
 	unsigned long handle_old;
@@ -2694,7 +2705,7 @@ static int recompress_slot(struct zram *zram, unsigned long index,
 	/*
 	 * Do not recompress objects that are already "small enough".
 	 */
-	if (comp_len_old < threshold)
+	if (comp_len_old < min_len)
 		return 0;
 
 	ret = read_from_zspool(zram, page, index);
@@ -2732,7 +2743,8 @@ static int recompress_slot(struct zram *zram, unsigned long index,
 	class_index_new = zs_lookup_class_index(zram->mem_pool, comp_len_new);
 
 	if (class_index_new >= class_index_old ||
-	    (threshold && comp_len_new >= threshold)) {
+	    (max_new_len && comp_len_new >= max_new_len) ||
+	    (min_saving && comp_len_old - comp_len_new < min_saving)) {
 		zcomp_cstrm_put(zstrm);
 
 		/*
@@ -2941,7 +2953,8 @@ static ssize_t recompress_store(struct device *dev,
 			goto next;
 
 		err = recompress_slot(zram, pps->index, page,
-				      &num_recomp_pages, threshold, prio);
+				      &num_recomp_pages, threshold,
+				      threshold, 0, prio);
 next:
 		slot_unlock(zram, pps->index);
 		release_pp_slot(zram, pps);
@@ -3233,6 +3246,9 @@ static ssize_t disksize_store(struct device *dev, struct device_attribute *attr,
 	}
 #ifdef CONFIG_ZRAM_MULTI_COMP
 	zram->recompress_cursor = 0;
+	zram->recompress_scanned = 0;
+	zram->recompress_write_gen = 0;
+	atomic64_set(&zram->write_gen, 0);
 #endif
 	zram->disksize = disksize;
 	set_capacity_and_notify(zram->disk, zram->disksize >> SECTOR_SHIFT);
@@ -3601,91 +3617,172 @@ static int zram_remove_cb(int id, void *ptr, void *data)
 
 #if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
 static atomic_t zram_compacted_since_on = ATOMIC_INIT(0);
+static atomic_t zram_screen_off_gen = ATOMIC_INIT(0);
+static bool zram_screen_off_slab_pending;
 static bool zram_panel_nb_registered;
 
+#define ZRAM_SCREEN_OFF_CHUNK_SLOTS	(SZ_128M >> PAGE_SHIFT)
+#define ZRAM_SCREEN_OFF_MIN_LEN		768U
+#define ZRAM_SCREEN_OFF_MIN_SAVING	64U
+#define ZRAM_SCREEN_OFF_REQUEUE_MS	2000U
+
+static bool zram_screen_off_should_abort(void)
+{
+	return samsung_oneplus_panel_get_power_state() == MSM_DPU_PANEL_ON ||
+	       freezing(current);
+}
+
 #ifdef CONFIG_ZRAM_MULTI_COMP
-/*
- * Walk one bounded window per screen-off period. Even an almost empty
- * 12 GiB device has over three million slots. Do not build a list of
- * candidates or wait for a slot that is busy with foreground I/O.
- */
-static void zram_screen_off_recompress_huge(struct zram *zram)
+static bool zram_screen_off_recompress_cold(struct zram *zram)
 {
 	unsigned long pages = zram->disksize >> PAGE_SHIFT;
-	unsigned long remaining = min_t(unsigned long, pages, SZ_256M >> PAGE_SHIFT);
-	unsigned long deadline = jiffies + msecs_to_jiffies(100);
+	unsigned long remaining;
+	unsigned long deadline = jiffies + msecs_to_jiffies(200);
 	u64 budget = SZ_16M >> PAGE_SHIFT;
 	struct page *page;
 
 	if (!zram->comps[ZRAM_SECONDARY_COMP] ||
-	    strcmp(zram->disk->disk_name, "vbswap0") ||
-	    !atomic64_read(&zram->stats.huge_pages))
-		return;
+	    strcmp(zram->disk->disk_name,
+		   IS_ENABLED(CONFIG_ZRAM_ONEPLUS_VBSWAP) ?
+		   "vbswap0" : "zram0") || !pages)
+		return false;
+
+	if (zram->recompress_scanned == 0) {
+		u64 gen = atomic64_read(&zram->write_gen);
+
+		if (gen == zram->recompress_write_gen)
+			return false;
+	}
 
 	page = alloc_page(GFP_NOWAIT | __GFP_NOWARN);
 	if (!page)
-		return;
+		return false;
 
+	if (zram->recompress_scanned == 0)
+		WRITE_ONCE(zram->recompress_write_gen,
+			   atomic64_read(&zram->write_gen));
+
+	remaining = min_t(unsigned long, pages - zram->recompress_scanned,
+			  ZRAM_SCREEN_OFF_CHUNK_SLOTS);
 	while (remaining-- && budget && time_before(jiffies, deadline)) {
 		unsigned long index = zram->recompress_cursor;
 		int err = 0;
 
-		if (samsung_oneplus_panel_get_power_state() == MSM_DPU_PANEL_ON)
+		if (zram_screen_off_should_abort())
 			break;
 
 		if (++zram->recompress_cursor == pages)
 			zram->recompress_cursor = 0;
+		zram->recompress_scanned++;
 
 		cond_resched();
 		if (!slot_trylock(zram, index))
 			continue;
 
-		if (test_slot_flag(zram, index, ZRAM_HUGE) &&
+		if (slot_allocated(zram, index) &&
 		    !test_slot_flag(zram, index, ZRAM_WB) &&
+		    !test_slot_flag(zram, index, ZRAM_SAME) &&
 		    !test_slot_flag(zram, index, ZRAM_INCOMPRESSIBLE) &&
 		    !test_slot_flag(zram, index, ZRAM_PP_SLOT) &&
-		    get_slot_comp_priority(zram, index) < ZRAM_SECONDARY_COMP)
-			err = recompress_slot(zram, index, page, &budget, 0,
+		    get_slot_comp_priority(zram, index) < ZRAM_SECONDARY_COMP &&
+		    get_slot_size(zram, index) >= ZRAM_SCREEN_OFF_MIN_LEN)
+			err = recompress_slot(zram, index, page, &budget,
+					      ZRAM_SCREEN_OFF_MIN_LEN, 0,
+					      ZRAM_SCREEN_OFF_MIN_SAVING,
 					      ZRAM_SECONDARY_COMP);
 		slot_unlock(zram, index);
 		if (err)
 			break;
 	}
 	__free_page(page);
+
+	if (zram->recompress_scanned >= pages) {
+		zram->recompress_scanned = 0;
+		return false;
+	}
+
+	return true;
 }
 #else
-static inline void zram_screen_off_recompress_huge(struct zram *zram)
+static inline bool zram_screen_off_recompress_cold(struct zram *zram)
 {
+	return false;
 }
 #endif
+
+static void zram_screen_off_compact_fn(struct work_struct *work);
+
+static DECLARE_DEFERRABLE_WORK(zram_screen_off_compact_work,
+			       zram_screen_off_compact_fn);
 
 static void zram_screen_off_compact_fn(struct work_struct *work)
 {
 	struct zram *zram;
+	bool more_work = false;
+	int target_gen;
 	int id;
 
 	if (samsung_oneplus_panel_get_power_state() == MSM_DPU_PANEL_ON)
 		return;
 
+	if (freezing(current)) {
+		mod_delayed_work(system_freezable_power_efficient_wq,
+				 &zram_screen_off_compact_work,
+				 msecs_to_jiffies(ZRAM_SCREEN_OFF_REQUEUE_MS));
+		return;
+	}
+
+	target_gen = atomic_read(&zram_screen_off_gen);
+
 	mutex_lock(&zram_index_mutex);
 	idr_for_each_entry(&zram_index_idr, zram, id) {
-		if (!down_write_trylock(&zram->dev_lock))
+		if (zram_screen_off_should_abort()) {
+			more_work = true;
+			break;
+		}
+		if (!down_write_trylock(&zram->dev_lock)) {
+			more_work = true;
 			continue;
+		}
 		if (init_done(zram) && zs_get_total_pages(zram->mem_pool) > 0) {
-			zram_screen_off_recompress_huge(zram);
+			if (zram_screen_off_recompress_cold(zram)) {
+				more_work = true;
+				up_write(&zram->dev_lock);
+				continue;
+			}
 			downgrade_write(&zram->dev_lock);
-			if (samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON)
-				zs_compact(zram->mem_pool);
+			if (zram->screen_off_compact_gen != target_gen) {
+				if (!zram_screen_off_should_abort())
+					zs_compact_abortable(zram->mem_pool,
+							     zram_screen_off_should_abort);
+				if (zram_screen_off_should_abort())
+					more_work = true;
+				else
+					zram->screen_off_compact_gen =
+						target_gen;
+			}
 			up_read(&zram->dev_lock);
 		} else {
 			up_write(&zram->dev_lock);
 		}
 	}
 	mutex_unlock(&zram_index_mutex);
-}
 
-static DECLARE_DEFERRABLE_WORK(zram_screen_off_compact_work,
-			       zram_screen_off_compact_fn);
+	if (!more_work && READ_ONCE(zram_screen_off_slab_pending)) {
+		if (!zram_screen_off_should_abort())
+			kmem_cache_shrink_all(zram_screen_off_should_abort);
+		if (zram_screen_off_should_abort())
+			more_work = true;
+		else
+			WRITE_ONCE(zram_screen_off_slab_pending, false);
+	}
+
+	if (more_work &&
+	    samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON)
+		mod_delayed_work(system_freezable_power_efficient_wq,
+				 &zram_screen_off_compact_work,
+				 msecs_to_jiffies(ZRAM_SCREEN_OFF_REQUEUE_MS));
+}
 
 static int zram_panel_notifier_cb(struct notifier_block *nb,
 				  unsigned long event, void *data)
@@ -3696,10 +3793,13 @@ static int zram_panel_notifier_cb(struct notifier_block *nb,
 		atomic_set(&zram_compacted_since_on, 0);
 		break;
 	case MSM_DPU_PANEL_OFF:
-		if (atomic_cmpxchg(&zram_compacted_since_on, 0, 1) == 0)
-			mod_delayed_work(system_power_efficient_wq,
+		if (atomic_cmpxchg(&zram_compacted_since_on, 0, 1) == 0) {
+			atomic_inc(&zram_screen_off_gen);
+			WRITE_ONCE(zram_screen_off_slab_pending, true);
+			mod_delayed_work(system_freezable_power_efficient_wq,
 					 &zram_screen_off_compact_work,
 					 msecs_to_jiffies(10000));
+		}
 		break;
 	default:
 		break;

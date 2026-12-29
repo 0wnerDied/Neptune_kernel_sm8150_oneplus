@@ -147,8 +147,12 @@ struct zram {
 	unsigned long limit_pages;
 
 	struct zram_stats stats;
+	int screen_off_compact_gen;
 #ifdef CONFIG_ZRAM_MULTI_COMP
 	unsigned long recompress_cursor;
+	unsigned long recompress_scanned;
+	atomic64_t write_gen;
+	u64 recompress_write_gen;
 #endif
 	/*
 	 * This is the limit on amount of *uncompressed* worth of data
