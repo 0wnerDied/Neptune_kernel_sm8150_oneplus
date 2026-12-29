@@ -258,6 +258,23 @@ static int kgsl_devfreq_target(struct device *dev, unsigned long *freq, u32 flag
 	}
 	pwr = &device->pwrctrl;
 	if (READ_ONCE(device->state) != KGSL_STATE_ACTIVE) {
+		if (READ_ONCE(device->state) == KGSL_STATE_SLUMBER) {
+			level = kgsl_pwrctrl_freq_to_level(pwr, *freq, flags);
+			kgsl_mutex_lock(&device->mutex);
+			if (device->state == KGSL_STATE_SLUMBER &&
+			    level > pwr->active_pwrlevel &&
+			    level >= pwr->max_pwrlevel &&
+			    level <= pwr->min_pwrlevel &&
+			    pwr->constraint.type == KGSL_CONSTRAINT_NONE) {
+				pwr->previous_pwrlevel = pwr->active_pwrlevel;
+				pwr->active_pwrlevel = level;
+				pwr->bus_mod = 0;
+				pwr->bus_percent_ab = 0;
+			}
+			*freq = kgsl_pwrctrl_active_freq(pwr);
+			kgsl_mutex_unlock(&device->mutex);
+			return 0;
+		}
 		*freq = kgsl_pwrctrl_active_freq(pwr);
 		return 0;
 	}

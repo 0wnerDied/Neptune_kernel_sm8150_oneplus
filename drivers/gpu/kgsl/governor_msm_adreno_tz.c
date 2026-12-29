@@ -9,6 +9,7 @@
 #include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/oneplus/sm8150.h>
+#include <linux/pm_qos.h>
 #include <linux/spinlock.h>
 
 #include <drm/panel-samsung-oneplus.h>
@@ -409,6 +410,7 @@ static int tz_stop(struct devfreq *devfreq)
 static int tz_suspend(struct devfreq *devfreq)
 {
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
+	unsigned long min_freq;
 
 	if (!priv)
 		return 0;
@@ -418,6 +420,18 @@ static int tz_suspend(struct devfreq *devfreq)
 	priv->bin.busy_time = 0;
 	priv->gov.ewma_util_permil = 0;
 	priv->gov.down_stay_cnt = 0;
+	min_freq = devfreq->scaling_min_freq;
+	if (min_freq &&
+	    dev_pm_qos_read_value(devfreq->dev.parent,
+				  DEV_PM_QOS_MIN_FREQUENCY) <= 0 &&
+	    devfreq->previous_freq > min_freq) {
+		unsigned long freq = min_freq;
+
+		if (!devfreq->profile->target(devfreq->dev.parent, &freq, 0)) {
+			devfreq_update_status(devfreq, freq);
+			devfreq->previous_freq = freq;
+		}
+	}
 	mutex_unlock(&devfreq->lock);
 	return 0;
 }
