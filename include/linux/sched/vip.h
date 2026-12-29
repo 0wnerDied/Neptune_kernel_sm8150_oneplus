@@ -55,7 +55,9 @@ static inline bool vip_comm_is_static(const char *comm)
 	       !strcmp(comm, "app") ||
 	       !strcmp(comm, "appSf") ||
 	       !strcmp(comm, "audioserver") ||
-	       !strcmp(comm, "FastMixer");
+	       !strcmp(comm, "FastMixer") ||
+	       !strcmp(comm, "InputReader") ||
+	       !strcmp(comm, "InputDispatcher");
 }
 
 static inline void vip_on_set_comm(struct task_struct *p)
