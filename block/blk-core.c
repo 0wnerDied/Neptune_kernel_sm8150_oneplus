@@ -1111,7 +1111,16 @@ EXPORT_SYMBOL(bdev_start_io_acct);
  */
 unsigned long bio_start_io_acct(struct bio *bio)
 {
-	return bdev_start_io_acct(bio->bi_bdev, bio_op(bio), jiffies);
+	unsigned long now;
+
+	if (!blk_queue_io_stat(bdev_get_queue(bio->bi_bdev)))
+		return 0;
+
+	now = jiffies;
+	if (unlikely(!now))
+		now = 1;
+
+	return bdev_start_io_acct(bio->bi_bdev, bio_op(bio), now);
 }
 EXPORT_SYMBOL_GPL(bio_start_io_acct);
 
@@ -1135,6 +1144,9 @@ EXPORT_SYMBOL(bdev_end_io_acct);
 void bio_end_io_acct_remapped(struct bio *bio, unsigned long start_time,
 			      struct block_device *orig_bdev)
 {
+	if (!start_time)
+		return;
+
 	bdev_end_io_acct(orig_bdev, bio_op(bio), bio_sectors(bio), start_time);
 }
 EXPORT_SYMBOL_GPL(bio_end_io_acct_remapped);
