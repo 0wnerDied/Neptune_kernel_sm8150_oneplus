@@ -505,6 +505,12 @@ struct cgroup_freezer_state {
 
 	/* Has the cgroup been proactively reclaimed since it froze? */
 	bool reclaim_done;
+
+	/* Jiffies timestamp when this continuous freeze episode began */
+	unsigned long frozen_since_jiffies;
+
+	/* Has the long-frozen read-only file cold aging pass completed? */
+	bool file_cold_done;
 };
 
 struct cgroup {

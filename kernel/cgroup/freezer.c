@@ -30,6 +30,7 @@
  */
 #define FREEZER_RECLAIM_MIN_FROZEN_MS	30000
 #define FREEZER_RECLAIM_COOLDOWN_MS	30000
+#define FREEZER_FILE_COLD_MIN_FROZEN_MS	600000
 #define FREEZER_RECLAIM_MAX_MMS		16
 #define FREEZER_RECLAIM_MIN_SWAP	((long)(SWAP_CLUSTER_MAX * 64))
 #define FREEZER_RECLAIM_MAX_SCAN_CGRPS	64
@@ -83,11 +84,12 @@ static void freezer_reclaim_queue(struct cgroup *cgrp)
 		    time_after(cgrp->freezer.reclaim_due_jiffies, now) &&
 		    time_before(cgrp->freezer.reclaim_due_jiffies,
 				now + msecs_to_jiffies(FREEZER_RECLAIM_COOLDOWN_MS) + HZ)) {
-			if (time_after(cgrp->freezer.reclaim_due_jiffies, due))
-				due = cgrp->freezer.reclaim_due_jiffies;
+			due = now + msecs_to_jiffies(FREEZER_FILE_COLD_MIN_FROZEN_MS);
 		} else {
 			cgrp->freezer.reclaim_done = false;
 		}
+		cgrp->freezer.frozen_since_jiffies = now;
+		cgrp->freezer.file_cold_done = false;
 		cgrp->freezer.reclaim_addr = 0;
 		cgrp->freezer.reclaim_due_jiffies = due;
 		if (list_empty(&freezer_reclaim_list)) {
@@ -153,6 +155,17 @@ static bool freezer_reclaim_should_abort(void *priv)
 	return ctx->caller_abort && ctx->caller_abort(ctx->caller_priv);
 }
 
+static bool freezer_file_cold_should_abort(void *priv)
+{
+	struct freezer_reclaim_abort_ctx *ctx = priv;
+	struct cgroup *cgrp = ctx->cgrp;
+
+	if (!test_bit(CGRP_FROZEN, &cgrp->flags) || cgroup_is_dead(cgrp))
+		return true;
+
+	return ctx->caller_abort && ctx->caller_abort(ctx->caller_priv);
+}
+
 /*
  * Reclaim up to @max_pages from @cgrp and either transfer the caller's css
  * reference back to freezer_reclaim_list or drop it once done.
@@ -173,79 +186,147 @@ freezer_reclaim_cgroup_chunk(struct cgroup *cgrp, unsigned long max_pages,
 	unsigned long next_addr = 0;
 	struct css_task_iter it;
 	struct task_struct *task;
+	bool need_anon = !READ_ONCE(cgrp->freezer.reclaim_done);
+	unsigned long cold_due = READ_ONCE(cgrp->freezer.frozen_since_jiffies) +
+		msecs_to_jiffies(FREEZER_FILE_COLD_MIN_FROZEN_MS);
+	bool run_file_cold = !need_anon &&
+		!READ_ONCE(cgrp->freezer.file_cold_done) &&
+		time_after_eq(jiffies, cold_due);
 	bool all_completed = true;
 	bool aborted = false;
 
 	if (!test_bit(CGRP_FROZEN, &cgrp->flags) || cgroup_is_dead(cgrp))
 		goto out_put;
 
-	css_task_iter_start(&cgrp->self, CSS_TASK_ITER_PROCS, &it);
-	while (nr_mms < ARRAY_SIZE(mms) && (task = css_task_iter_next(&it))) {
-		struct mm_struct *mm = get_task_mm(task);
+	if (need_anon || run_file_cold) {
+		css_task_iter_start(&cgrp->self, CSS_TASK_ITER_PROCS, &it);
+		while (nr_mms < ARRAY_SIZE(mms) &&
+		       (task = css_task_iter_next(&it))) {
+			struct mm_struct *mm = get_task_mm(task);
 
-		if (!mm)
-			continue;
+			if (!mm)
+				continue;
 
-		for (j = 0; j < nr_mms; j++) {
-			if (mms[j] == mm)
-				break;
+			for (j = 0; j < nr_mms; j++) {
+				if (mms[j] == mm)
+					break;
+			}
+			if (j < nr_mms) {
+				mmput(mm);
+				continue;
+			}
+			mms[nr_mms++] = mm;
 		}
-		if (j < nr_mms) {
-			mmput(mm);
-			continue;
-		}
-		mms[nr_mms++] = mm;
+		css_task_iter_end(&it);
 	}
-	css_task_iter_end(&it);
 
-	for (i = 0; i < nr_mms; i++) {
-		if (!aborted && reclaimed < max_pages &&
-		    oneplus_vbswap_reclaim_ok()) {
-			unsigned long start_addr = nr_mms == 1 ?
-				READ_ONCE(cgrp->freezer.reclaim_addr) : 0;
-			unsigned long mm_next = 0;
-			bool mm_done = false;
+	if (need_anon) {
+		for (i = 0; i < nr_mms; i++) {
+			if (!aborted && reclaimed < max_pages &&
+			    oneplus_vbswap_reclaim_ok()) {
+				unsigned long start_addr = nr_mms == 1 ?
+					READ_ONCE(cgrp->freezer.reclaim_addr) :
+					0;
+				unsigned long mm_next = 0;
+				bool mm_done = false;
 
-			reclaimed += mm_proactive_pageout_anon(mms[i],
+				reclaimed += mm_proactive_pageout_anon(mms[i],
 						start_addr,
 						max_pages - reclaimed,
 						&mm_done, &mm_next,
 						freezer_reclaim_should_abort,
 						&ctx);
-			if (!mm_done) {
+				if (!mm_done) {
+					all_completed = false;
+					if (nr_mms == 1)
+						next_addr = mm_next;
+				}
+				aborted = freezer_reclaim_should_abort(&ctx);
+			} else {
 				all_completed = false;
-				if (nr_mms == 1)
-					next_addr = mm_next;
 			}
-			aborted = freezer_reclaim_should_abort(&ctx);
-		} else {
-			all_completed = false;
+			mmput(mms[i]);
 		}
-		mmput(mms[i]);
+	} else if (run_file_cold) {
+		for (i = 0; i < nr_mms; i++) {
+			if (!aborted) {
+				bool done;
+
+				done = mm_proactive_cold_ro_file(mms[i],
+								 freezer_file_cold_should_abort,
+								 &ctx);
+				if (!done)
+					all_completed = false;
+				aborted = freezer_file_cold_should_abort(&ctx);
+			} else {
+				all_completed = false;
+			}
+			mmput(mms[i]);
+		}
 	}
 	if (aborted)
 		all_completed = false;
 
 	if (caller_abort && caller_abort(caller_priv))
 		*caller_stopped = true;
-	if (get_nr_swap_pages() < freezer_reclaim_min_swap() ||
-	    !oneplus_vbswap_reclaim_ok())
+	if (need_anon &&
+	    (get_nr_swap_pages() < freezer_reclaim_min_swap() ||
+	     !oneplus_vbswap_reclaim_ok()))
 		*caller_stopped = true;
 
 	spin_lock_irq(&freezer_reclaim_lock);
 	if (test_bit(CGRP_FROZEN, &cgrp->flags) && !cgroup_is_dead(cgrp) &&
 	    list_empty(&cgrp->freezer.reclaim_node)) {
-		if (all_completed) {
-			cgrp->freezer.reclaim_done = true;
-			cgrp->freezer.reclaim_addr = 0;
-			cgrp->freezer.reclaim_due_jiffies =
-				jiffies + msecs_to_jiffies(FREEZER_RECLAIM_COOLDOWN_MS);
-		} else {
-			unsigned long due = reclaimed > 0 ? jiffies :
-				jiffies + msecs_to_jiffies(1000);
+		bool requeue = false;
+		unsigned long due = jiffies;
 
-			cgrp->freezer.reclaim_done = false;
-			cgrp->freezer.reclaim_addr = nr_mms == 1 ? next_addr : 0;
+		if (need_anon) {
+			if (all_completed) {
+				cgrp->freezer.reclaim_done = true;
+				cgrp->freezer.reclaim_addr = 0;
+				if (nr_mms && !cgrp->freezer.file_cold_done) {
+					unsigned long next_cold =
+						cgrp->freezer.frozen_since_jiffies +
+						msecs_to_jiffies(FREEZER_FILE_COLD_MIN_FROZEN_MS);
+
+					due = time_after(next_cold, jiffies) ?
+						next_cold : jiffies;
+					requeue = true;
+				} else {
+					cgrp->freezer.file_cold_done = true;
+					cgrp->freezer.reclaim_due_jiffies =
+						jiffies +
+						msecs_to_jiffies(FREEZER_RECLAIM_COOLDOWN_MS);
+				}
+			} else {
+				due = reclaimed > 0 ? jiffies :
+					jiffies + msecs_to_jiffies(1000);
+				cgrp->freezer.reclaim_done = false;
+				cgrp->freezer.reclaim_addr =
+					nr_mms == 1 ? next_addr : 0;
+				requeue = true;
+			}
+		} else if (run_file_cold) {
+			if (all_completed) {
+				cgrp->freezer.file_cold_done = true;
+				cgrp->freezer.reclaim_due_jiffies =
+					jiffies +
+					msecs_to_jiffies(FREEZER_RECLAIM_COOLDOWN_MS);
+			} else {
+				due = jiffies + msecs_to_jiffies(1000);
+				requeue = true;
+			}
+		} else if (!cgrp->freezer.file_cold_done) {
+			unsigned long next_cold =
+				cgrp->freezer.frozen_since_jiffies +
+				msecs_to_jiffies(FREEZER_FILE_COLD_MIN_FROZEN_MS);
+
+			due = time_after(next_cold, jiffies) ?
+				next_cold : jiffies;
+			requeue = true;
+		}
+
+		if (requeue) {
 			cgrp->freezer.reclaim_due_jiffies = due;
 			if (list_empty(&freezer_reclaim_list)) {
 				WRITE_ONCE(freezer_reclaim_next_jiffies, due);
