@@ -1116,6 +1116,9 @@ endif
 ifdef CONFIG_LTO_CLANG
 ifdef CONFIG_LTO_CLANG_FULL
 CC_FLAGS_LTO	:= -flto
+ifdef CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3
+KBUILD_LDFLAGS	+= --lto-O3 --lto-CGO3
+endif
 else
 CC_FLAGS_LTO	:= -flto=thin -fsplit-lto-unit
 
@@ -1123,6 +1126,8 @@ CC_FLAGS_LTO	:= -flto=thin -fsplit-lto-unit
 # support, so avoid distributed ThinLTO support for now.
 ifdef CONFIG_LTO_CLANG_THIN
 KBUILD_LDFLAGS += $(call ld-option,--lto-whole-program-visibility -mllvm -always-rename-promoted-locals=false)
+# Limit inlining across translation units to reduce binary size
+KBUILD_LDFLAGS += -mllvm -import-instr-limit=5
 endif
 endif
 
@@ -1132,9 +1137,6 @@ CC_FLAGS_LTO	+= -fvisibility=hidden
 else
 CC_FLAGS_LTO	+= -fvisibility=default
 endif
-
-# Limit inlining across translation units to reduce binary size
-KBUILD_LDFLAGS += -mllvm -import-instr-limit=5
 endif
 
 ifdef CONFIG_LTO
