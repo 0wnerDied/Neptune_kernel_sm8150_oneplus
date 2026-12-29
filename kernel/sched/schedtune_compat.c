@@ -192,10 +192,10 @@ struct uclamp_se schedtune_compat_max(struct task_struct *p)
 			if (name) {
 				if (!strcmp(name, "background") ||
 				    !strcmp(name, "restricted"))
-					cap = min(cap, 250U);
+					cap = min(cap, 168U);
 				else if (!strcmp(name, "system-background") ||
 					 !strcmp(name, "dex2oat"))
-					cap = min(cap, 320U);
+					cap = min(cap, 224U);
 			}
 		}
 	}
