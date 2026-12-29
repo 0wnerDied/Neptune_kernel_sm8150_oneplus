@@ -309,7 +309,9 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		new_level = min(max(level - 1, 0), cap_level);
 		priv->gov.down_stay_cnt = 0;
 	} else if (eff < target && ewma < target) {
-		if (++priv->gov.down_stay_cnt >= down_thres) {
+		int eff_down_thres = eff < 180 ? 1 : down_thres;
+
+		if (++priv->gov.down_stay_cnt >= eff_down_thres) {
 			int cand;
 			int limit = min(level + 2, max_level);
 
