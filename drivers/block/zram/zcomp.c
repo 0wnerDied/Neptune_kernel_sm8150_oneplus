@@ -330,7 +330,16 @@ int zcomp_decompress(struct zcomp *comp, struct zcomp_dstrm *zstrm,
 		return zcomp_decompress_buf(comp, zstrm, sg, zstrm->local_copy,
 					    &req);
 
-	/* shared mode: try a per-request bounce buffer first */
+	/* shared mode: prefer per-CPU local_copy before kmalloc */
+	if (mutex_trylock(&zstrm->excl_lock)) {
+		ret = zcomp_decompress_buf(comp, zstrm, sg, zstrm->local_copy,
+					   &req);
+		mutex_unlock(&zstrm->excl_lock);
+		if (wq_has_sleeper(&comp->dstrm_waitq))
+			wake_up(&comp->dstrm_waitq);
+		return ret;
+	}
+
 	src = kmalloc(src_len, GFP_NOWAIT | __GFP_NOWARN);
 	if (src) {
 		ret = zcomp_decompress_buf(comp, zstrm, sg, src, &req);
@@ -338,7 +347,7 @@ int zcomp_decompress(struct zcomp *comp, struct zcomp_dstrm *zstrm,
 		return ret;
 	}
 
-	/* fall back to ->local_copy serialized by ->excl_lock */
+	/* fall back to blocking on ->local_copy serialized by ->excl_lock */
 	mutex_lock(&zstrm->excl_lock);
 	ret = zcomp_decompress_buf(comp, zstrm, sg, zstrm->local_copy, &req);
 	mutex_unlock(&zstrm->excl_lock);
