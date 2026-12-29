@@ -366,6 +366,11 @@ static int zswapd_fn(void *unused)
 			goto sleep_again;
 		}
 
+		if (avail_mb < high_mb &&
+		    global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B) >
+		    totalram_pages() / 32)
+			wakeup_kshrink_slabd_all(DEF_PRIORITY - 2);
+
 		/* Phase 1: pressure-gated chunks from oldest-frozen cgroups. */
 		while (!refault.aborted &&
 		       avail_mb < high_mb &&

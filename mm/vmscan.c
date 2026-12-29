@@ -507,6 +507,45 @@ static void kshrink_slabd_wake(int nid, struct mem_cgroup *memcg, int priority)
 	wake_up_interruptible(&kshrink_slabd_wait);
 }
 
+void wakeup_kshrink_slabd_all(int priority)
+{
+	struct mem_cgroup *old_memcg = NULL;
+	unsigned long flags;
+
+	if (!READ_ONCE(kshrink_slabd_tsk))
+		return;
+
+	/* Pairs with smp_store_release() when marking a request pending. */
+	if (smp_load_acquire(&kshrink_slabd_state.pending) &&
+	    READ_ONCE(kshrink_slabd_state.all_memcgs) &&
+	    READ_ONCE(kshrink_slabd_state.priority) <= priority)
+		return;
+
+	spin_lock_irqsave(&kshrink_slabd_state.lock, flags);
+	if (!kshrink_slabd_state.pending) {
+		WRITE_ONCE(kshrink_slabd_state.nid, first_online_node);
+		WRITE_ONCE(kshrink_slabd_state.priority, priority);
+		WRITE_ONCE(kshrink_slabd_state.memcg, NULL);
+		WRITE_ONCE(kshrink_slabd_state.all_memcgs, true);
+		/* Pairs with smp_load_acquire() in the fast-path check. */
+		smp_store_release(&kshrink_slabd_state.pending, true);
+	} else {
+		if (priority < kshrink_slabd_state.priority)
+			WRITE_ONCE(kshrink_slabd_state.priority, priority);
+		if (!kshrink_slabd_state.all_memcgs) {
+			old_memcg = kshrink_slabd_state.memcg;
+			WRITE_ONCE(kshrink_slabd_state.all_memcgs, true);
+			WRITE_ONCE(kshrink_slabd_state.memcg, NULL);
+		}
+	}
+	spin_unlock_irqrestore(&kshrink_slabd_state.lock, flags);
+
+	if (old_memcg)
+		mem_cgroup_put(old_memcg);
+
+	wake_up_interruptible(&kshrink_slabd_wait);
+}
+
 static void vmscan_shrink_slab(struct scan_control *sc, int nid,
 			       struct mem_cgroup *memcg)
 {

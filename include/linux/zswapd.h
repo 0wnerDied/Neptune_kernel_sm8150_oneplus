@@ -4,6 +4,8 @@
 
 #include <linux/types.h>
 
+void wakeup_kshrink_slabd_all(int priority);
+
 #ifdef CONFIG_SWAP
 void wake_all_zswapd(void);
 void zswapd_schedule_frozen_work(void);
